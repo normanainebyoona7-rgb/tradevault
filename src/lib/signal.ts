@@ -423,7 +423,8 @@ export function buildSignal(
   overlays: Overlays,
   verifiedPrice?: VerifiedPrice,
   smcBias?: { direction: "long" | "short" | "neutral"; score: number },
-  currentPriceOverride?: number
+  currentPriceOverride?: number,
+  setupPriceOverride?: number
 ): TradingSignal {
   const pipSize = calcPipSize(pair);
   const currentPrice =
@@ -432,6 +433,12 @@ export function buildSignal(
     currentPriceOverride > 0
       ? currentPriceOverride
       : candles[candles.length - 1].close;
+  const setupPrice =
+    setupPriceOverride != null &&
+    Number.isFinite(setupPriceOverride) &&
+    setupPriceOverride > 0
+      ? setupPriceOverride
+      : currentPrice;
   const timestamp = candles[candles.length - 1].time;
 
   const notes: string[] = [];
@@ -532,7 +539,7 @@ export function buildSignal(
     overlays.orderBlocks,
     overlays.fvgs,
     maxZoneDistance,
-    currentPrice
+    setupPrice
   );
 
   // ===== ZONE SELECTION =====
@@ -546,13 +553,13 @@ export function buildSignal(
     (preferredDirection === "long" ? zone.type === "demand" : zone.type === "supply");
 
   const insideZone = sortedZones.find(
-    (z) => matchesPreferredDirection(z) && currentPrice >= z.bottom && currentPrice <= z.top
+    (z) => matchesPreferredDirection(z) && setupPrice >= z.bottom && setupPrice <= z.top
   );
 
   const correctSideZone = sortedZones.find((z) => {
     if (!matchesPreferredDirection(z)) return false;
-    if (z.type === "demand" && z.top < currentPrice) return true;
-    if (z.type === "supply" && z.bottom > currentPrice) return true;
+    if (z.type === "demand" && z.top < setupPrice) return true;
+    if (z.type === "supply" && z.bottom > setupPrice) return true;
     return false;
   });
 
@@ -574,7 +581,7 @@ export function buildSignal(
   const activeZone =
     insideZone ??
     correctSideZone ??
-    buildStructureZone(candles, overlays, fallbackDirection, atr, pipSize, currentPrice);
+    buildStructureZone(candles, overlays, fallbackDirection, atr, pipSize, setupPrice);
 
   if (!activeZone) {
     return makeNeutral(
@@ -594,14 +601,15 @@ export function buildSignal(
     3
   );
   const hasConfirmation = entryCandle.type !== "none";
-  const priceInsideZone = currentPrice >= activeZone.bottom && currentPrice <= activeZone.top;
+  const setupInsideZone = setupPrice >= activeZone.bottom && setupPrice <= activeZone.top;
 
   // ===== ORDER TYPE =====
   let orderType: OrderType;
   let signalLabel: SignalLabel;
   let entryLevel: number;
+  let convertedToMarket = false;
 
-  if (priceInsideZone && hasConfirmation) {
+  if (setupInsideZone && hasConfirmation) {
     orderType = "market";
     signalLabel = direction === "long" ? "BUY" : "SELL";
     entryLevel = currentPrice;
@@ -609,34 +617,40 @@ export function buildSignal(
     orderType = "limit";
     signalLabel = direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
 
-    if (priceInsideZone) {
+    if (setupInsideZone) {
       entryLevel =
         direction === "long"
-          ? Math.min(activeZone.bottom, currentPrice - atr * 0.25)
-          : Math.max(activeZone.top, currentPrice + atr * 0.25);
+          ? Math.min(activeZone.bottom, setupPrice - atr * 0.25)
+          : Math.max(activeZone.top, setupPrice + atr * 0.25);
     } else if (direction === "long") {
-      if (activeZone.top < currentPrice) {
+      if (activeZone.top < setupPrice) {
         entryLevel = activeZone.top;
-      } else if (activeZone.bottom < currentPrice) {
+      } else if (activeZone.bottom < setupPrice) {
         entryLevel = activeZone.bottom;
       } else {
-        entryLevel = currentPrice - Math.max(slDistance, (activeZone.bottom - currentPrice) + slDistance);
+        entryLevel = setupPrice - Math.max(slDistance, (activeZone.bottom - setupPrice) + slDistance);
       }
     } else {
-      if (activeZone.bottom > currentPrice) {
+      if (activeZone.bottom > setupPrice) {
         entryLevel = activeZone.bottom;
-      } else if (activeZone.top > currentPrice) {
+      } else if (activeZone.top > setupPrice) {
         entryLevel = activeZone.top;
       } else {
-        entryLevel = currentPrice + Math.max(slDistance, (currentPrice - activeZone.top) + slDistance);
+        entryLevel = setupPrice + Math.max(slDistance, (setupPrice - activeZone.top) + slDistance);
       }
     }
 
     if (direction === "long" && entryLevel >= currentPrice) {
-      entryLevel = currentPrice - slDistance;
+      orderType = "market";
+      signalLabel = "BUY";
+      entryLevel = currentPrice;
+      convertedToMarket = true;
     }
     if (direction === "short" && entryLevel <= currentPrice) {
-      entryLevel = currentPrice + slDistance;
+      orderType = "market";
+      signalLabel = "SELL";
+      entryLevel = currentPrice;
+      convertedToMarket = true;
     }
   }
 
@@ -765,6 +779,9 @@ export function buildSignal(
   notes.push(`Current price: ${currentPrice.toFixed(5)}`);
   notes.push(`ATR(14): ${atr.toFixed(5)} | SL basis: ${stopBasis}`);
   notes.push(`Entry (${signalLabel}): ${entryLevel.toFixed(5)}`);
+  if (convertedToMarket) {
+    notes.push("H4 limit reached live price — converted to an immediate market entry.");
+  }
   notes.push(`SL: ${rawSL.toFixed(5)} — risk ${riskPips} pips`);
   notes.push(`TPs: 1.0× / 1.5× / 3.0× risk (R:R 1:1 / 1:1.5 / 1:3)`);
   notes.push(`Session: ${sessionInfo.name}`);
