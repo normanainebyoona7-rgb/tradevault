@@ -1,5 +1,5 @@
 // src/lib/signal.ts
-// Signal orchestrator — H4 setup selection with analysis-timeframe liquidity SL/TPs.
+// Signal orchestrator — H4 setup selection with M5 liquidity/ATR stops and R-multiple TPs.
 //
 // Confirmed entries can be market orders. A fresh valid zone can also stage a
 // low-confidence limit while waiting for a closed-bar confirmation.
@@ -456,10 +456,13 @@ function buildLiquidityRisk(
   const label = timeframeLabel(riskTimeframe);
   const pipSize = calcPipSize(pair);
   const atr = calcATR(riskCandles, 14);
-  const buffer = Math.max(atr * 0.35, pipSize * 2);
+  const atrBuffer = atr * 0.35;
+  const buffer = Math.max(atrBuffer, pipSize * 2);
+  const bufferDescription =
+    atrBuffer >= pipSize * 2
+      ? `${buffer.toFixed(5)} (0.35 × ${label} ATR(14))`
+      : `${buffer.toFixed(5)} (2-pip minimum)`;
   const minimumStopDistance = Math.max(atr * 0.75, pipSize * 5);
-  const minimumTargetDistance = Math.max(atr * 0.25, pipSize * 5);
-  const minimumTargetGap = Math.max(atr * 0.2, pipSize * 2);
   const sign = direction === "long" ? 1 : -1;
   const swings = detectSwingPoints(riskCandles, 2);
   const sweeps = detectLiquiditySweeps(
@@ -509,71 +512,43 @@ function buildLiquidityRisk(
     }
   }
 
+  const fallbackStopDistance = Math.max(atr * 2, minimumStopDistance);
   const stopLoss =
     stopLevel != null
       ? stopLevel - sign * buffer
-      : entry - sign * Math.max(atr * 2, minimumStopDistance);
+      : entry - sign * fallbackStopDistance;
   if (stopLevel == null) stopBasis = "atr";
 
-  const targetCandidates = (direction === "long" ? buySide : sellSide)
-    .filter((level) => sign * (level - entry) >= minimumTargetDistance)
-    .sort((a, b) =>
-      direction === "long" ? a - b : b - a
-    );
-  const targets: { price: number; basis: "liquidity" | "extension" }[] = [];
-
-  for (const level of targetCandidates) {
-    const previous = targets[targets.length - 1]?.price;
-    if (
-      previous != null &&
-      sign * (level - previous) < minimumTargetGap
-    ) {
-      continue;
-    }
-    targets.push({ price: level, basis: "liquidity" });
-    if (targets.length === 3) break;
-  }
-
-  while (targets.length < 3) {
-    const previous = targets[targets.length - 1]?.price ?? entry;
-    targets.push({
-      price: previous + sign * Math.max(atr * 0.75, pipSize * 5),
-      basis: "extension",
-    });
-  }
+  const riskDistance = Math.abs(entry - stopLoss);
+  const targetMultiples: [number, number, number] = [1, 1.5, 3];
+  const takeProfits: [number, number, number] = [
+    entry + sign * riskDistance,
+    entry + sign * riskDistance * 1.5,
+    entry + sign * riskDistance * 3,
+  ];
 
   const notes = [
     stopLevel != null
-      ? `${label} SL ${stopBasis === "range" ? "at the range extreme" : "beyond liquidity"} ${stopLevel.toFixed(5)} with a ${buffer.toFixed(5)} buffer`
-      : `${label} SL uses a volatility extension because no valid liquidity level was available`,
+      ? `${label} SL ${stopBasis === "range" ? "at the range extreme" : "beyond liquidity"} ${stopLevel.toFixed(5)} with a ${bufferDescription} buffer`
+      : `${label} SL uses a ${fallbackStopDistance.toFixed(5)} volatility stop because no valid liquidity level was available`,
   ];
-  targets.forEach((target, index) => {
+  takeProfits.forEach((target, index) => {
     notes.push(
-      target.basis === "liquidity"
-        ? `${label} TP${index + 1} at ${direction === "long" ? "buy" : "sell"}-side liquidity ${target.price.toFixed(5)}`
-        : `${label} TP${index + 1} extended beyond the last available ${label} liquidity level`
+      `${label} TP${index + 1} at ${targetMultiples[index].toFixed(1)}R from the stop: ${target.toFixed(5)}`
     );
   });
 
-  const hasVolatilityExtension = targets.some(
-    (target) => target.basis === "extension"
-  );
   const stopBasisLabel =
     stopBasis === "liquidity"
       ? `${label} liquidity SL`
       : stopBasis === "range"
         ? `${label} range-extreme SL`
         : `${label} volatility SL`;
-  const targetBasis = targets.every((target) => target.basis === "extension")
-    ? "volatility extension TPs"
-    : hasVolatilityExtension
-      ? "liquidity TPs + volatility extension"
-      : "liquidity TPs";
-  const basis = `${stopBasisLabel} + ${targetBasis}`;
+  const basis = `${stopBasisLabel} + 1.0R / 1.5R / 3.0R TPs`;
 
   return {
     stopLoss,
-    takeProfits: [targets[0].price, targets[1].price, targets[2].price],
+    takeProfits,
     timeframe: riskTimeframe,
     basis,
     notes,

@@ -1,6 +1,6 @@
 // src/app/api/analyze-chart/route.ts
 // Analyzes a live chart with cross-source price verification, H4 execution setup,
-// M5 liquidity SL/TPs, and an SMC / ICT / supply-demand breakdown.
+// M5 liquidity/ATR stops, R-multiple TPs, and an SMC / ICT / supply-demand breakdown.
 // Orders emitted: BUY, SELL, BUY LIMIT, SELL LIMIT.
 // Verified charts always stage an actionable setup; stale or unverified prices fail closed.
 //
@@ -471,14 +471,15 @@ export async function POST(request: Request) {
     const analysisText = `${signal.signalLabel} — ${pair} (${timeframe} analysis → ${executionTimeframe} order)
 
 Order timeframe: ${executionTimeframe}
-Risk timeframe: ${timeframeLabel(signal.riskTimeframe)} liquidity
+Stop timeframe: ${timeframeLabel(signal.riskTimeframe)} liquidity + ATR buffer
+Targets: 1.0R / 1.5R / 3.0R from stop loss
 Zone: ${signal.zone!.type.toUpperCase()} ${formatPrice(pair, signal.zone!.bottom)} - ${formatPrice(pair, signal.zone!.top)}
 Zone source: ${signal.zone!.source}
 Entry: ${formatPrice(pair, signal.entry)}
-Stop loss (${timeframeLabel(signal.riskTimeframe)} liquidity): ${formatPrice(pair, signal.stopLoss)}
-TP1 (${timeframeLabel(signal.riskTimeframe)} liquidity): ${formatPrice(pair, signal.takeProfit1)}
-TP2 (${timeframeLabel(signal.riskTimeframe)} liquidity): ${formatPrice(pair, signal.takeProfit2)}
-TP3 (${timeframeLabel(signal.riskTimeframe)} liquidity): ${formatPrice(pair, signal.takeProfit3)}
+Stop loss (${timeframeLabel(signal.riskTimeframe)} liquidity + ATR buffer): ${formatPrice(pair, signal.stopLoss)}
+TP1 (1.0R): ${formatPrice(pair, signal.takeProfit1)}
+TP2 (1.5R): ${formatPrice(pair, signal.takeProfit2)}
+TP3 (3.0R): ${formatPrice(pair, signal.takeProfit3)}
 
 Confidence: ${signal.confidence} (${signal.score}/100)
 Risk: ${signal.riskPips} pips
