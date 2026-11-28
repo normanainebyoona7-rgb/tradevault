@@ -27,6 +27,8 @@ export interface ISignal extends Document {
   score?: number;
   session?: string;
   timeframe?: string;
+  analysisTimeframe?: string;
+  executionTimeframe?: string;
   // Provenance / audit
   source?: string; // "ai-analyze" | "admin-manual" | "telegram" | ...
   createdBy?: string; // admin email for manual trades
@@ -69,6 +71,8 @@ const SignalSchema = new Schema<ISignal>(
     score: { type: Number, default: 0 },
     session: { type: String, default: "" },
     timeframe: { type: String, default: "" },
+    analysisTimeframe: { type: String, default: "" },
+    executionTimeframe: { type: String, default: "" },
     // Provenance / audit
     source: { type: String, default: "ai-analyze" },
     createdBy: { type: String, default: "" },

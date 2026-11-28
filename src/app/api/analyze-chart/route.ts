@@ -39,6 +39,7 @@ import { createExecutableSignal } from "@/lib/broker/signal-execution";
 import { sendTelegramSignal } from "@/lib/telegram";
 
 const TIMEFRAMES = new Set(["1m", "5m", "15m", "30m", "1H", "4H", "1D"]);
+const M5_EXECUTION_TIMEFRAMES = new Set(["15m", "30m", "1H", "4H"]);
 
 function toSmcCandles(candles: ReturnType<typeof getClosedCandles>): SMCCandle[] {
   return candles.map((candle) => ({
@@ -183,11 +184,13 @@ export async function POST(request: Request) {
       );
     }
 
+    const executionTimeframe = M5_EXECUTION_TIMEFRAMES.has(timeframe) ? "5m" : timeframe;
+    const usesM5Execution = executionTimeframe !== timeframe;
     const primaryPromise = getCandlesWithSource(pair, timeframe, 340);
     const mtf5Promise =
       timeframe === "5m"
         ? primaryPromise
-        : getCandlesWithSource(pair, "5m", 140);
+        : getCandlesWithSource(pair, "5m", usesM5Execution ? 340 : 140);
     const mtf15Promise =
       timeframe === "15m"
         ? primaryPromise
@@ -199,7 +202,9 @@ export async function POST(request: Request) {
       mtf15Promise,
     ]);
     const candles = getClosedCandles(dataset.candles, timeframe).slice(-300);
-    const mtf5Candles = getClosedCandles(mtf5Dataset.candles, "5m").slice(-120);
+    const mtf5Candles = getClosedCandles(mtf5Dataset.candles, "5m").slice(
+      usesM5Execution ? -300 : -120
+    );
     const mtf15Candles = getClosedCandles(mtf15Dataset.candles, "15m").slice(-120);
 
     if (candles.length < 50) {
@@ -246,13 +251,74 @@ export async function POST(request: Request) {
     }
 
     const marketPrice = marketCandle.close;
-    const verified = await getVerifiedPrice(pair, {
+    const verifiedPromise = getVerifiedPrice(pair, {
       price: marketPrice,
       rawPrice: dataset.basisAdjustment?.rawPrice,
       source: dataset.source,
       timeframe,
       time: marketCandle.time,
     });
+
+    let executionLatest = latest;
+    let executionMarketCandle = marketCandle;
+    let executionDataset = dataset;
+    let executionVerifiedPromise = verifiedPromise;
+
+    if (usesM5Execution) {
+      if (mtf5Candles.length < 50) {
+        return NextResponse.json(
+          {
+            error: "Insufficient M5 market data",
+            message: `Not enough closed M5 candles to build the ${pair} order.`,
+          },
+          { status: 409 }
+        );
+      }
+
+      const latestM5 = mtf5Candles[mtf5Candles.length - 1];
+      const m5AgeMs = Date.now() - (latestM5.time + TIMEFRAME_SECONDS["5m"]) * 1000;
+      if (m5AgeMs > 15 * 60_000) {
+        return NextResponse.json(
+          {
+            error: "M5 market data is stale",
+            message: `The latest closed M5 candle is ${Math.round(m5AgeMs / 60000)} minutes old. The MT5 order is paused until fresh M5 data is available.`,
+          },
+          { status: 409 }
+        );
+      }
+
+      const m5MarketCandle = mtf5Dataset.candles.at(-1);
+      if (
+        !m5MarketCandle ||
+        m5MarketCandle.time < latestM5.time ||
+        !Number.isFinite(m5MarketCandle.close) ||
+        m5MarketCandle.close <= 0
+      ) {
+        return NextResponse.json(
+          {
+            error: "M5 live price unavailable",
+            message: "The latest M5 server candle does not contain a usable order price.",
+          },
+          { status: 409 }
+        );
+      }
+
+      executionLatest = latestM5;
+      executionMarketCandle = m5MarketCandle;
+      executionDataset = mtf5Dataset;
+      executionVerifiedPromise = getVerifiedPrice(pair, {
+        price: m5MarketCandle.close,
+        rawPrice: mtf5Dataset.basisAdjustment?.rawPrice,
+        source: mtf5Dataset.source,
+        timeframe: "5m",
+        time: m5MarketCandle.time,
+      });
+    }
+
+    const [verified, executionVerified] = await Promise.all([
+      verifiedPromise,
+      executionVerifiedPromise,
+    ]);
     if (!verified.ok) {
       return NextResponse.json(
         {
@@ -264,41 +330,80 @@ export async function POST(request: Request) {
         { status: 409 }
       );
     }
-    const currentPrice =
+    if (!executionVerified.ok) {
+      return NextResponse.json(
+        {
+          error: usesM5Execution ? "M5 price verification failed" : "Price verification failed",
+          message:
+            executionVerified.reason ||
+            "The M5 order price could not be cross-validated. No trade was queued.",
+        },
+        { status: 409 }
+      );
+    }
+
+    const analysisPrice =
       verified.comparisonSource !== "yahoo" && verified.comparisonPrice != null
         ? verified.comparisonPrice
         : marketPrice;
-    const overlays = computeOverlays(pair, candles);
-    const smc = buildSmcPayload(
-      pair,
-      toSmcCandles(candles),
-      overlays,
-      toSmcCandles(mtf5Candles),
-      toSmcCandles(mtf15Candles)
-    );
-    const signal = buildSignal(
-      pair,
-      timeframe,
-      candles,
-      overlays,
-      verified,
-      { direction: smc.direction, score: smc.score },
-      currentPrice
-    );
-    const structureLine = overlays.structure.lastEvent
-      ? `${overlays.structure.lastEvent.type} ${overlays.structure.lastEvent.direction}`
-      : `structure ${overlays.structure.trend}`;
-    const pdLine = overlays.premiumDiscount
-      ? `${overlays.premiumDiscount.zone} (${(overlays.premiumDiscount.position * 100).toFixed(0)}% of range)`
+    const currentPrice =
+      executionVerified.comparisonSource !== "yahoo" &&
+      executionVerified.comparisonPrice != null
+        ? executionVerified.comparisonPrice
+        : executionMarketCandle.close;
+    let executionOverlays: Overlays;
+    let smc: ReturnType<typeof buildSmcPayload>;
+    let signal: ReturnType<typeof buildSignal>;
+
+    if (usesM5Execution) {
+      executionOverlays = computeOverlays(pair, mtf5Candles);
+      smc = buildSmcPayload(
+        pair,
+        toSmcCandles(mtf5Candles),
+        executionOverlays,
+        toSmcCandles(mtf5Candles.slice(-120)),
+        toSmcCandles(mtf15Candles)
+      );
+      signal = buildSignal(
+        pair,
+        "5m",
+        mtf5Candles,
+        executionOverlays,
+        executionVerified,
+        { direction: smc.direction, score: smc.score },
+        currentPrice
+      );
+    } else {
+      executionOverlays = computeOverlays(pair, candles);
+      smc = buildSmcPayload(
+        pair,
+        toSmcCandles(candles),
+        executionOverlays,
+        toSmcCandles(mtf5Candles),
+        toSmcCandles(mtf15Candles)
+      );
+      signal = buildSignal(
+        pair,
+        timeframe,
+        candles,
+        executionOverlays,
+        verified,
+        { direction: smc.direction, score: smc.score },
+        analysisPrice
+      );
+    }
+    const structureLine = executionOverlays.structure.lastEvent
+      ? `${executionOverlays.structure.lastEvent.type} ${executionOverlays.structure.lastEvent.direction}`
+      : `structure ${executionOverlays.structure.trend}`;
+    const pdLine = executionOverlays.premiumDiscount
+      ? `${executionOverlays.premiumDiscount.zone} (${(executionOverlays.premiumDiscount.position * 100).toFixed(0)}% of range)`
       : "range unknown";
-    const priceCheck = verified.ok
-      ? `Verified: ${verified.primarySource} vs ${verified.comparisonSource} (${verified.diffPct.toFixed(3)}% difference)`
-      : verified.reason || "Price could not be cross-validated";
-    const sourceLabel = dataset.basisAdjustment
+    const priceCheck = `Verified: ${executionVerified.primarySource} vs ${executionVerified.comparisonSource} (${executionVerified.diffPct.toFixed(3)}% difference)`;
+    const sourceLabel = executionDataset.basisAdjustment
       ? "server Yahoo futures candles basis-aligned to Swissquote spot + independent price verification"
-      : `server ${dataset.source} candles`;
-    const volumeLine = overlays.volumeProfile
-      ? `Volume profile (${overlays.volumeProfile.source}): POC ${formatPrice(pair, overlays.volumeProfile.poc)} | VAH ${formatPrice(pair, overlays.volumeProfile.vah)} | VAL ${formatPrice(pair, overlays.volumeProfile.val)}`
+      : `server ${executionDataset.source} candles`;
+    const volumeLine = executionOverlays.volumeProfile
+      ? `Volume profile (${executionOverlays.volumeProfile.source}): POC ${formatPrice(pair, executionOverlays.volumeProfile.poc)} | VAH ${formatPrice(pair, executionOverlays.volumeProfile.vah)} | VAL ${formatPrice(pair, executionOverlays.volumeProfile.val)}`
       : "Volume profile: unavailable";
 
     if (signal.direction === "neutral") {
@@ -316,11 +421,11 @@ export async function POST(request: Request) {
     const isLong = signal.direction === "long";
     const zoneHeight = Math.abs(signal.zone!.top - signal.zone!.bottom);
     const swingStart = isLong
-      ? overlays.structure.lastSwingLow?.price ?? signal.zone!.bottom
-      : overlays.structure.lastSwingHigh?.price ?? signal.zone!.top;
+      ? executionOverlays.structure.lastSwingLow?.price ?? signal.zone!.bottom
+      : executionOverlays.structure.lastSwingHigh?.price ?? signal.zone!.top;
     const swingEnd = isLong
-      ? overlays.structure.lastSwingHigh?.price ?? signal.zone!.top
-      : overlays.structure.lastSwingLow?.price ?? signal.zone!.bottom;
+      ? executionOverlays.structure.lastSwingHigh?.price ?? signal.zone!.top
+      : executionOverlays.structure.lastSwingLow?.price ?? signal.zone!.bottom;
     const swingRange = Math.abs(swingEnd - swingStart);
     const fibDirection = isLong ? 1 : -1;
 
@@ -365,19 +470,20 @@ export async function POST(request: Request) {
     if (signal.orderType === "market") {
       uiOrderType = isLong ? "MARKET_BUY" : "MARKET_SELL";
       uiOrderDesc = isLong
-        ? "Market Buy — enter now"
-        : "Market Sell — enter now";
+        ? `${usesM5Execution ? "M5 " : ""}Market Buy — enter now`
+        : `${usesM5Execution ? "M5 " : ""}Market Sell — enter now`;
     } else {
       uiOrderType = isLong ? "BUY_LIMIT" : "SELL_LIMIT";
       uiOrderDesc = isLong
-        ? "Buy Limit — place pending below price"
-        : "Sell Limit — place pending above price";
+        ? `${usesM5Execution ? "M5 " : ""}Buy Limit — place pending below price`
+        : `${usesM5Execution ? "M5 " : ""}Sell Limit — place pending above price`;
     }
 
     const direction = isLong ? "LONG" : "SHORT";
 
-    const analysisText = `${signal.signalLabel} — ${pair} (${timeframe})
+    const analysisText = `${signal.signalLabel} — ${pair} (${timeframe} analysis → ${executionTimeframe} order)
 
+Order timeframe: ${executionTimeframe}
 Zone: ${signal.zone!.type.toUpperCase()} ${formatPrice(pair, signal.zone!.bottom)} - ${formatPrice(pair, signal.zone!.top)}
 Zone source: ${signal.zone!.source}
 Entry: ${formatPrice(pair, signal.entry)}
@@ -427,18 +533,18 @@ Price check: ${priceCheck}`;
         confidenceScore: signal.score,
         signalScore: signal.score,
         setupId: signal.setupId,
-        candleTime: latest.time,
+        candleTime: executionLatest.time,
 
-        timeframe,
-        dataSource: verified.ok
-          ? `${sourceLabel} (verified)`
-          : `${sourceLabel} (unverified)`,
+        timeframe: executionTimeframe,
+        analysisTimeframe: timeframe,
+        executionTimeframe,
+        dataSource: `${sourceLabel} (verified)`,
         status: "signal",
 
         zone: signal.zone,
         entrySignal: signal.entryCandle,
         confluences: signal.notes,
-        candleCount: candles.length,
+        candleCount: usesM5Execution ? mtf5Candles.length : candles.length,
         confluenceBreakdown: signal.confluences,
         volumeProfile: signal.volumeProfile,
 
@@ -489,8 +595,10 @@ Price check: ${priceCheck}`;
             confidence: signal.confidence,
             score: signal.score,
             session: signal.confluences.session,
-            timeframe,
-            notes: `AI ${timeframe} analysis; ${priceCheck}`,
+            timeframe: executionTimeframe,
+            analysisTimeframe: timeframe,
+            executionTimeframe,
+            notes: `AI ${timeframe} analysis; ${executionTimeframe} order; ${priceCheck}`,
           },
         });
         executionId = String(queued.order._id);
