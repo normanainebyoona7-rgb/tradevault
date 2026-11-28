@@ -145,6 +145,7 @@ export function LiveChart({
   const priceLinesRef = useRef<{ series: ISeriesApi<any>; line: IPriceLine }[]>([]);
 
   const candlesRef = useRef<Candle[]>([]);
+  const candlesReadyRef = useRef(false);
   const overlaysRef = useRef<Overlays | null>(null);
   const showOverlaysRef = useRef(true);
   const layersRef = useRef<LayerFlags>(DEFAULT_LAYERS);
@@ -168,9 +169,7 @@ export function LiveChart({
   const [tickSource, setTickSource] = useState<string>("connecting");
   const [tickStatus, setTickStatus] = useState<"connecting" | "live" | "stale" | "offline">("connecting");
   const [lastTickAt, setLastTickAt] = useState<Date | null>(null);
-  const [networkOnline, setNetworkOnline] = useState(() =>
-    typeof navigator === "undefined" ? true : navigator.onLine
-  );
+  const [networkOnline, setNetworkOnline] = useState(true);
   const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
@@ -191,6 +190,7 @@ export function LiveChart({
   // ===== BOX LAYER =====
 
   useEffect(() => {
+    setNetworkOnline(navigator.onLine);
     const handleOnline = () => setNetworkOnline(true);
     const handleOffline = () => {
       setNetworkOnline(false);
@@ -215,7 +215,7 @@ export function LiveChart({
     const series = candleSeriesRef.current;
     const candles = candlesRef.current;
     const ov = overlaysRef.current;
-    if (!chart || !series || candles.length === 0) return;
+    if (!chart || !series || !candlesReadyRef.current || candles.length === 0) return;
 
     const flags = layersRef.current;
     const timeScale = chart.timeScale();
@@ -442,22 +442,31 @@ export function LiveChart({
     priceLinesRef.current = [];
   }, []);
 
+  const clearChartVisuals = useCallback(() => {
+    const chart = chartRef.current;
+    const candleSeries = candleSeriesRef.current;
+    for (const series of indicatorSeriesRef.current.values()) {
+      try {
+        chart?.removeSeries(series);
+      } catch {}
+    }
+    indicatorSeriesRef.current.clear();
+    clearPriceLines();
+    try {
+      candleSeries?.setMarkers([]);
+    } catch {}
+    if (overlayRef.current) overlayRef.current.innerHTML = "";
+  }, [clearPriceLines]);
+
   // ===== INDICATORS / LEVELS / MARKERS =====
 
   const renderOverlays = useCallback(
     (candles: Candle[], ov: Overlays) => {
       const chart = chartRef.current;
       const candleSeries = candleSeriesRef.current;
-      if (!chart || !candleSeries) return;
-
-      for (const series of indicatorSeriesRef.current.values()) {
-        try {
-          chart.removeSeries(series);
-        } catch {}
-      }
-      indicatorSeriesRef.current.clear();
-      clearPriceLines();
-      candleSeries.setMarkers([]);
+      const ready = candlesReadyRef.current;
+      clearChartVisuals();
+      if (!chart || !candleSeries || !ready || candles.length === 0) return;
 
       if (!showOverlaysRef.current) {
         drawBoxes();
@@ -601,7 +610,7 @@ export function LiveChart({
 
       drawBoxes();
     },
-    [clearPriceLines, drawBoxes]
+    [clearChartVisuals, drawBoxes]
   );
 
   // ===== CREATE CHARTS =====
@@ -747,6 +756,7 @@ export function LiveChart({
       themeObserver.disconnect();
       chart.remove();
       rsiChart.remove();
+      candlesReadyRef.current = false;
       chartRef.current = null;
       rsiChartRef.current = null;
       candleSeriesRef.current = null;
@@ -779,11 +789,15 @@ export function LiveChart({
         setAnalysis(null);
         setAnalyzeError(null);
         activeSetupRef.current = null;
+        candlesReadyRef.current = false;
+        clearChartVisuals();
         candlesRef.current = [];
         overlaysRef.current = null;
         series.setData([]);
         rsiSeries.setData([]);
-        drawBoxes();
+        setCandleCount(0);
+        setLastPrice(null);
+        setPrevClose(null);
       }
 
       try {
@@ -800,12 +814,15 @@ export function LiveChart({
           if (fit) {
             setError("No candle data returned");
             setCandleCount(0);
+            setLoading(false);
           }
           return;
         }
 
         const ov: Overlays = json.overlays ?? computeOverlays(selectedPair, candles);
 
+        candlesReadyRef.current = false;
+        clearChartVisuals();
         candlesRef.current = candles;
         overlaysRef.current = ov;
 
@@ -822,28 +839,36 @@ export function LiveChart({
           ov.rsi.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
         );
 
-        renderOverlays(candles, ov);
-        lastOverlayAtRef.current = Date.now();
-
         if (fit) {
           chartRef.current?.timeScale().fitContent();
         }
 
-        setLastPrice(candles[candles.length - 1].close);
-        setPrevClose(
-          candles.length > 1 ? candles[candles.length - 2].close : null
-        );
-        setCandleCount(candles.length);
-        setLastUpdate(new Date());
-        setLoading(false);
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (cancelled) return;
+            candlesReadyRef.current = true;
+            renderOverlays(candles, ov);
+            lastOverlayAtRef.current = Date.now();
 
-        onDataLoadedRef.current?.({
-          pair: selectedPair,
-          timeframe,
-          candleCount: candles.length,
+            setLastPrice(candles[candles.length - 1].close);
+            setPrevClose(
+              candles.length > 1 ? candles[candles.length - 2].close : null
+            );
+            setCandleCount(candles.length);
+            setLastUpdate(new Date());
+            setLoading(false);
+
+            onDataLoadedRef.current?.({
+              pair: selectedPair,
+              timeframe,
+              candleCount: candles.length,
+            });
+          });
         });
       } catch (e: any) {
         if (!cancelled && fit) {
+          candlesReadyRef.current = false;
+          clearChartVisuals();
           setError(e?.message || "Failed to load candles");
           setCandleCount(0);
           setLoading(false);
@@ -858,7 +883,7 @@ export function LiveChart({
       cancelled = true;
       clearInterval(reload);
     };
-  }, [selectedPair, timeframe, renderOverlays, drawBoxes]);
+  }, [selectedPair, timeframe, renderOverlays, clearChartVisuals]);
 
   // ===== REAL TICKS =====
 
@@ -1366,7 +1391,7 @@ export function LiveChart({
           className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
         />
         {loading && !error && (
-          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-card/60 text-sm font-medium text-muted-foreground backdrop-blur-[1px]">
+          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-card text-sm font-medium text-muted-foreground backdrop-blur-sm">
             <Loader2 className="h-5 w-5 animate-spin text-primary" />
             Loading candles…
           </div>
@@ -1379,10 +1404,15 @@ export function LiveChart({
       </div>
 
       <div className="relative h-[110px] border-t border-border md:h-[120px]">
-        <div ref={rsiContainerRef} className="relative h-full w-full" />
-        <span className="pointer-events-none absolute left-2 top-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-          RSI 14
-        </span>
+        <div
+          ref={rsiContainerRef}
+          className={`relative h-full w-full transition-opacity ${loading || error ? "invisible opacity-0" : "visible opacity-100"}`}
+        />
+        {!loading && !error && (
+          <span className="pointer-events-none absolute left-2 top-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+            RSI 14
+          </span>
+        )}
       </div>
 
       {/* ACTIONS */}
