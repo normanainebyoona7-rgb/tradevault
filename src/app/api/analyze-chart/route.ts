@@ -1,6 +1,6 @@
 // src/app/api/analyze-chart/route.ts
-// Analyzes a live chart with cross-source price verification, H4 execution setup,
-// M5 liquidity/ATR stops, R-multiple TPs, and an SMC / ICT / supply-demand breakdown.
+// Analyzes a live chart with cross-source price verification, M5 execution setup,
+// M15/H1/H4 confirmation, M5 liquidity/ATR stops, and R-multiple TPs.
 // Orders emitted: BUY, SELL, BUY LIMIT, SELL LIMIT.
 // Verified charts always stage an actionable setup; stale or unverified prices fail closed.
 //
@@ -18,6 +18,7 @@ import {
   TIMEFRAME_SECONDS,
   getCandlesWithSource,
   getClosedCandles,
+  type Candle,
 } from "@/lib/data/candles";
 import { computeOverlays } from "@/lib/overlays";
 import { buildSignal } from "@/lib/signal";
@@ -39,8 +40,31 @@ import { createExecutableSignal } from "@/lib/broker/signal-execution";
 import { sendTelegramSignal } from "@/lib/telegram";
 
 const TIMEFRAMES = new Set(["1m", "5m", "15m", "30m", "1H", "4H", "1D"]);
-const EXECUTION_TIMEFRAME = "4H";
+const EXECUTION_TIMEFRAME = "5m";
 const RISK_TIMEFRAME = "5m";
+const CONFIRMATION_TIMEFRAMES = ["15m", "1H", "4H"] as const;
+
+type ConfirmationTimeframe = (typeof CONFIRMATION_TIMEFRAMES)[number];
+type TradeDirection = "long" | "short";
+
+interface TimeframeConfirmation {
+  timeframe: ConfirmationTimeframe;
+  direction: "long" | "short" | "neutral";
+  score: number;
+  confidence: string;
+  candleCount: number;
+  available: boolean;
+}
+
+interface ConfirmationSummary {
+  status: "strong" | "partial" | "mixed" | "conflict" | "unavailable";
+  scoreAdjustment: number;
+  supporting: number;
+  opposing: number;
+  unavailable: number;
+  checks: TimeframeConfirmation[];
+  notes: string[];
+}
 
 function toSmcCandles(candles: ReturnType<typeof getClosedCandles>): SMCCandle[] {
   return candles.map((candle) => ({
@@ -57,6 +81,89 @@ function timeframeLabel(timeframe: string): string {
   if (/^\d+H$/.test(timeframe)) return `H${timeframe.slice(0, -1)}`;
   if (/^\d+D$/.test(timeframe)) return `D${timeframe.slice(0, -1)}`;
   return timeframe;
+}
+
+function candlesClosedBy(
+  candles: Candle[],
+  timeframe: string,
+  closeTime: number
+): Candle[] {
+  const seconds = TIMEFRAME_SECONDS[timeframe];
+  return getClosedCandles(candles, timeframe)
+    .filter((candle) => candle.time + seconds <= closeTime)
+    .slice(-300);
+}
+
+function buildConfirmationChecks(
+  pair: string,
+  candlesByTimeframe: Record<ConfirmationTimeframe, Candle[]>,
+  closeTime: number
+): TimeframeConfirmation[] {
+  return CONFIRMATION_TIMEFRAMES.map((timeframe) => {
+    const candles = candlesByTimeframe[timeframe];
+    const latest = candles.at(-1);
+    const latestCloseTime = latest
+      ? (latest.time + TIMEFRAME_SECONDS[timeframe]) * 1000
+      : 0;
+    const fresh =
+      latest != null &&
+      closeTime - latestCloseTime <= TIMEFRAME_SECONDS[timeframe] * 1000 + 5 * 60_000;
+    const smc = candles.length >= 50 && fresh
+      ? buildSMCSignal(pair, toSmcCandles(candles))
+      : null;
+    return {
+      timeframe,
+      direction: smc?.direction ?? "neutral",
+      score: smc?.score ?? 0,
+      confidence: smc?.confidence ?? "NEUTRAL",
+      candleCount: candles.length,
+      available: smc != null,
+    };
+  });
+}
+
+function summarizeConfirmation(
+  direction: TradeDirection,
+  checks: TimeframeConfirmation[]
+): ConfirmationSummary {
+  const supporting = checks.filter((check) => check.direction === direction).length;
+  const opposing = checks.filter(
+    (check) => check.direction !== "neutral" && check.direction !== direction
+  ).length;
+  const unavailable = checks.length - supporting - opposing;
+
+  let status: ConfirmationSummary["status"];
+  let scoreAdjustment: number;
+  if (supporting === checks.length) {
+    status = "strong";
+    scoreAdjustment = 15;
+  } else if (supporting > 0 && opposing === 0) {
+    status = "partial";
+    scoreAdjustment = 8;
+  } else if (supporting > 0 && opposing > 0) {
+    status = "mixed";
+    scoreAdjustment = -10;
+  } else if (opposing > 0) {
+    status = "conflict";
+    scoreAdjustment = -20;
+  } else {
+    status = "unavailable";
+    scoreAdjustment = 0;
+  }
+
+  const notes = checks.map((check) => {
+    const bias = check.available
+      ? check.direction === "neutral"
+        ? "NEUTRAL"
+        : check.direction.toUpperCase()
+      : "UNAVAILABLE";
+    return `${timeframeLabel(check.timeframe)} confirmation: ${bias} (${check.score}/100, ${check.candleCount} closed candles)`;
+  });
+  notes.push(
+    `HTF confirmation: ${status} (${supporting} supporting, ${opposing} opposing, ${unavailable} unavailable)`
+  );
+
+  return { status, scoreAdjustment, supporting, opposing, unavailable, checks, notes };
 }
 
 function buildSmcPayload(
@@ -193,31 +300,32 @@ export async function POST(request: Request) {
     }
 
     const executionTimeframe = EXECUTION_TIMEFRAME;
-    const usesH4Execution = timeframe !== executionTimeframe;
+    const usesM5Execution = timeframe !== executionTimeframe;
     const primaryPromise = getCandlesWithSource(pair, timeframe, 340);
-    const h4Promise =
+    const executionPromise =
       timeframe === executionTimeframe
         ? primaryPromise
         : getCandlesWithSource(pair, executionTimeframe, 340);
-    const mtf5Promise =
-      timeframe === RISK_TIMEFRAME
-        ? primaryPromise
-        : getCandlesWithSource(pair, RISK_TIMEFRAME, 340);
     const mtf15Promise =
-      timeframe === "15m"
-        ? primaryPromise
-        : getCandlesWithSource(pair, "15m", 140);
+      timeframe === "15m" ? primaryPromise : getCandlesWithSource(pair, "15m", 340);
+    const h1Promise =
+      timeframe === "1H" ? primaryPromise : getCandlesWithSource(pair, "1H", 340);
+    const h4Promise =
+      timeframe === "4H" ? primaryPromise : getCandlesWithSource(pair, "4H", 340);
 
-    const [dataset, h4Dataset, mtf5Dataset, mtf15Dataset] = await Promise.all([
-      primaryPromise,
-      h4Promise,
-      mtf5Promise,
-      mtf15Promise,
-    ]);
+    const [dataset, executionDataset, mtf15Dataset, h1Dataset, h4Dataset] =
+      await Promise.all([
+        primaryPromise,
+        executionPromise,
+        mtf15Promise,
+        h1Promise,
+        h4Promise,
+      ]);
     const candles = getClosedCandles(dataset.candles, timeframe).slice(-300);
-    const h4Candles = getClosedCandles(h4Dataset.candles, executionTimeframe).slice(-300);
-    const mtf5Candles = getClosedCandles(mtf5Dataset.candles, RISK_TIMEFRAME);
-    const mtf15Candles = getClosedCandles(mtf15Dataset.candles, "15m").slice(-120);
+    const executionCandles = getClosedCandles(
+      executionDataset.candles,
+      executionTimeframe
+    ).slice(-300);
 
     if (candles.length < 50) {
       return NextResponse.json(
@@ -262,17 +370,17 @@ export async function POST(request: Request) {
       );
     }
 
-    if (h4Candles.length < 50) {
+    if (executionCandles.length < 50) {
       return NextResponse.json(
         {
-          error: "Insufficient H4 market data",
-          message: `Not enough closed H4 candles to build the ${pair} order.`,
+          error: "Insufficient M5 market data",
+          message: `Not enough closed M5 candles to build the ${pair} order.`,
         },
         { status: 409 }
       );
     }
 
-    const executionLatest = h4Candles[h4Candles.length - 1];
+    const executionLatest = executionCandles[executionCandles.length - 1];
     const executionAgeMs =
       Date.now() - (executionLatest.time + TIMEFRAME_SECONDS[executionTimeframe]) * 1000;
     const executionStaleAfterMs = Math.max(
@@ -282,14 +390,14 @@ export async function POST(request: Request) {
     if (executionAgeMs > executionStaleAfterMs) {
       return NextResponse.json(
         {
-          error: "H4 market data is stale",
-          message: `The latest closed H4 candle is ${Math.round(executionAgeMs / 60000)} minutes old. The MT5 order is paused until fresh H4 data is available.`,
+          error: "M5 market data is stale",
+          message: `The latest closed M5 candle is ${Math.round(executionAgeMs / 60000)} minutes old. The MT5 order is paused until fresh M5 data is available.`,
         },
         { status: 409 }
       );
     }
 
-    const executionMarketCandle = h4Dataset.candles.at(-1);
+    const executionMarketCandle = executionDataset.candles.at(-1);
     if (
       !executionMarketCandle ||
       executionMarketCandle.time < executionLatest.time ||
@@ -298,14 +406,13 @@ export async function POST(request: Request) {
     ) {
       return NextResponse.json(
         {
-          error: "H4 live price unavailable",
-          message: "The latest H4 server candle does not contain a usable order price.",
+          error: "M5 live price unavailable",
+          message: "The latest M5 server candle does not contain a usable order price.",
         },
         { status: 409 }
       );
     }
 
-    const executionDataset = h4Dataset;
     const executionVerified = await getVerifiedPrice(pair, {
       price: executionMarketCandle.close,
       rawPrice: executionDataset.basisAdjustment?.rawPrice,
@@ -316,10 +423,10 @@ export async function POST(request: Request) {
     if (!executionVerified.ok) {
       return NextResponse.json(
         {
-          error: usesH4Execution ? "H4 price verification failed" : "Price verification failed",
+          error: usesM5Execution ? "M5 price verification failed" : "Price verification failed",
           message:
             executionVerified.reason ||
-            "The H4 order price could not be cross-validated. No trade was queued.",
+            "The M5 order price could not be cross-validated. No trade was queued.",
         },
         { status: 409 }
       );
@@ -332,53 +439,74 @@ export async function POST(request: Request) {
         : executionMarketCandle.close;
     const executionCloseTime =
       executionLatest.time + TIMEFRAME_SECONDS[executionTimeframe];
-    const h4Mtf5Candles = mtf5Candles
-      .filter((candle) => candle.time < executionCloseTime)
-      .slice(-300);
-    const h4Mtf15Candles = mtf15Candles
-      .filter((candle) => candle.time < executionCloseTime)
-      .slice(-120);
-    if (h4Mtf5Candles.length < 50) {
-      return NextResponse.json(
-        {
-          error: "Insufficient M5 liquidity data",
-          message: `Not enough closed M5 candles to place ${pair} stop-loss and take-profit levels.`,
-        },
-        { status: 409 }
-      );
-    }
-    const riskLatest = h4Mtf5Candles[h4Mtf5Candles.length - 1];
-    const riskGapMs =
-      executionCloseTime * 1000 -
-      (riskLatest.time + TIMEFRAME_SECONDS[RISK_TIMEFRAME]) * 1000;
-    if (riskGapMs > 15 * 60_000) {
-      return NextResponse.json(
-        {
-          error: "M5 liquidity data is stale",
-          message: "The latest M5 liquidity candle is missing near the H4 setup close. Analysis is paused until fresh M5 data is available.",
-        },
-        { status: 409 }
-      );
-    }
-    const executionOverlays = computeOverlays(pair, h4Candles);
-    const smc = buildSmcPayload(
+    const confirmationCandles: Record<ConfirmationTimeframe, Candle[]> = {
+      "15m": candlesClosedBy(mtf15Dataset.candles, "15m", executionCloseTime),
+      "1H": candlesClosedBy(h1Dataset.candles, "1H", executionCloseTime),
+      "4H": candlesClosedBy(h4Dataset.candles, "4H", executionCloseTime),
+    };
+    const confirmationChecks = buildConfirmationChecks(
       pair,
-      toSmcCandles(h4Candles),
-      executionOverlays,
-      h4Mtf5Candles.length > 0 ? toSmcCandles(h4Mtf5Candles) : null,
-      h4Mtf15Candles.length > 0 ? toSmcCandles(h4Mtf15Candles) : null
+      confirmationCandles,
+      executionCloseTime * 1000
     );
-    const signal = buildSignal(
+    const executionOverlays = computeOverlays(pair, executionCandles);
+    const smcBase = buildSmcPayload(
+      pair,
+      toSmcCandles(executionCandles),
+      executionOverlays
+    );
+    const baseSignal = buildSignal(
       pair,
       executionTimeframe,
-      h4Candles,
+      executionCandles,
       executionOverlays,
       executionVerified,
-      { direction: smc.direction, score: smc.score },
+      { direction: smcBase.direction, score: smcBase.score },
       currentPrice,
       executionLatest.close,
-      { timeframe: RISK_TIMEFRAME, candles: h4Mtf5Candles }
+      { timeframe: RISK_TIMEFRAME, candles: executionCandles }
     );
+
+    if (baseSignal.direction === "neutral") {
+      return NextResponse.json(
+        {
+          error: "No tradeable setup",
+          message:
+            baseSignal.notes.find((note) => !note.startsWith("Neutral")) ||
+            "The M5 chart does not contain enough market structure to stage a safe order.",
+        },
+        { status: 409 }
+      );
+    }
+
+    const confirmation = summarizeConfirmation(baseSignal.direction, confirmationChecks);
+    const confirmedScore = Math.min(
+      100,
+      Math.max(0, baseSignal.score + confirmation.scoreAdjustment)
+    );
+    const signal = {
+      ...baseSignal,
+      score: confirmedScore,
+      confidence: confirmedScore >= 75 ? "HIGH" : confirmedScore >= 55 ? "MEDIUM" : "LOW",
+      notes: [...baseSignal.notes, ...confirmation.notes],
+      confirmation,
+    } as const;
+    const smcScore = Math.min(100, Math.max(0, smcBase.score + confirmation.scoreAdjustment));
+    const smc = {
+      ...smcBase,
+      score: smcScore,
+      confidence:
+        smcBase.direction === "neutral"
+          ? "NEUTRAL"
+          : smcScore >= 70
+            ? "HIGH"
+            : smcScore >= 50
+              ? "MEDIUM"
+              : "LOW",
+      confluences: [...smcBase.confluences, ...confirmation.notes],
+      mtfAlignment: confirmation.status,
+      confirmation,
+    };
     const structureLine = executionOverlays.structure.lastEvent
       ? `${executionOverlays.structure.lastEvent.type} ${executionOverlays.structure.lastEvent.direction}`
       : `structure ${executionOverlays.structure.trend}`;
@@ -392,18 +520,6 @@ export async function POST(request: Request) {
     const volumeLine = executionOverlays.volumeProfile
       ? `Volume profile (${executionOverlays.volumeProfile.source}): POC ${formatPrice(pair, executionOverlays.volumeProfile.poc)} | VAH ${formatPrice(pair, executionOverlays.volumeProfile.vah)} | VAL ${formatPrice(pair, executionOverlays.volumeProfile.val)}`
       : "Volume profile: unavailable";
-
-    if (signal.direction === "neutral") {
-      return NextResponse.json(
-        {
-          error: "No tradeable setup",
-          message:
-            signal.notes.find((note) => !note.startsWith("Neutral")) ||
-            "The chart does not contain enough market structure to stage a safe limit order.",
-        },
-        { status: 409 }
-      );
-    }
 
     const isLong = signal.direction === "long";
     const zoneHeight = Math.abs(signal.zone!.top - signal.zone!.bottom);
@@ -457,13 +573,13 @@ export async function POST(request: Request) {
     if (signal.orderType === "market") {
       uiOrderType = isLong ? "MARKET_BUY" : "MARKET_SELL";
       uiOrderDesc = isLong
-        ? `${usesH4Execution ? "H4 " : ""}Market Buy — enter now`
-        : `${usesH4Execution ? "H4 " : ""}Market Sell — enter now`;
+        ? `${usesM5Execution ? "M5 " : ""}Market Buy — enter now`
+        : `${usesM5Execution ? "M5 " : ""}Market Sell — enter now`;
     } else {
       uiOrderType = isLong ? "BUY_LIMIT" : "SELL_LIMIT";
       uiOrderDesc = isLong
-        ? `${usesH4Execution ? "H4 " : ""}Buy Limit — place pending below price`
-        : `${usesH4Execution ? "H4 " : ""}Sell Limit — place pending above price`;
+        ? `${usesM5Execution ? "M5 " : ""}Buy Limit — place pending below price`
+        : `${usesM5Execution ? "M5 " : ""}Sell Limit — place pending above price`;
     }
 
     const direction = isLong ? "LONG" : "SHORT";
@@ -471,6 +587,9 @@ export async function POST(request: Request) {
     const analysisText = `${signal.signalLabel} — ${pair} (${timeframe} analysis → ${executionTimeframe} order)
 
 Order timeframe: ${executionTimeframe}
+Confirmation: ${signal.confirmation.status.toUpperCase()} — ${signal.confirmation.checks
+      .map((check) => `${timeframeLabel(check.timeframe)} ${check.available ? check.direction.toUpperCase() : "UNAVAILABLE"} (${check.score}/100)`)
+      .join(", ")}
 Stop timeframe: ${timeframeLabel(signal.riskTimeframe)} liquidity + ATR buffer
 Targets: 1.0R / 1.5R / 3.0R from stop loss
 Zone: ${signal.zone!.type.toUpperCase()} ${formatPrice(pair, signal.zone!.bottom)} - ${formatPrice(pair, signal.zone!.top)}
@@ -537,13 +656,14 @@ Price check: ${priceCheck}`;
         executionTimeframe,
         riskTimeframe: signal.riskTimeframe,
         riskBasis: signal.riskBasis,
+        confirmation: signal.confirmation,
         dataSource: `${sourceLabel} (verified)`,
         status: "signal",
 
         zone: signal.zone,
         entrySignal: signal.entryCandle,
         confluences: signal.notes,
-        candleCount: h4Candles.length,
+        candleCount: executionCandles.length,
         confluenceBreakdown: signal.confluences,
         volumeProfile: signal.volumeProfile,
 
@@ -598,7 +718,7 @@ Price check: ${priceCheck}`;
             analysisTimeframe: timeframe,
             executionTimeframe,
             riskTimeframe: signal.riskTimeframe,
-            notes: `AI ${timeframe} analysis; ${executionTimeframe} order; ${signal.riskBasis} SL/TP; ${priceCheck}`,
+            notes: `AI ${timeframe} analysis; ${executionTimeframe} order; HTF ${signal.confirmation.status}; ${signal.riskBasis} SL/TP; ${priceCheck}`,
           },
         });
         executionId = String(queued.order._id);

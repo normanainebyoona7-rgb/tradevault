@@ -1474,6 +1474,12 @@ export function LiveChart({
               <p className="text-xs text-muted-foreground">
                 {s?.orderTypeDescription || analysis.message || "No setup"}
               </p>
+              {s?.executionTimeframe && (
+                <p className="mt-1 text-[11px] font-semibold text-muted-foreground">
+                  {s.executionTimeframe} execution · {s.analysisTimeframe || analysis.timeframe} chart · HTF{" "}
+                  {s.confirmation?.status?.toUpperCase() || "UNAVAILABLE"}
+                </p>
+              )}
             </div>
             <div
               className={`rounded-full px-3 py-1 text-xs font-bold ${

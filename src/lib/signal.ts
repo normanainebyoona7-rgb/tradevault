@@ -1,5 +1,5 @@
 // src/lib/signal.ts
-// Signal orchestrator — H4 setup selection with M5 liquidity/ATR stops and R-multiple TPs.
+// Signal orchestrator — M5 execution setups with liquidity/ATR stops and R-multiple TPs.
 //
 // Confirmed entries can be market orders. A fresh valid zone can also stage a
 // low-confidence limit while waiting for a closed-bar confirmation.

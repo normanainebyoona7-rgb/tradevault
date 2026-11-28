@@ -94,8 +94,9 @@ export function validateTradeLevels(input: TradeLevelsInput): ValidatedTradeLeve
   };
 }
 
-export async function enqueueSignalExecution(signal: ISignal): Promise<IExecutionOrder> {
-  const levels = validateTradeLevels({
+export async function enqueueSignalExecution(
+  signal: ISignal,
+  input: TradeLevelsInput = {
     pair: signal.pair,
     direction: signal.direction,
     orderType: signal.orderType,
@@ -104,28 +105,53 @@ export async function enqueueSignalExecution(signal: ISignal): Promise<IExecutio
     takeProfit1: signal.takeProfit1,
     takeProfit2: signal.takeProfit2,
     takeProfit3: signal.takeProfit3,
-  });
+  },
+  expiresAt: Date = signal.expiresAt
+): Promise<IExecutionOrder> {
+  const levels = validateTradeLevels(input);
   const connection: any = await BrokerConnection.findOne({ ownerEmail: ADMIN_EMAIL }).select("_id").lean();
-  const refreshed = await ExecutionOrder.updateOne(
+  const fields = {
+    connectionId: connection?._id ?? null,
+    pair: levels.pair,
+    direction: levels.direction,
+    orderType: levels.orderType,
+    entry: levels.entry,
+    stopLoss: levels.stopLoss,
+    takeProfit1: levels.takeProfit1,
+    takeProfit2: levels.takeProfit2,
+    takeProfit3: levels.takeProfit3,
+    expiresAt,
+    message: "",
+    nextAttemptAt: new Date(),
+  };
+
+  let order: any = await ExecutionOrder.findOneAndUpdate(
     { signalId: signal._id, status: "pending" },
-    {
-      $set: {
-        connectionId: connection?._id ?? null,
-        pair: levels.pair,
-        direction: levels.direction,
-        orderType: levels.orderType,
-        entry: levels.entry,
-        stopLoss: levels.stopLoss,
-        takeProfit1: levels.takeProfit1,
-        takeProfit2: levels.takeProfit2,
-        takeProfit3: levels.takeProfit3,
-        expiresAt: signal.expiresAt,
-        message: "",
-        nextAttemptAt: new Date(),
-      },
-    }
+    { $set: fields },
+    { new: true }
   );
-  if (refreshed.modifiedCount > 0) {
+
+  if (!order) {
+    try {
+      order = await ExecutionOrder.findOneAndUpdate(
+        { signalId: signal._id },
+        {
+          $setOnInsert: {
+            ...fields,
+            signalId: signal._id,
+            status: "pending",
+          },
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      );
+    } catch (error: any) {
+      if (error?.code !== 11000) throw error;
+      order = await ExecutionOrder.findOne({ signalId: signal._id });
+      if (!order) throw error;
+    }
+  }
+
+  if (order.status === "pending") {
     await Signal.updateOne(
       { _id: signal._id },
       {
@@ -138,31 +164,11 @@ export async function enqueueSignalExecution(signal: ISignal): Promise<IExecutio
           takeProfit1: String(levels.takeProfit1),
           takeProfit2: levels.takeProfit2 ? String(levels.takeProfit2) : "",
           takeProfit3: levels.takeProfit3 ? String(levels.takeProfit3) : "",
-          expiresAt: signal.expiresAt,
+          expiresAt,
         },
       }
     );
   }
-  const order: any = await ExecutionOrder.findOneAndUpdate(
-    { signalId: signal._id },
-    {
-      $setOnInsert: {
-        signalId: signal._id,
-        connectionId: connection?._id ?? null,
-        pair: levels.pair,
-        direction: levels.direction,
-        orderType: levels.orderType,
-        entry: levels.entry,
-        stopLoss: levels.stopLoss,
-        takeProfit1: levels.takeProfit1,
-        takeProfit2: levels.takeProfit2,
-        takeProfit3: levels.takeProfit3,
-        expiresAt: signal.expiresAt,
-        status: "pending",
-      },
-    },
-    { upsert: true, new: true, setDefaultsOnInsert: true }
-  );
 
   await Signal.updateOne(
     { _id: signal._id },
@@ -215,6 +221,9 @@ export async function createExecutableSignal(input: {
     }
   }
 
-  const order = await enqueueSignalExecution(signal);
+  const order = await enqueueSignalExecution(signal, input.levels, input.expiresAt);
+  if (duplicate && order.status === "pending" && input.metadata) {
+    await Signal.updateOne({ _id: signal._id }, { $set: input.metadata });
+  }
   return { signal, order, duplicate };
 }
