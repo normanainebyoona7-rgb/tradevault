@@ -1,5 +1,5 @@
 // src/lib/signal.ts
-// Signal orchestrator — ATR-based SL, risk-multiple TPs, limit/market orders only.
+// Signal orchestrator — H4 setup selection with analysis-timeframe liquidity SL/TPs.
 //
 // Confirmed entries can be market orders. A fresh valid zone can also stage a
 // low-confidence limit while waiting for a closed-bar confirmation.
@@ -7,6 +7,7 @@
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays, VolumeProfile } from "@/lib/overlays";
 import type { VerifiedPrice } from "@/lib/analysis";
+import { detectLiquiditySweeps, detectSwingPoints } from "@/lib/market-structure";
 import {
   detectZones,
   detectEntrySignal,
@@ -76,6 +77,8 @@ export interface TradingSignal {
   confidence: Confidence;
   score: number;
   setupId: string;
+  riskTimeframe: string;
+  riskBasis: string;
   notes: string[];
   candidateType?: "base-departure" | "order-block" | "fvg" | "market-structure";
   priceVerification?: {
@@ -398,19 +401,182 @@ function checkFVGNear(overlays: Overlays, currentPrice: number, direction: "long
   return false;
 }
 
-// ===== TPs — risk multiples =====
-function computeTakeProfits(
+interface LiquidityRiskInput {
+  timeframe: string;
+  candles: Candle[];
+}
+
+interface LiquidityRiskResult {
+  stopLoss: number;
+  takeProfits: [number, number, number];
+  timeframe: string;
+  basis: string;
+  notes: string[];
+}
+
+function uniqueLiquidityLevels(
+  levels: number[],
+  tolerance: number,
+  side: "buy_side" | "sell_side"
+): number[] {
+  const sorted = levels
+    .filter((level) => Number.isFinite(level) && level > 0)
+    .sort((a, b) => a - b);
+  const groups: number[][] = [];
+
+  for (const level of sorted) {
+    const group = groups[groups.length - 1];
+    if (group && Math.abs(level - group[group.length - 1]) <= tolerance) {
+      group.push(level);
+    } else {
+      groups.push([level]);
+    }
+  }
+
+  return groups.map((group) =>
+    side === "buy_side" ? Math.max(...group) : Math.min(...group)
+  );
+}
+
+function timeframeLabel(timeframe: string): string {
+  if (/^\d+m$/.test(timeframe)) return `M${timeframe.slice(0, -1)}`;
+  if (/^\d+H$/.test(timeframe)) return `H${timeframe.slice(0, -1)}`;
+  if (/^\d+D$/.test(timeframe)) return `D${timeframe.slice(0, -1)}`;
+  return timeframe;
+}
+
+function buildLiquidityRisk(
+  pair: string,
   direction: "long" | "short",
   entry: number,
-  stopLoss: number
-): { tp1: number; tp2: number; tp3: number } {
-  const risk = Math.abs(entry - stopLoss);
+  riskInput?: LiquidityRiskInput
+): LiquidityRiskResult {
+  const riskCandles = riskInput?.candles ?? [];
+  const riskTimeframe = riskInput?.timeframe ?? "5m";
+  const label = timeframeLabel(riskTimeframe);
+  const pipSize = calcPipSize(pair);
+  const atr = calcATR(riskCandles, 14);
+  const buffer = Math.max(atr * 0.35, pipSize * 2);
+  const minimumStopDistance = Math.max(atr * 0.75, pipSize * 5);
+  const minimumTargetDistance = Math.max(atr * 0.25, pipSize * 5);
+  const minimumTargetGap = Math.max(atr * 0.2, pipSize * 2);
   const sign = direction === "long" ? 1 : -1;
+  const swings = detectSwingPoints(riskCandles, 2);
+  const sweeps = detectLiquiditySweeps(
+    riskCandles,
+    Math.min(80, Math.max(20, riskCandles.length - 2))
+  );
+  const tolerance = Math.max(atr * 0.1, pipSize * 2);
+  const buySide = uniqueLiquidityLevels(
+    [
+      ...swings.filter((swing) => swing.kind === "high").map((swing) => swing.price),
+      ...sweeps.filter((sweep) => sweep.side === "buy_side").map((sweep) => sweep.level),
+    ],
+    tolerance,
+    "buy_side"
+  );
+  const sellSide = uniqueLiquidityLevels(
+    [
+      ...swings.filter((swing) => swing.kind === "low").map((swing) => swing.price),
+      ...sweeps.filter((sweep) => sweep.side === "sell_side").map((sweep) => sweep.level),
+    ],
+    tolerance,
+    "sell_side"
+  );
+
+  const stopCandidates = (direction === "long" ? sellSide : buySide)
+    .filter((level) => sign * (entry - level) > 0)
+    .sort((a, b) =>
+      direction === "long" ? b - a : a - b
+    );
+  let stopLevel =
+    stopCandidates.find(
+      (level) => Math.abs(entry - level) + buffer >= minimumStopDistance
+    ) ?? null;
+  let stopBasis = "liquidity";
+
+  if (stopLevel == null && riskCandles.length > 0) {
+    const rangeLevel =
+      direction === "long"
+        ? Math.min(...riskCandles.map((candle) => candle.low))
+        : Math.max(...riskCandles.map((candle) => candle.high));
+    if (
+      sign * (entry - rangeLevel) > 0 &&
+      Math.abs(entry - rangeLevel) + buffer >= minimumStopDistance
+    ) {
+      stopLevel = rangeLevel;
+      stopBasis = "range";
+    }
+  }
+
+  const stopLoss =
+    stopLevel != null
+      ? stopLevel - sign * buffer
+      : entry - sign * Math.max(atr * 2, minimumStopDistance);
+  if (stopLevel == null) stopBasis = "atr";
+
+  const targetCandidates = (direction === "long" ? buySide : sellSide)
+    .filter((level) => sign * (level - entry) >= minimumTargetDistance)
+    .sort((a, b) =>
+      direction === "long" ? a - b : b - a
+    );
+  const targets: { price: number; basis: "liquidity" | "extension" }[] = [];
+
+  for (const level of targetCandidates) {
+    const previous = targets[targets.length - 1]?.price;
+    if (
+      previous != null &&
+      sign * (level - previous) < minimumTargetGap
+    ) {
+      continue;
+    }
+    targets.push({ price: level, basis: "liquidity" });
+    if (targets.length === 3) break;
+  }
+
+  while (targets.length < 3) {
+    const previous = targets[targets.length - 1]?.price ?? entry;
+    targets.push({
+      price: previous + sign * Math.max(atr * 0.75, pipSize * 5),
+      basis: "extension",
+    });
+  }
+
+  const notes = [
+    stopLevel != null
+      ? `${label} SL ${stopBasis === "range" ? "at the range extreme" : "beyond liquidity"} ${stopLevel.toFixed(5)} with a ${buffer.toFixed(5)} buffer`
+      : `${label} SL uses a volatility extension because no valid liquidity level was available`,
+  ];
+  targets.forEach((target, index) => {
+    notes.push(
+      target.basis === "liquidity"
+        ? `${label} TP${index + 1} at ${direction === "long" ? "buy" : "sell"}-side liquidity ${target.price.toFixed(5)}`
+        : `${label} TP${index + 1} extended beyond the last available ${label} liquidity level`
+    );
+  });
+
+  const hasVolatilityExtension = targets.some(
+    (target) => target.basis === "extension"
+  );
+  const stopBasisLabel =
+    stopBasis === "liquidity"
+      ? `${label} liquidity SL`
+      : stopBasis === "range"
+        ? `${label} range-extreme SL`
+        : `${label} volatility SL`;
+  const targetBasis = targets.every((target) => target.basis === "extension")
+    ? "volatility extension TPs"
+    : hasVolatilityExtension
+      ? "liquidity TPs + volatility extension"
+      : "liquidity TPs";
+  const basis = `${stopBasisLabel} + ${targetBasis}`;
 
   return {
-    tp1: entry + sign * risk * 1.0,
-    tp2: entry + sign * risk * 1.5,
-    tp3: entry + sign * risk * 3.0,
+    stopLoss,
+    takeProfits: [targets[0].price, targets[1].price, targets[2].price],
+    timeframe: riskTimeframe,
+    basis,
+    notes,
   };
 }
 
@@ -424,7 +590,8 @@ export function buildSignal(
   verifiedPrice?: VerifiedPrice,
   smcBias?: { direction: "long" | "short" | "neutral"; score: number },
   currentPriceOverride?: number,
-  setupPriceOverride?: number
+  setupPriceOverride?: number,
+  riskInput?: LiquidityRiskInput
 ): TradingSignal {
   const pipSize = calcPipSize(pair);
   const currentPrice =
@@ -519,6 +686,8 @@ export function buildSignal(
     confidence: "NEUTRAL",
     score: 0,
     setupId: `neutral:${pair}:${timeframe}:${timestamp}`,
+    riskTimeframe: riskInput?.timeframe ?? timeframe,
+    riskBasis: "unavailable",
     notes: neutralNotes,
     priceVerification,
   });
@@ -654,42 +823,20 @@ export function buildSignal(
     }
   }
 
-  // ===== SL =====
-  const atrStop =
-    direction === "long" ? entryLevel - slDistance : entryLevel + slDistance;
-  const swing =
-    direction === "long"
-      ? overlays.structure.lastSwingLow
-      : overlays.structure.lastSwingHigh;
-  const lastCandle = candles[candles.length - 1];
-  const structuralLevel =
-    direction === "long"
-      ? Math.min(
-          activeZone.bottom,
-          swing?.price ?? activeZone.bottom,
-          lastCandle.low
-        )
-      : Math.max(
-          activeZone.top,
-          swing?.price ?? activeZone.top,
-          lastCandle.high
-        );
-  const structuralStop =
-    direction === "long"
-      ? structuralLevel - atr * 0.25
-      : structuralLevel + atr * 0.25;
-  const structuralDistance = Math.abs(entryLevel - structuralStop);
-  const rawSL =
-    structuralDistance > 0 && structuralDistance <= slDistance * 1.5
-      ? direction === "long"
-        ? Math.min(structuralStop, entryLevel - atr * 0.75)
-        : Math.max(structuralStop, entryLevel + atr * 0.75)
-      : atrStop;
-  const stopBasis =
-    Math.abs(rawSL - atrStop) < 1e-10 ? "2.0 × ATR" : "structure + ATR buffer";
-
-  // ===== TPs =====
-  const tp = computeTakeProfits(direction, entryLevel, rawSL);
+  // ===== LIQUIDITY SL / TPs =====
+  const risk = buildLiquidityRisk(
+    pair,
+    direction,
+    entryLevel,
+    riskInput ?? { timeframe, candles }
+  );
+  const rawSL = risk.stopLoss;
+  const tp = {
+    tp1: risk.takeProfits[0],
+    tp2: risk.takeProfits[1],
+    tp3: risk.takeProfits[2],
+  };
+  const stopBasis = risk.basis;
 
   const riskPips = Math.round(Math.abs(entryLevel - rawSL) / pipSize);
   const rewardPips: [number, number, number] = [
@@ -777,13 +924,16 @@ export function buildSignal(
     `Zone (${activeZone.source}): ${activeZone.type} ${activeZone.bottom.toFixed(5)} - ${activeZone.top.toFixed(5)}`
   );
   notes.push(`Current price: ${currentPrice.toFixed(5)}`);
-  notes.push(`ATR(14): ${atr.toFixed(5)} | SL basis: ${stopBasis}`);
+  notes.push(`${timeframeLabel(timeframe)} ATR(14): ${atr.toFixed(5)} | Risk basis: ${stopBasis}`);
   notes.push(`Entry (${signalLabel}): ${entryLevel.toFixed(5)}`);
   if (convertedToMarket) {
-    notes.push("H4 limit reached live price — converted to an immediate market entry.");
+    notes.push(`${timeframeLabel(timeframe)} limit reached live price — converted to an immediate market entry.`);
   }
+  notes.push(...risk.notes);
   notes.push(`SL: ${rawSL.toFixed(5)} — risk ${riskPips} pips`);
-  notes.push(`TPs: 1.0× / 1.5× / 3.0× risk (R:R 1:1 / 1:1.5 / 1:3)`);
+  notes.push(
+    `TPs: ${tp.tp1.toFixed(5)} / ${tp.tp2.toFixed(5)} / ${tp.tp3.toFixed(5)} (R:R 1:${riskReward[0]} / 1:${riskReward[1]} / 1:${riskReward[2]})`
+  );
   notes.push(`Session: ${sessionInfo.name}`);
   if (volumeProfile) {
     notes.push(
@@ -826,7 +976,10 @@ export function buildSignal(
       probability: entryCandle.probability,
       reason: entryCandle.reason,
     },
-    confluences, volumeProfile, confidence, score, setupId, notes,
+    confluences, volumeProfile, confidence, score, setupId,
+    riskTimeframe: risk.timeframe,
+    riskBasis: risk.basis,
+    notes,
     priceVerification,
   };
 }

@@ -1,6 +1,6 @@
 // src/app/api/analyze-chart/route.ts
-// Analyzes a live chart with cross-source price verification, ATR-based SL,
-// risk-multiple TPs, and an SMC / ICT / supply-demand breakdown.
+// Analyzes a live chart with cross-source price verification, H4 execution setup,
+// M5 liquidity SL/TPs, and an SMC / ICT / supply-demand breakdown.
 // Orders emitted: BUY, SELL, BUY LIMIT, SELL LIMIT.
 // Verified charts always stage an actionable setup; stale or unverified prices fail closed.
 //
@@ -40,6 +40,7 @@ import { sendTelegramSignal } from "@/lib/telegram";
 
 const TIMEFRAMES = new Set(["1m", "5m", "15m", "30m", "1H", "4H", "1D"]);
 const EXECUTION_TIMEFRAME = "4H";
+const RISK_TIMEFRAME = "5m";
 
 function toSmcCandles(candles: ReturnType<typeof getClosedCandles>): SMCCandle[] {
   return candles.map((candle) => ({
@@ -49,6 +50,13 @@ function toSmcCandles(candles: ReturnType<typeof getClosedCandles>): SMCCandle[]
     close: candle.close,
     is_green: candle.is_green,
   }));
+}
+
+function timeframeLabel(timeframe: string): string {
+  if (/^\d+m$/.test(timeframe)) return `M${timeframe.slice(0, -1)}`;
+  if (/^\d+H$/.test(timeframe)) return `H${timeframe.slice(0, -1)}`;
+  if (/^\d+D$/.test(timeframe)) return `D${timeframe.slice(0, -1)}`;
+  return timeframe;
 }
 
 function buildSmcPayload(
@@ -65,9 +73,9 @@ function buildSmcPayload(
     direction: smcSignal?.direction ?? "neutral",
     score: smcSignal?.score ?? 0,
     confidence: smcSignal?.confidence ?? "NEUTRAL",
-    confluences: (smcSignal?.confluences ?? []).map((line) =>
-      line.replace(/^[^\p{L}\p{N}]+/u, "")
-    ),
+    confluences: (smcSignal?.confluences ?? [])
+      .filter((line) => !/\b(?:SL|TPs?|TP[1-3])\b/i.test(line))
+      .map((line) => line.replace(/^[^\p{L}\p{N}]+/u, "")),
     entry: smcSignal?.entry ?? null,
     stopLoss: smcSignal?.stopLoss ?? null,
     takeProfit1: smcSignal?.takeProfit1 ?? null,
@@ -192,9 +200,9 @@ export async function POST(request: Request) {
         ? primaryPromise
         : getCandlesWithSource(pair, executionTimeframe, 340);
     const mtf5Promise =
-      timeframe === "5m"
+      timeframe === RISK_TIMEFRAME
         ? primaryPromise
-        : getCandlesWithSource(pair, "5m", 140);
+        : getCandlesWithSource(pair, RISK_TIMEFRAME, 340);
     const mtf15Promise =
       timeframe === "15m"
         ? primaryPromise
@@ -208,7 +216,7 @@ export async function POST(request: Request) {
     ]);
     const candles = getClosedCandles(dataset.candles, timeframe).slice(-300);
     const h4Candles = getClosedCandles(h4Dataset.candles, executionTimeframe).slice(-300);
-    const mtf5Candles = getClosedCandles(mtf5Dataset.candles, "5m").slice(-120);
+    const mtf5Candles = getClosedCandles(mtf5Dataset.candles, RISK_TIMEFRAME);
     const mtf15Candles = getClosedCandles(mtf15Dataset.candles, "15m").slice(-120);
 
     if (candles.length < 50) {
@@ -326,10 +334,32 @@ export async function POST(request: Request) {
       executionLatest.time + TIMEFRAME_SECONDS[executionTimeframe];
     const h4Mtf5Candles = mtf5Candles
       .filter((candle) => candle.time < executionCloseTime)
-      .slice(-120);
+      .slice(-300);
     const h4Mtf15Candles = mtf15Candles
       .filter((candle) => candle.time < executionCloseTime)
       .slice(-120);
+    if (h4Mtf5Candles.length < 50) {
+      return NextResponse.json(
+        {
+          error: "Insufficient M5 liquidity data",
+          message: `Not enough closed M5 candles to place ${pair} stop-loss and take-profit levels.`,
+        },
+        { status: 409 }
+      );
+    }
+    const riskLatest = h4Mtf5Candles[h4Mtf5Candles.length - 1];
+    const riskGapMs =
+      executionCloseTime * 1000 -
+      (riskLatest.time + TIMEFRAME_SECONDS[RISK_TIMEFRAME]) * 1000;
+    if (riskGapMs > 15 * 60_000) {
+      return NextResponse.json(
+        {
+          error: "M5 liquidity data is stale",
+          message: "The latest M5 liquidity candle is missing near the H4 setup close. Analysis is paused until fresh M5 data is available.",
+        },
+        { status: 409 }
+      );
+    }
     const executionOverlays = computeOverlays(pair, h4Candles);
     const smc = buildSmcPayload(
       pair,
@@ -346,7 +376,8 @@ export async function POST(request: Request) {
       executionVerified,
       { direction: smc.direction, score: smc.score },
       currentPrice,
-      executionLatest.close
+      executionLatest.close,
+      { timeframe: RISK_TIMEFRAME, candles: h4Mtf5Candles }
     );
     const structureLine = executionOverlays.structure.lastEvent
       ? `${executionOverlays.structure.lastEvent.type} ${executionOverlays.structure.lastEvent.direction}`
@@ -440,13 +471,14 @@ export async function POST(request: Request) {
     const analysisText = `${signal.signalLabel} — ${pair} (${timeframe} analysis → ${executionTimeframe} order)
 
 Order timeframe: ${executionTimeframe}
+Risk timeframe: ${timeframeLabel(signal.riskTimeframe)} liquidity
 Zone: ${signal.zone!.type.toUpperCase()} ${formatPrice(pair, signal.zone!.bottom)} - ${formatPrice(pair, signal.zone!.top)}
 Zone source: ${signal.zone!.source}
 Entry: ${formatPrice(pair, signal.entry)}
-Stop loss (structure / ATR): ${formatPrice(pair, signal.stopLoss)}
-TP1 (1.0R): ${formatPrice(pair, signal.takeProfit1)}
-TP2 (1.5R): ${formatPrice(pair, signal.takeProfit2)}
-TP3 (3.0R): ${formatPrice(pair, signal.takeProfit3)}
+Stop loss (${timeframeLabel(signal.riskTimeframe)} liquidity): ${formatPrice(pair, signal.stopLoss)}
+TP1 (${timeframeLabel(signal.riskTimeframe)} liquidity): ${formatPrice(pair, signal.takeProfit1)}
+TP2 (${timeframeLabel(signal.riskTimeframe)} liquidity): ${formatPrice(pair, signal.takeProfit2)}
+TP3 (${timeframeLabel(signal.riskTimeframe)} liquidity): ${formatPrice(pair, signal.takeProfit3)}
 
 Confidence: ${signal.confidence} (${signal.score}/100)
 Risk: ${signal.riskPips} pips
@@ -462,7 +494,15 @@ Price check: ${priceCheck}`;
     const payload = {
       status: "signal",
       analysis: analysisText,
-      smc,
+      smc: {
+        ...smc,
+        stopLoss: signal.stopLoss,
+        takeProfit1: signal.takeProfit1,
+        takeProfit2: signal.takeProfit2,
+        takeProfit3: signal.takeProfit3,
+        riskTimeframe: signal.riskTimeframe,
+        riskBasis: signal.riskBasis,
+      },
       signal: {
         direction: signal.direction,
         orderType: uiOrderType,
@@ -494,6 +534,8 @@ Price check: ${priceCheck}`;
         timeframe: executionTimeframe,
         analysisTimeframe: timeframe,
         executionTimeframe,
+        riskTimeframe: signal.riskTimeframe,
+        riskBasis: signal.riskBasis,
         dataSource: `${sourceLabel} (verified)`,
         status: "signal",
 
@@ -554,7 +596,8 @@ Price check: ${priceCheck}`;
             timeframe: executionTimeframe,
             analysisTimeframe: timeframe,
             executionTimeframe,
-            notes: `AI ${timeframe} analysis; ${executionTimeframe} order; ${priceCheck}`,
+            riskTimeframe: signal.riskTimeframe,
+            notes: `AI ${timeframe} analysis; ${executionTimeframe} order; ${signal.riskBasis} SL/TP; ${priceCheck}`,
           },
         });
         executionId = String(queued.order._id);

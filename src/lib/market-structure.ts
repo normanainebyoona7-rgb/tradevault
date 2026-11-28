@@ -52,7 +52,10 @@ export interface Killzone {
   endHourUtc: number;
 }
 
-function swingPoints(candles: Candle[], lookback: number = 2): StructureSwing[] {
+export function detectSwingPoints(
+  candles: Candle[],
+  lookback: number = 2
+): StructureSwing[] {
   const points: StructureSwing[] = [];
   for (let i = lookback; i < candles.length - lookback; i++) {
     const c = candles[i];
@@ -78,7 +81,7 @@ export function detectMarketStructure(candles: Candle[]): MarketStructure {
   };
   if (candles.length < 20) return empty;
 
-  const swings = swingPoints(candles, 2);
+  const swings = detectSwingPoints(candles, 2);
   const highs = swings.filter((s) => s.kind === "high");
   const lows = swings.filter((s) => s.kind === "low");
 
