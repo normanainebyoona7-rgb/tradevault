@@ -1,8 +1,6 @@
 // src/app/api/analyze-chart/route.ts
-// Analyzes a live chart with cross-source price verification, M5 execution setup,
-// M15/H1/H4 confirmation, M5 liquidity/ATR stops, and R-multiple TPs.
-// Orders emitted: BUY, SELL, BUY LIMIT, SELL LIMIT.
-// Verified charts always stage an actionable setup; stale or unverified prices fail closed.
+// H4 institutional bias, H1 supply/demand and liquidity setup, M15 confirmation.
+// Analysis emits only BUY_LIMIT or SELL_LIMIT with H1 liquidity/ATR stops.
 //
 // Tier gating: free = TP1 only, vip = TP1+TP2, vvip = TP1..TP3 + descriptions.
 // Admins (by email) bypass tier gating and always get vvip access.
@@ -21,7 +19,7 @@ import {
   type Candle,
 } from "@/lib/data/candles";
 import { computeOverlays } from "@/lib/overlays";
-import { buildSignal } from "@/lib/signal";
+import { buildInstitutionalSignal } from "@/lib/signal";
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS, formatPrice } from "@/lib/pairs";
 import {
@@ -40,31 +38,11 @@ import { createExecutableSignal } from "@/lib/broker/signal-execution";
 import { sendTelegramSignal } from "@/lib/telegram";
 
 const TIMEFRAMES = new Set(["1m", "5m", "15m", "30m", "1H", "4H", "1D"]);
-const EXECUTION_TIMEFRAME = "5m";
-const RISK_TIMEFRAME = "5m";
-const CONFIRMATION_TIMEFRAMES = ["15m", "1H", "4H"] as const;
-
-type ConfirmationTimeframe = (typeof CONFIRMATION_TIMEFRAMES)[number];
-type TradeDirection = "long" | "short";
-
-interface TimeframeConfirmation {
-  timeframe: ConfirmationTimeframe;
-  direction: "long" | "short" | "neutral";
-  score: number;
-  confidence: string;
-  candleCount: number;
-  available: boolean;
-}
-
-interface ConfirmationSummary {
-  status: "strong" | "partial" | "mixed" | "conflict" | "unavailable";
-  scoreAdjustment: number;
-  supporting: number;
-  opposing: number;
-  unavailable: number;
-  checks: TimeframeConfirmation[];
-  notes: string[];
-}
+const BIAS_TIMEFRAME = "4H" as const;
+const SETUP_TIMEFRAME = "1H" as const;
+const ENTRY_TIMEFRAME = "15m" as const;
+const EXECUTION_TIMEFRAME = ENTRY_TIMEFRAME;
+const RISK_TIMEFRAME = SETUP_TIMEFRAME;
 
 function toSmcCandles(candles: ReturnType<typeof getClosedCandles>): SMCCandle[] {
   return candles.map((candle) => ({
@@ -92,78 +70,6 @@ function candlesClosedBy(
   return getClosedCandles(candles, timeframe)
     .filter((candle) => candle.time + seconds <= closeTime)
     .slice(-300);
-}
-
-function buildConfirmationChecks(
-  pair: string,
-  candlesByTimeframe: Record<ConfirmationTimeframe, Candle[]>,
-  closeTime: number
-): TimeframeConfirmation[] {
-  return CONFIRMATION_TIMEFRAMES.map((timeframe) => {
-    const candles = candlesByTimeframe[timeframe];
-    const latest = candles.at(-1);
-    const latestCloseTime = latest
-      ? (latest.time + TIMEFRAME_SECONDS[timeframe]) * 1000
-      : 0;
-    const fresh =
-      latest != null &&
-      closeTime - latestCloseTime <= TIMEFRAME_SECONDS[timeframe] * 1000 + 5 * 60_000;
-    const smc = candles.length >= 50 && fresh
-      ? buildSMCSignal(pair, toSmcCandles(candles))
-      : null;
-    return {
-      timeframe,
-      direction: smc?.direction ?? "neutral",
-      score: smc?.score ?? 0,
-      confidence: smc?.confidence ?? "NEUTRAL",
-      candleCount: candles.length,
-      available: smc != null,
-    };
-  });
-}
-
-function summarizeConfirmation(
-  direction: TradeDirection,
-  checks: TimeframeConfirmation[]
-): ConfirmationSummary {
-  const supporting = checks.filter((check) => check.direction === direction).length;
-  const opposing = checks.filter(
-    (check) => check.direction !== "neutral" && check.direction !== direction
-  ).length;
-  const unavailable = checks.length - supporting - opposing;
-
-  let status: ConfirmationSummary["status"];
-  let scoreAdjustment: number;
-  if (supporting === checks.length) {
-    status = "strong";
-    scoreAdjustment = 15;
-  } else if (supporting > 0 && opposing === 0) {
-    status = "partial";
-    scoreAdjustment = 8;
-  } else if (supporting > 0 && opposing > 0) {
-    status = "mixed";
-    scoreAdjustment = -10;
-  } else if (opposing > 0) {
-    status = "conflict";
-    scoreAdjustment = -20;
-  } else {
-    status = "unavailable";
-    scoreAdjustment = 0;
-  }
-
-  const notes = checks.map((check) => {
-    const bias = check.available
-      ? check.direction === "neutral"
-        ? "NEUTRAL"
-        : check.direction.toUpperCase()
-      : "UNAVAILABLE";
-    return `${timeframeLabel(check.timeframe)} confirmation: ${bias} (${check.score}/100, ${check.candleCount} closed candles)`;
-  });
-  notes.push(
-    `HTF confirmation: ${status} (${supporting} supporting, ${opposing} opposing, ${unavailable} unavailable)`
-  );
-
-  return { status, scoreAdjustment, supporting, opposing, unavailable, checks, notes };
 }
 
 function buildSmcPayload(
@@ -299,34 +205,27 @@ export async function POST(request: Request) {
       );
     }
 
-    const executionTimeframe = EXECUTION_TIMEFRAME;
-    const usesM5Execution = timeframe !== executionTimeframe;
     const primaryPromise = getCandlesWithSource(pair, timeframe, 340);
-    const executionPromise =
-      timeframe === executionTimeframe
-        ? primaryPromise
-        : getCandlesWithSource(pair, executionTimeframe, 340);
-    const mtf15Promise =
-      timeframe === "15m" ? primaryPromise : getCandlesWithSource(pair, "15m", 340);
-    const h1Promise =
-      timeframe === "1H" ? primaryPromise : getCandlesWithSource(pair, "1H", 340);
     const h4Promise =
-      timeframe === "4H" ? primaryPromise : getCandlesWithSource(pair, "4H", 340);
+      timeframe === BIAS_TIMEFRAME
+        ? primaryPromise
+        : getCandlesWithSource(pair, BIAS_TIMEFRAME, 340);
+    const h1Promise =
+      timeframe === SETUP_TIMEFRAME
+        ? primaryPromise
+        : getCandlesWithSource(pair, SETUP_TIMEFRAME, 340);
+    const m15Promise =
+      timeframe === ENTRY_TIMEFRAME
+        ? primaryPromise
+        : getCandlesWithSource(pair, ENTRY_TIMEFRAME, 340);
 
-    const [dataset, executionDataset, mtf15Dataset, h1Dataset, h4Dataset] =
-      await Promise.all([
-        primaryPromise,
-        executionPromise,
-        mtf15Promise,
-        h1Promise,
-        h4Promise,
-      ]);
+    const [dataset, h4Dataset, h1Dataset, m15Dataset] = await Promise.all([
+      primaryPromise,
+      h4Promise,
+      h1Promise,
+      m15Promise,
+    ]);
     const candles = getClosedCandles(dataset.candles, timeframe).slice(-300);
-    const executionCandles = getClosedCandles(
-      executionDataset.candles,
-      executionTimeframe
-    ).slice(-300);
-
     if (candles.length < 50) {
       return NextResponse.json(
         {
@@ -337,198 +236,178 @@ export async function POST(request: Request) {
       );
     }
 
-    const latest = candles[candles.length - 1];
-    const candleAgeMs =
-      Date.now() - (latest.time + TIMEFRAME_SECONDS[timeframe]) * 1000;
-    const staleAfterMs =
+    const chartLatest = candles[candles.length - 1];
+    const chartAgeMs =
+      Date.now() - (chartLatest.time + TIMEFRAME_SECONDS[timeframe]) * 1000;
+    const chartStaleAfterMs =
       timeframe === "1D"
         ? 3 * 86400_000
         : Math.max(TIMEFRAME_SECONDS[timeframe] * 3000, 15 * 60_000);
-    if (candleAgeMs > staleAfterMs) {
+    if (chartAgeMs > chartStaleAfterMs) {
       return NextResponse.json(
         {
           error: "Market data is stale",
-          message: `The latest closed ${timeframe} candle is ${Math.round(candleAgeMs / 60000)} minutes old. Analysis is paused until fresh market data is available.`,
+          message: `The latest closed ${timeframe} candle is ${Math.round(chartAgeMs / 60000)} minutes old. Analysis is paused until fresh market data is available.`,
         },
         { status: 409 }
       );
     }
 
-    const marketCandle = dataset.candles.at(-1);
+    const m15Closed = getClosedCandles(m15Dataset.candles, ENTRY_TIMEFRAME).slice(-300);
+    if (m15Closed.length < 100) {
+      return NextResponse.json(
+        {
+          error: "Insufficient M15 market data",
+          message: `Not enough closed M15 candles to validate the ${pair} setup.`,
+        },
+        { status: 409 }
+      );
+    }
+
+    const m15Latest = m15Closed[m15Closed.length - 1];
+    const closeTime = m15Latest.time + TIMEFRAME_SECONDS[ENTRY_TIMEFRAME];
+    const h4Candles = candlesClosedBy(h4Dataset.candles, BIAS_TIMEFRAME, closeTime);
+    const h1Candles = candlesClosedBy(h1Dataset.candles, SETUP_TIMEFRAME, closeTime);
+    const m15Candles = candlesClosedBy(m15Dataset.candles, ENTRY_TIMEFRAME, closeTime);
+
+    for (const [label, timeframeCandles, timeframe] of [
+      ["H4", h4Candles, BIAS_TIMEFRAME],
+      ["H1", h1Candles, SETUP_TIMEFRAME],
+      ["M15", m15Candles, ENTRY_TIMEFRAME],
+    ] as const) {
+      if (timeframeCandles.length < 100) {
+        return NextResponse.json(
+          {
+            error: `Insufficient ${label} market data`,
+            message: `Not enough closed ${label} candles for the institutional ${pair} analysis.`,
+          },
+          { status: 409 }
+        );
+      }
+      const latestClosed = timeframeCandles[timeframeCandles.length - 1];
+      const ageMs =
+        closeTime * 1000 - (latestClosed.time + TIMEFRAME_SECONDS[timeframe]) * 1000;
+      const maxAgeMs = TIMEFRAME_SECONDS[timeframe] * 1000 + 10 * 60_000;
+      if (ageMs > maxAgeMs) {
+        return NextResponse.json(
+          {
+            error: `${label} market data is stale`,
+            message: `The latest closed ${label} candle is ${Math.round(ageMs / 60000)} minutes behind the M15 cutoff. No order was queued.`,
+          },
+          { status: 409 }
+        );
+      }
+    }
+
+    if (Date.now() - closeTime * 1000 > 2 * TIMEFRAME_SECONDS[ENTRY_TIMEFRAME] * 1000) {
+      return NextResponse.json(
+        {
+          error: "M15 market data is stale",
+          message: "The latest closed M15 candle is too old. No order was queued.",
+        },
+        { status: 409 }
+      );
+    }
+
+    const marketCandle = m15Dataset.candles.at(-1);
     if (
       !marketCandle ||
-      marketCandle.time < latest.time ||
+      marketCandle.time < m15Latest.time ||
       !Number.isFinite(marketCandle.close) ||
       marketCandle.close <= 0
     ) {
       return NextResponse.json(
         {
           error: "Live price unavailable",
-          message: "The latest server candle does not contain a usable market price.",
+          message: "The latest M15 server candle does not contain a usable market price.",
         },
         { status: 409 }
       );
     }
 
-    if (executionCandles.length < 50) {
-      return NextResponse.json(
-        {
-          error: "Insufficient M5 market data",
-          message: `Not enough closed M5 candles to build the ${pair} order.`,
-        },
-        { status: 409 }
-      );
-    }
-
-    const executionLatest = executionCandles[executionCandles.length - 1];
-    const executionAgeMs =
-      Date.now() - (executionLatest.time + TIMEFRAME_SECONDS[executionTimeframe]) * 1000;
-    const executionStaleAfterMs = Math.max(
-      TIMEFRAME_SECONDS[executionTimeframe] * 3000,
-      15 * 60_000
-    );
-    if (executionAgeMs > executionStaleAfterMs) {
-      return NextResponse.json(
-        {
-          error: "M5 market data is stale",
-          message: `The latest closed M5 candle is ${Math.round(executionAgeMs / 60000)} minutes old. The MT5 order is paused until fresh M5 data is available.`,
-        },
-        { status: 409 }
-      );
-    }
-
-    const executionMarketCandle = executionDataset.candles.at(-1);
-    if (
-      !executionMarketCandle ||
-      executionMarketCandle.time < executionLatest.time ||
-      !Number.isFinite(executionMarketCandle.close) ||
-      executionMarketCandle.close <= 0
-    ) {
-      return NextResponse.json(
-        {
-          error: "M5 live price unavailable",
-          message: "The latest M5 server candle does not contain a usable order price.",
-        },
-        { status: 409 }
-      );
-    }
-
-    const executionVerified = await getVerifiedPrice(pair, {
-      price: executionMarketCandle.close,
-      rawPrice: executionDataset.basisAdjustment?.rawPrice,
-      source: executionDataset.source,
-      timeframe: executionTimeframe,
-      time: executionMarketCandle.time,
+    const verifiedPrice = await getVerifiedPrice(pair, {
+      price: marketCandle.close,
+      rawPrice: m15Dataset.basisAdjustment?.rawPrice,
+      source: m15Dataset.source,
+      timeframe: ENTRY_TIMEFRAME,
+      time: marketCandle.time,
     });
-    if (!executionVerified.ok) {
+    if (!verifiedPrice.ok) {
       return NextResponse.json(
         {
-          error: usesM5Execution ? "M5 price verification failed" : "Price verification failed",
+          error: "Price verification failed",
           message:
-            executionVerified.reason ||
-            "The M5 order price could not be cross-validated. No trade was queued.",
+            verifiedPrice.reason ||
+            "The M15 limit price could not be cross-validated. No trade was queued.",
         },
         { status: 409 }
       );
     }
 
     const currentPrice =
-      executionVerified.comparisonSource !== "yahoo" &&
-      executionVerified.comparisonPrice != null
-        ? executionVerified.comparisonPrice
-        : executionMarketCandle.close;
-    const executionCloseTime =
-      executionLatest.time + TIMEFRAME_SECONDS[executionTimeframe];
-    const confirmationCandles: Record<ConfirmationTimeframe, Candle[]> = {
-      "15m": candlesClosedBy(mtf15Dataset.candles, "15m", executionCloseTime),
-      "1H": candlesClosedBy(h1Dataset.candles, "1H", executionCloseTime),
-      "4H": candlesClosedBy(h4Dataset.candles, "4H", executionCloseTime),
-    };
-    const confirmationChecks = buildConfirmationChecks(
+      verifiedPrice.comparisonSource !== "yahoo" &&
+      verifiedPrice.comparisonPrice != null
+        ? verifiedPrice.comparisonPrice
+        : marketCandle.close;
+    const h4Overlays = computeOverlays(pair, h4Candles);
+    const h1Overlays = computeOverlays(pair, h1Candles);
+    const m15Overlays = computeOverlays(pair, m15Candles);
+    const result = buildInstitutionalSignal({
       pair,
-      confirmationCandles,
-      executionCloseTime * 1000
-    );
-    const executionOverlays = computeOverlays(pair, executionCandles);
-    const smcBase = buildSmcPayload(
-      pair,
-      toSmcCandles(executionCandles),
-      executionOverlays
-    );
-    const baseSignal = buildSignal(
-      pair,
-      executionTimeframe,
-      executionCandles,
-      executionOverlays,
-      executionVerified,
-      { direction: smcBase.direction, score: smcBase.score },
+      candles: { "4H": h4Candles, "1H": h1Candles, "15m": m15Candles },
+      overlays: { "4H": h4Overlays, "1H": h1Overlays, "15m": m15Overlays },
+      verifiedPrice,
       currentPrice,
-      executionLatest.close,
-      { timeframe: RISK_TIMEFRAME, candles: executionCandles }
-    );
+    });
 
-    if (baseSignal.direction === "neutral") {
+    if (!result.setup) {
       return NextResponse.json(
         {
-          error: "No tradeable setup",
-          message:
-            baseSignal.notes.find((note) => !note.startsWith("Neutral")) ||
-            "The M5 chart does not contain enough market structure to stage a safe order.",
+          error: "No institutional setup",
+          message: result.reason,
+          strategy: {
+            biasTimeframe: BIAS_TIMEFRAME,
+            setupTimeframe: SETUP_TIMEFRAME,
+            entryTimeframe: ENTRY_TIMEFRAME,
+            liquidityTimeframe: RISK_TIMEFRAME,
+          },
         },
         { status: 409 }
       );
     }
-
-    const confirmation = summarizeConfirmation(baseSignal.direction, confirmationChecks);
-    const confirmedScore = Math.min(
-      100,
-      Math.max(0, baseSignal.score + confirmation.scoreAdjustment)
-    );
-    const signal = {
-      ...baseSignal,
-      score: confirmedScore,
-      confidence: confirmedScore >= 75 ? "HIGH" : confirmedScore >= 55 ? "MEDIUM" : "LOW",
-      notes: [...baseSignal.notes, ...confirmation.notes],
-      confirmation,
-    } as const;
-    const smcScore = Math.min(100, Math.max(0, smcBase.score + confirmation.scoreAdjustment));
+    const signal = result.setup;
+    const smcBase = buildSmcPayload(pair, toSmcCandles(h1Candles), h1Overlays);
     const smc = {
       ...smcBase,
-      score: smcScore,
-      confidence:
-        smcBase.direction === "neutral"
-          ? "NEUTRAL"
-          : smcScore >= 70
-            ? "HIGH"
-            : smcScore >= 50
-              ? "MEDIUM"
-              : "LOW",
-      confluences: [...smcBase.confluences, ...confirmation.notes],
-      mtfAlignment: confirmation.status,
-      confirmation,
+      direction: signal.direction,
+      score: signal.score,
+      confidence: signal.confidence,
+      confluences: [...smcBase.confluences, ...signal.notes],
+      mtfAlignment: signal.confirmation.status,
+      confirmation: signal.confirmation,
     };
-    const structureLine = executionOverlays.structure.lastEvent
-      ? `${executionOverlays.structure.lastEvent.type} ${executionOverlays.structure.lastEvent.direction}`
-      : `structure ${executionOverlays.structure.trend}`;
-    const pdLine = executionOverlays.premiumDiscount
-      ? `${executionOverlays.premiumDiscount.zone} (${(executionOverlays.premiumDiscount.position * 100).toFixed(0)}% of range)`
+    const structureLine = h1Overlays.structure.lastEvent
+      ? `${h1Overlays.structure.lastEvent.type} ${h1Overlays.structure.lastEvent.direction}`
+      : `structure ${h1Overlays.structure.trend}`;
+    const pdLine = h1Overlays.premiumDiscount
+      ? `${h1Overlays.premiumDiscount.zone} (${(h1Overlays.premiumDiscount.position * 100).toFixed(0)}% of range)`
       : "range unknown";
-    const priceCheck = `Verified: ${executionVerified.primarySource} vs ${executionVerified.comparisonSource} (${executionVerified.diffPct.toFixed(3)}% difference)`;
-    const sourceLabel = executionDataset.basisAdjustment
+    const priceCheck = `Verified: ${verifiedPrice.primarySource} vs ${verifiedPrice.comparisonSource} (${verifiedPrice.diffPct.toFixed(3)}% difference)`;
+    const sourceLabel = m15Dataset.basisAdjustment
       ? "server Yahoo futures candles basis-aligned to Swissquote spot + independent price verification"
-      : `server ${executionDataset.source} candles`;
-    const volumeLine = executionOverlays.volumeProfile
-      ? `Volume profile (${executionOverlays.volumeProfile.source}): POC ${formatPrice(pair, executionOverlays.volumeProfile.poc)} | VAH ${formatPrice(pair, executionOverlays.volumeProfile.vah)} | VAL ${formatPrice(pair, executionOverlays.volumeProfile.val)}`
+      : `server ${m15Dataset.source} candles`;
+    const volumeLine = h1Overlays.volumeProfile
+      ? `Volume profile (${h1Overlays.volumeProfile.source}): POC ${formatPrice(pair, h1Overlays.volumeProfile.poc)} | VAH ${formatPrice(pair, h1Overlays.volumeProfile.vah)} | VAL ${formatPrice(pair, h1Overlays.volumeProfile.val)}`
       : "Volume profile: unavailable";
 
     const isLong = signal.direction === "long";
     const zoneHeight = Math.abs(signal.zone!.top - signal.zone!.bottom);
     const swingStart = isLong
-      ? executionOverlays.structure.lastSwingLow?.price ?? signal.zone!.bottom
-      : executionOverlays.structure.lastSwingHigh?.price ?? signal.zone!.top;
+      ? h1Overlays.structure.lastSwingLow?.price ?? signal.zone!.bottom
+      : h1Overlays.structure.lastSwingHigh?.price ?? signal.zone!.top;
     const swingEnd = isLong
-      ? executionOverlays.structure.lastSwingHigh?.price ?? signal.zone!.top
-      : executionOverlays.structure.lastSwingLow?.price ?? signal.zone!.bottom;
+      ? h1Overlays.structure.lastSwingHigh?.price ?? signal.zone!.top
+      : h1Overlays.structure.lastSwingLow?.price ?? signal.zone!.bottom;
     const swingRange = Math.abs(swingEnd - swingStart);
     const fibDirection = isLong ? 1 : -1;
 
@@ -567,28 +446,21 @@ export async function POST(request: Request) {
       tradeManagement.push("Trail SL above new bearish large range candles");
     }
 
-    let uiOrderType: string;
-    let uiOrderDesc: string;
-
-    if (signal.orderType === "market") {
-      uiOrderType = isLong ? "MARKET_BUY" : "MARKET_SELL";
-      uiOrderDesc = isLong
-        ? `${usesM5Execution ? "M5 " : ""}Market Buy — enter now`
-        : `${usesM5Execution ? "M5 " : ""}Market Sell — enter now`;
-    } else {
-      uiOrderType = isLong ? "BUY_LIMIT" : "SELL_LIMIT";
-      uiOrderDesc = isLong
-        ? `${usesM5Execution ? "M5 " : ""}Buy Limit — place pending below price`
-        : `${usesM5Execution ? "M5 " : ""}Sell Limit — place pending above price`;
-    }
+    const uiOrderType = isLong ? "BUY_LIMIT" : "SELL_LIMIT";
+    const uiOrderDesc = isLong
+      ? "M15 Buy Limit — pending below price at an H4-aligned institutional demand zone"
+      : "M15 Sell Limit — pending above price at an H4-aligned institutional supply zone";
 
     const direction = isLong ? "LONG" : "SHORT";
 
-    const analysisText = `${signal.signalLabel} — ${pair} (${timeframe} analysis → ${executionTimeframe} order)
+    const analysisText = `${signal.signalLabel} — ${pair} (${timeframe} chart; fixed institutional strategy)
 
-Order timeframe: ${executionTimeframe}
+H4: directional bias, market structure, premium/discount, major supply/demand
+H1: validated institutional order block, displacement, FVG overlap, liquidity sweep, volume profile, stop liquidity
+M15: confirmation and limit-entry timing
+Execution: ${uiOrderType} only — no market-order conversion
 Confirmation: ${signal.confirmation.status.toUpperCase()} — ${signal.confirmation.checks
-      .map((check) => `${timeframeLabel(check.timeframe)} ${check.available ? check.direction.toUpperCase() : "UNAVAILABLE"} (${check.score}/100)`)
+      .map((check) => `${timeframeLabel(check.timeframe)} ${check.role} ${check.direction.toUpperCase()} (${check.score}/100)`)
       .join(", ")}
 Stop timeframe: ${timeframeLabel(signal.riskTimeframe)} liquidity + ATR buffer
 Targets: 1.0R / 1.5R / 3.0R from stop loss
@@ -649,21 +521,27 @@ Price check: ${priceCheck}`;
         confidenceScore: signal.score,
         signalScore: signal.score,
         setupId: signal.setupId,
-        candleTime: executionLatest.time,
+        candleTime: m15Latest.time,
 
-        timeframe: executionTimeframe,
+        timeframe: ENTRY_TIMEFRAME,
         analysisTimeframe: timeframe,
-        executionTimeframe,
+        executionTimeframe: ENTRY_TIMEFRAME,
         riskTimeframe: signal.riskTimeframe,
         riskBasis: signal.riskBasis,
         confirmation: signal.confirmation,
+        institutional: signal.institutional,
         dataSource: `${sourceLabel} (verified)`,
         status: "signal",
 
         zone: signal.zone,
         entrySignal: signal.entryCandle,
         confluences: signal.notes,
-        candleCount: executionCandles.length,
+        candleCount: m15Candles.length,
+        timeframeCandleCounts: {
+          "4H": h4Candles.length,
+          "1H": h1Candles.length,
+          "15m": m15Candles.length,
+        },
         confluenceBreakdown: signal.confluences,
         volumeProfile: signal.volumeProfile,
 
@@ -688,9 +566,7 @@ Price check: ${priceCheck}`;
     if (body.autoExecute === true && isAdminEmail((session as any)?.email)) {
       try {
         const dedupeKey = signal.setupId.slice(0, 180);
-        const expiresAt = new Date(
-          Date.now() + (signal.orderType === "market" ? 5 : 30) * 60 * 1000
-        );
+        const expiresAt = new Date(Date.now() + 4 * 60 * 60 * 1000);
         const queued = await createExecutableSignal({
           levels: {
             pair,
@@ -714,11 +590,12 @@ Price check: ${priceCheck}`;
             confidence: signal.confidence,
             score: signal.score,
             session: signal.confluences.session,
-            timeframe: executionTimeframe,
+            timeframe: ENTRY_TIMEFRAME,
             analysisTimeframe: timeframe,
-            executionTimeframe,
+            executionTimeframe: ENTRY_TIMEFRAME,
             riskTimeframe: signal.riskTimeframe,
-            notes: `AI ${timeframe} analysis; ${executionTimeframe} order; HTF ${signal.confirmation.status}; ${signal.riskBasis} SL/TP; ${priceCheck}`,
+            notes: `AI ${timeframe} chart; H4 bias; H1 institutional setup/liquidity; M15 limit entry; ${signal.confirmation.status}; ${signal.riskBasis} SL/TP; ${priceCheck}`,
+            institutional: signal.institutional,
           },
         });
         executionId = String(queued.order._id);

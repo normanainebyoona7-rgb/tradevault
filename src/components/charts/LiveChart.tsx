@@ -1476,8 +1476,7 @@ export function LiveChart({
               </p>
               {s?.executionTimeframe && (
                 <p className="mt-1 text-[11px] font-semibold text-muted-foreground">
-                  {s.executionTimeframe} execution · {s.analysisTimeframe || analysis.timeframe} chart · HTF{" "}
-                  {s.confirmation?.status?.toUpperCase() || "UNAVAILABLE"}
+                  H4 bias · H1 setup/liquidity · M15 limit entry · {s.analysisTimeframe || analysis.timeframe} chart
                 </p>
               )}
             </div>
@@ -1539,9 +1538,7 @@ export function LiveChart({
                 : "border-border bg-card text-muted-foreground"
             }`}>
               {analysis.executionQueued
-                ? s?.orderType?.startsWith("MARKET")
-                  ? "Immediate market entry queued for the connected executor."
-                  : "Pending limit queued for the connected executor."
+                ? "Pending institutional limit queued for the connected executor."
                 : analysis.duplicate
                   ? `Existing setup already ${analysis.executionStatus || "queued"}; no duplicate order sent.`
                   : `Executor status: ${analysis.executionStatus || "pending"}.`}
@@ -1579,16 +1576,10 @@ export function LiveChart({
           {analysis.smc?.volumeProfile && (
             <div className="mt-3 rounded-lg border border-border bg-card px-3 py-2 text-xs text-muted-foreground">
               <span className="font-bold text-foreground">Volume profile</span>{" "}
-              ({analysis.smc.volumeProfile.source === "range-proxy" ? "estimated" : "feed volume"})
+              ({analysis.smc.volumeProfile.source === "range-proxy" ? "estimated, not used for entries" : "feed tick volume"})
               {" · "}POC {formatPrice(analysis.pair, analysis.smc.volumeProfile.poc)}
               {" · "}VAH {formatPrice(analysis.pair, analysis.smc.volumeProfile.vah)}
               {" · "}VAL {formatPrice(analysis.pair, analysis.smc.volumeProfile.val)}
-            </div>
-          )}
-
-          {s?.entrySignal?.type === "none" && s?.orderType?.includes("LIMIT") && (
-            <div className="mt-3 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs font-semibold text-warning">
-              Low-confidence limit staged at the zone. No closed-bar confirmation yet.
             </div>
           )}
 

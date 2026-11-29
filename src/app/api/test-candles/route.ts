@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { TIMEFRAME_SECONDS, getCandlesWithSource } from "@/lib/data/candles";
+import { TIMEFRAME_SECONDS, getCandlesWithSource, getClosedCandles } from "@/lib/data/candles";
 import { computeOverlays } from "@/lib/overlays";
 import { PAIRS } from "@/lib/pairs";
 
@@ -25,16 +25,17 @@ export async function GET(request: Request) {
   }
 
   const dataset = await getCandlesWithSource(pair, timeframe, 300);
+  const candles = getClosedCandles(dataset.candles, timeframe);
   const overlays =
-    includeOverlays && dataset.candles.length > 0
-      ? computeOverlays(pair, dataset.candles)
+    includeOverlays && candles.length > 0
+      ? computeOverlays(pair, candles)
       : null;
 
   return NextResponse.json({
     pair,
     timeframe,
-    count: dataset.candles.length,
-    candles: dataset.candles,
+    count: candles.length,
+    candles,
     overlays,
     source: dataset.source,
     basisAdjustment: dataset.basisAdjustment,
