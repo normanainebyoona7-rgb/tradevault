@@ -93,11 +93,22 @@ function palette() {
   };
 }
 
+interface ChartSetup {
+  pair: string;
+  direction: "long" | "short";
+  zone: { top: number; bottom: number; formedAt: number };
+  entryPrice: number;
+  stopLossPrice: number;
+  takeProfit1Price: number;
+}
+
 interface AnalysisResult {
   status?: string;
   message?: string;
   analysis?: string;
   signal?: any;
+  signals?: any[];
+  signalCount?: number;
   smc?: any;
   pair: string;
   timeframe: string;
@@ -106,6 +117,7 @@ interface AnalysisResult {
   executionStatus?: string;
   executionQueued?: boolean;
   duplicate?: boolean;
+  executions?: any[];
 }
 
 export function LiveChart({
@@ -175,7 +187,7 @@ export function LiveChart({
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const activeSetupRef = useRef<Extract<AnalysisResult["signal"], { zone: { top: number; bottom: number } }> | null>(null);
+  const activeSetupRef = useRef<ChartSetup[]>([]);
 
   const feedFresh =
     online &&
@@ -318,8 +330,8 @@ export function LiveChart({
     }
 
     if (flags.setup) {
-      const setup = activeSetupRef.current;
-      if (setup?.zone && Number.isFinite(setup.entryPrice)) {
+      for (const setup of activeSetupRef.current) {
+        if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
         const isLong = setup.direction === "long";
         const setupIndex = candles.findIndex((candle) => candle.time >= Number(setup.zone.formedAt));
         addBox(
@@ -327,17 +339,17 @@ export function LiveChart({
           setup.zone.top,
           setup.zone.bottom,
           {
-            fill: "rgba(16,185,129,0.16)",
-            border: "rgba(5,150,105,0.95)",
-            labelColor: "#059669",
+            fill: isLong ? "rgba(16,185,129,0.16)" : "rgba(244,63,94,0.14)",
+            border: isLong ? "rgba(5,150,105,0.95)" : "rgba(225,29,72,0.95)",
+            labelColor: isLong ? "#059669" : "#e11d48",
             label: isLong ? "AI BUY ZONE" : "AI SELL ZONE",
             startTime: Number(setup.zone.formedAt),
           }
         );
         for (const [level, label, color] of [
-          [setup.entryPrice, "AI ENTRY", "#059669"],
-          [setup.stopLossPrice, "AI SL", "#e11d48"],
-          [setup.takeProfit1Price, "AI TP1", "#2563eb"],
+          [setup.entryPrice, isLong ? "AI BUY ENTRY" : "AI SELL ENTRY", isLong ? "#059669" : "#e11d48"],
+          [setup.stopLossPrice, isLong ? "AI BUY SL" : "AI SELL SL", "#e11d48"],
+          [setup.takeProfit1Price, isLong ? "AI BUY TP1" : "AI SELL TP1", "#2563eb"],
         ] as const) {
           if (!Number.isFinite(level)) continue;
           const y = series.priceToCoordinate(level);
@@ -788,7 +800,7 @@ export function LiveChart({
         setError(null);
         setAnalysis(null);
         setAnalyzeError(null);
-        activeSetupRef.current = null;
+        activeSetupRef.current = [];
         candlesReadyRef.current = false;
         clearChartVisuals();
         candlesRef.current = [];
@@ -1140,16 +1152,22 @@ export function LiveChart({
     const shot = captureCanvas()?.toDataURL("image/png") ?? null;
     const showResult = (data: any) => {
       if (sequence !== analysisSequenceRef.current) return;
-      activeSetupRef.current =
-        data.signal?.zone && Number.isFinite(data.signal.entryPrice)
-          ? { ...data.signal, pair }
-          : null;
+      const returnedSignals = Array.isArray(data.signals) && data.signals.length > 0
+        ? data.signals
+        : data.signal
+          ? [data.signal]
+          : [];
+      activeSetupRef.current = returnedSignals
+        .filter((signal: any) => signal?.zone && Number.isFinite(signal.entryPrice))
+        .map((signal: any) => ({ ...signal, pair }));
       drawBoxes();
       setAnalysis({
         status: data.status,
         message: data.message,
         analysis: data.analysis,
         signal: data.signal,
+        signals: returnedSignals,
+        signalCount: data.signalCount || returnedSignals.length,
         smc: data.smc,
         pair,
         timeframe: tf,
@@ -1158,6 +1176,7 @@ export function LiveChart({
         executionStatus: data.executionStatus,
         executionQueued: data.executionQueued,
         duplicate: data.duplicate,
+        executions: data.executions || [],
       });
     };
 
@@ -1182,9 +1201,8 @@ export function LiveChart({
       if (sequence !== analysisSequenceRef.current) return;
 
       if (!res.ok) {
-        const completed = data?.analysis;
-        if (completed && completed.status === "signal") {
-          showResult(completed);
+        if (data?.status === "signal") {
+          showResult(data);
           setAnalyzeError(
             data?.message || "Analysis completed, but broker queueing failed."
           );
@@ -1255,6 +1273,22 @@ export function LiveChart({
   };
 
   const s = analysis?.signal;
+  const signals = analysis?.signals?.length
+    ? analysis.signals
+    : s
+      ? [s]
+      : [];
+  const executionItems = analysis?.executions?.length
+    ? analysis.executions
+    : analysis?.executionId
+      ? [{
+          orderType: s?.orderType,
+          executionId: analysis.executionId,
+          executionStatus: analysis.executionStatus,
+          queued: analysis.executionQueued,
+          duplicate: analysis.duplicate,
+        }]
+      : [];
   const isLong = s?.direction === "long";
   const isShort = s?.direction === "short";
 
@@ -1472,7 +1506,9 @@ export function LiveChart({
                 {analysis.pair} · {analysis.timeframe}
               </h3>
               <p className="text-xs text-muted-foreground">
-                {s?.orderTypeDescription || analysis.message || "No setup"}
+                {signals.length > 1
+                  ? `${signals.length} institutional limits analyzed · ${signals.map((signal) => signal.signalLabel).join(" + ")}`
+                  : s?.orderTypeDescription || analysis.message || "No setup"}
               </p>
               {s?.executionTimeframe && (
                 <p className="mt-1 text-[11px] font-semibold text-muted-foreground">
@@ -1494,11 +1530,11 @@ export function LiveChart({
                     : "bg-muted text-muted-foreground"
               }`}
             >
-              {s?.signalLabel || "SIGNAL"}
+              {signals.length > 1 ? `${signals.length} LIMIT SETUPS` : s?.signalLabel || "SIGNAL"}
             </div>
             <button
               onClick={() => {
-                activeSetupRef.current = null;
+                activeSetupRef.current = [];
                 setAnalysis(null);
                 drawBoxes();
               }}
@@ -1509,46 +1545,64 @@ export function LiveChart({
             </button>
           </div>
 
-          {analysis.status === "signal" && s && (
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-              {[
-                { label: "Entry", value: s.entryPrice, tone: "text-foreground" },
-                { label: "Stop loss", value: s.stopLossPrice, tone: "text-rose-600 dark:text-rose-400" },
-                { label: "TP1", value: s.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" },
-                { label: "TP2", value: s.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" },
-                { label: "TP3", value: s.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" },
-                { label: "Risk", value: s.riskPips, tone: "text-foreground", suffix: " pips" },
-              ].map((item) => (
-                <div
-                  key={item.label}
-                  className="rounded-lg border border-border bg-card px-3 py-2"
-                >
-                  <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                    {item.label}
+          {analysis.status === "signal" && signals.map((signal) => (
+            <div key={signal.setupId} className="mb-3 rounded-xl border border-border bg-card p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className={`text-sm font-extrabold ${
+                  signal.direction === "long"
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-rose-600 dark:text-rose-400"
+                }`}>
+                  {signal.signalLabel}
+                </span>
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  {signal.institutional?.selection === "best-valid" ? "Best-valid · partial confluence" : "Institutional validation"}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {[
+                  { label: "Entry", value: signal.entryPrice, tone: "text-foreground" },
+                  { label: "Stop loss", value: signal.stopLossPrice, tone: "text-rose-600 dark:text-rose-400" },
+                  { label: "TP1", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" },
+                  { label: "TP2", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" },
+                  { label: "TP3", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" },
+                  { label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" },
+                ].map((item) => (
+                  <div
+                    key={item.label}
+                    className="rounded-lg border border-border bg-background px-3 py-2"
+                  >
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                      {item.label}
+                    </div>
+                    <div className={`text-sm font-bold tabular-nums ${item.tone}`}>
+                      {item.suffix
+                        ? `${item.value ?? 0}${item.suffix}`
+                        : formatPrice(analysis.pair, item.value)}
+                    </div>
                   </div>
-                  <div className={`text-sm font-bold tabular-nums ${item.tone}`}>
-                    {item.suffix
-                      ? `${item.value ?? 0}${item.suffix}`
-                      : formatPrice(analysis.pair, item.value)}
-                  </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
-          )}
+          ))}
 
-          {analysis.executionId && (
-            <div className={`mt-3 rounded-lg border px-3 py-2 text-xs font-semibold ${
-              analysis.executionQueued
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                : "border-border bg-card text-muted-foreground"
+          {executionItems.map((execution, index) => (
+            <div key={execution.executionId || execution.setupId || index} className={`mb-2 rounded-lg border px-3 py-2 text-xs font-semibold ${
+              execution.error
+                ? "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                : execution.queued
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  : "border-border bg-card text-muted-foreground"
             }`}>
-              {analysis.executionQueued
-                ? "Pending institutional limit queued for the connected executor."
-                : analysis.duplicate
-                  ? `Existing setup already ${analysis.executionStatus || "queued"}; no duplicate order sent.`
-                  : `Executor status: ${analysis.executionStatus || "pending"}.`}
+              {execution.error
+                ? `${execution.orderType || "Limit order"} could not be queued.`
+                : execution.queued
+                  ? `${execution.orderType || "Pending institutional limit"} queued for the connected executor.`
+                  : execution.duplicate
+                    ? `${execution.orderType || "Existing setup"} already ${execution.executionStatus || "queued"}; no duplicate order sent.`
+                    : `${execution.orderType || "Executor"} status: ${execution.executionStatus || "pending"}.`}
             </div>
-          )}
+          ))}
 
           {analysis.smc && (
             <div className="mt-3 flex flex-wrap gap-1.5">

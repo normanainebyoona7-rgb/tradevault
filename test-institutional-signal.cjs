@@ -28,6 +28,7 @@ require.extensions[".ts"] = function (module, filename) {
 
 const { buildInstitutionalSignal } = require(path.join(root, "src", "lib", "signal.ts"));
 const { detectMarketStructure, premiumDiscount } = require(path.join(root, "src", "lib", "market-structure.ts"));
+const { gateSignal } = require(path.join(root, "src", "lib", "subscription.ts"));
 
 const START = Math.floor(Date.UTC(2026, 0, 1) / 1000);
 const H1 = 60 * 60;
@@ -144,9 +145,73 @@ function mirrorFixture(fixture) {
   };
 }
 
+function makeDualFixture() {
+  const input = makeFixture("5m");
+  const candles = input.candles;
+  candles[106] = candle(START + 106 * H1, 1.0990, 1.1005, 1.0988, 1.1000);
+  candles[107] = candle(START + 107 * H1, 1.0996, 1.0999, 1.0993, 1.0995);
+  candles[108] = candle(START + 108 * H1, 1.0994, 1.0997, 1.0980, 1.0986);
+  candles[109] = candle(START + 109 * H1, 1.0988, 1.0992, 1.0984, 1.0990);
+  candles[110] = candle(START + 110 * H1, 1.1001, 1.1006, 1.1000, 1.1003);
+  candles[111] = candle(START + 111 * H1, 1.0992, 1.1001, 1.0991, 1.0998);
+  candles[112] = candle(START + 112 * H1, 1.0990, 1.0992, 1.0970, 1.0972);
+  for (let i = 113; i < candles.length; i++) {
+    const close = 1.0974 + (i - 113) * 0.00002;
+    candles[i] = candle(START + i * H1, close + 0.00005, close + 0.00015, close - 0.0001, close);
+  }
+  input.currentPrice = 1.0976;
+  input.overlays.structure = {
+    trend: "bullish",
+    lastEvent: {
+      type: "BOS",
+      direction: "bearish",
+      level: 1.0980,
+      index: 108,
+      time: candles[108].time,
+    },
+    events: [
+      {
+        type: "BOS",
+        direction: "bullish",
+        level: 1.0900,
+        index: 60,
+        time: candles[60].time,
+      },
+      {
+        type: "BOS",
+        direction: "bearish",
+        level: 1.0980,
+        index: 108,
+        time: candles[108].time,
+      },
+    ],
+    lastSwingHigh: {
+      kind: "high",
+      price: 1.1005,
+      index: 106,
+      time: candles[106].time,
+    },
+    lastSwingLow: {
+      kind: "low",
+      price: 1.0980,
+      index: 108,
+      time: candles[108].time,
+    },
+  };
+  input.overlays.premiumDiscount = premiumDiscount(candles, 60);
+  input.overlays.volumeProfile = {
+    ...input.overlays.volumeProfile,
+    poc: 1.0975,
+    vah: 1.1015,
+    val: 1.0935,
+  };
+  return input;
+}
+
 function expectNoSetup(input, reasonPattern) {
   const result = buildInstitutionalSignal(input);
   assert.equal(result.setup, null);
+  assert.deepEqual(result.setups, []);
   if (reasonPattern) assert.match(result.reason, reasonPattern);
 }
 
@@ -279,4 +344,79 @@ test("no valid order block is fabricated when the chart has none", () => {
   input.overlays.structure = detectMarketStructure(input.candles);
   input.overlays.premiumDiscount = premiumDiscount(input.candles, 60);
   expectNoSetup(input, /No fresh, unmitigated/);
+});
+
+test("independent bullish and bearish blocks return two strict limit setups", () => {
+  const input = makeDualFixture();
+  const result = buildInstitutionalSignal(input);
+  assert.equal(result.setups.length, 2, result.reason);
+  assert.equal(result.setup, result.setups[0]);
+  assert.deepEqual(result.setups.map((setup) => setup.signalLabel).sort(), ["BUY LIMIT", "SELL LIMIT"]);
+  assert.equal(new Set(result.setups.map((setup) => setup.setupId)).size, 2);
+  for (const setup of result.setups) {
+    assert.equal(setup.orderType, "limit");
+    assert.equal(setup.timeframe, "5m");
+    assert.equal(setup.riskTimeframe, "5m");
+    assert.equal(setup.institutional.analysisTimeframe, "5m");
+    assert.equal(setup.institutional.entryTimeframe, "5m");
+    assert.equal(setup.institutional.liquidityTimeframe, "5m");
+    assert.equal(setup.institutional.selection, "institutional");
+    assert.equal(setup.institutional.gates.fvgOverlap, true);
+    assert.equal(setup.institutional.gates.structureAligned, true);
+    assert.equal(setup.institutional.gates.volumeProfile, true);
+    const risk = Math.abs(setup.entry - setup.stopLoss);
+    assert.ok(Math.abs(setup.takeProfit1 - (setup.entry + (setup.direction === "long" ? 1 : -1) * risk)) < 1e-10);
+    assert.ok(Math.abs(setup.takeProfit2 - (setup.entry + (setup.direction === "long" ? 1 : -1) * risk * 1.5)) < 1e-10);
+    assert.ok(Math.abs(setup.takeProfit3 - (setup.entry + (setup.direction === "long" ? 1 : -1) * risk * 3)) < 1e-10);
+  }
+  assert.doesNotMatch(JSON.stringify(result.setups), /"orderType":"market"/i);
+});
+
+test("an opposite block without institutional FVG confirmation cannot create a dual order", () => {
+  const input = makeDualFixture();
+  input.candles[110].low = 1.0990;
+  const result = buildInstitutionalSignal(input);
+  assert.equal(result.setups.length, 1, result.reason);
+  assert.equal(result.setup?.direction, "long");
+  assert.equal(result.setup?.institutional.gates.fvgOverlap, true);
+});
+
+test("a mitigated opposite block leaves only the valid side", () => {
+  const input = makeDualFixture();
+  input.candles[116].high = 1.1000;
+  const result = buildInstitutionalSignal(input);
+  assert.equal(result.setups.length, 1, result.reason);
+  assert.equal(result.setup?.direction, "long");
+  assert.equal(result.setup?.signalLabel, "BUY LIMIT");
+});
+
+test("subscription gating applies to both returned signals", () => {
+  const setups = buildInstitutionalSignal(makeDualFixture()).setups;
+  const payload = {
+    signal: {
+      takeProfit1Price: 1,
+      takeProfit2Price: 2,
+      takeProfit3Price: 3,
+      rewardPips2: 20,
+      riskReward3: "3.0",
+      tradeManagement: ["hidden"],
+    },
+    signals: setups.map(() => ({
+      takeProfit1Price: 1,
+      takeProfit2Price: 2,
+      takeProfit3Price: 3,
+      rewardPips2: 20,
+      riskReward3: "3.0",
+      tradeManagement: ["hidden"],
+    })),
+  };
+  const gated = gateSignal(payload, "free");
+  for (const signal of [gated.signal, ...gated.signals]) {
+    assert.equal(signal.takeProfit1Price, 1);
+    assert.equal(signal.takeProfit2Price, null);
+    assert.equal(signal.takeProfit3Price, null);
+    assert.equal(signal.rewardPips2, null);
+    assert.equal(signal.riskReward3, null);
+    assert.deepEqual(signal.tradeManagement, []);
+  }
 });

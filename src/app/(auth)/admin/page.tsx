@@ -147,6 +147,7 @@ export default function AdminPage() {
   const [autoTimeframe, setAutoTimeframe] = useState("1H");
   const [autoLoading, setAutoLoading] = useState(false);
   const [autoResult, setAutoResult] = useState<any>(null);
+  const [autoSignals, setAutoSignals] = useState<any[]>([]);
   const [autoStatus, setAutoStatus] = useState<
     "signal" | "watching" | "no_setup" | "neutral" | null
   >(null);
@@ -553,6 +554,7 @@ export default function AdminPage() {
   const handleZoneAnalysis = async () => {
     setAutoLoading(true);
     setAutoResult(null);
+    setAutoSignals([]);
     setAutoStatus(null);
     setAutoError("");
 
@@ -564,28 +566,46 @@ export default function AdminPage() {
       });
 
       const data = await response.json();
-
       if (!response.ok) {
         setAutoError(data.message || data.error || "Analysis failed");
-        return;
       }
 
-      // Handle NEUTRAL explicitly — no trade, no save, no Telegram.
       if (data.status === "neutral") {
         setAutoStatus("neutral");
         setAutoResult(data.signal);
         return;
       }
 
-      setAutoStatus(data.status);
-      setAutoResult({
-        ...data.signal,
-        executionId: data.executionId,
-        duplicate: data.duplicate,
-      });
-      if (data.executionId) {
-        loadSignals();
-        loadBroker();
+      if (data.status === "signal") {
+        const returnedSignals = Array.isArray(data.signals) && data.signals.length > 0
+          ? data.signals
+          : data.signal
+            ? [data.signal]
+            : [];
+        const displaySignals = returnedSignals.map((signal: any) => {
+          const execution = data.executions?.find((item: any) => item.setupId === signal.setupId);
+          return {
+            ...signal,
+            executionId: execution?.executionId,
+            executionStatus: execution?.executionStatus,
+            executionQueued: execution?.queued,
+            duplicate: execution?.duplicate,
+            executionError: execution?.error,
+          };
+        });
+        const primary = displaySignals[0] || data.signal;
+        setAutoStatus("signal");
+        setAutoSignals(displaySignals);
+        setAutoResult({
+          ...primary,
+          executionId: primary?.executionId || data.executionId,
+          executionStatus: primary?.executionStatus || data.executionStatus,
+          duplicate: primary?.duplicate ?? data.duplicate,
+        });
+        if (data.executionId || data.executions?.some((execution: any) => execution.executionId)) {
+          loadSignals();
+          loadBroker();
+        }
       }
     } catch (error: any) {
       setAutoError(error?.message || "Analysis failed");
@@ -948,66 +968,78 @@ export default function AdminPage() {
             <div className="mt-5 rounded-xl border border-primary/30 bg-accent/60 p-4 text-sm">
               <p className="mb-3 flex items-center gap-2 text-sm font-bold text-primary">
                 <CircleCheck className="h-4 w-4" />
-                Zone signal — {autoPair} ({autoTimeframe})
+                {autoSignals.length > 1 ? `${autoSignals.length} zone signals` : "Zone signal"} — {autoPair} ({autoTimeframe})
               </p>
-              <div
-                className={`mb-3 rounded-xl border-2 p-4 text-center ${
-                  autoResult.direction === "long"
-                    ? "border-emerald-500/50 bg-emerald-500/10"
-                    : "border-rose-500/50 bg-rose-500/10"
-                }`}
-              >
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Direction</p>
-                <p
-                  className={`flex items-center justify-center gap-2 text-xl font-extrabold ${
-                    autoResult.direction === "long"
-                      ? "text-emerald-600 dark:text-emerald-400"
-                      : "text-rose-600 dark:text-rose-400"
-                  }`}
-                >
-                  {autoResult.direction === "long" ? <TrendingUp className="h-5 w-5" /> : <TrendingDown className="h-5 w-5" />}
-                  {autoResult.direction === "long" ? "BUY (LONG)" : "SELL (SHORT)"}
-                </p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {autoResult.confidence} confidence — score {autoResult.confidenceScore}/100
-                </p>
-                {autoResult.orderTypeDescription && (
-                  <p className="mt-1 text-xs font-semibold text-primary">
-                    {autoResult.orderTypeDescription}
-                  </p>
-                )}
-              </div>
+              {(autoSignals.length > 0 ? autoSignals : [autoResult]).map((signal) => (
+                <div key={signal.setupId} className="mb-3 rounded-xl border border-border bg-card p-3">
+                  <div
+                    className={`mb-3 rounded-xl border-2 p-4 text-center ${
+                      signal.direction === "long"
+                        ? "border-emerald-500/50 bg-emerald-500/10"
+                        : "border-rose-500/50 bg-rose-500/10"
+                    }`}
+                  >
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Direction</p>
+                    <p
+                      className={`flex items-center justify-center gap-2 text-xl font-extrabold ${
+                        signal.direction === "long"
+                          ? "text-emerald-600 dark:text-emerald-400"
+                          : "text-rose-600 dark:text-rose-400"
+                      }`}
+                    >
+                      {signal.direction === "long" ? <TrendingUp className="h-5 w-5" /> : <TrendingDown className="h-5 w-5" />}
+                      {signal.direction === "long" ? "BUY LIMIT (LONG)" : "SELL LIMIT (SHORT)"}
+                    </p>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {signal.confidence} confidence — score {signal.confidenceScore}/100
+                    </p>
+                    {signal.orderTypeDescription && (
+                      <p className="mt-1 text-xs font-semibold text-primary">
+                        {signal.orderTypeDescription}
+                      </p>
+                    )}
+                  </div>
 
-              <Section icon={Wallet} title="Levels">
-                <div className={`grid gap-2 text-xs ${isMobile ? "grid-cols-2" : "grid-cols-3"}`}>
-                  <p>Entry: <strong className="text-primary">{autoResult.entryPrice?.toFixed(5)}</strong></p>
-                  <p>SL: <strong className="text-rose-600 dark:text-rose-400">{autoResult.stopLossPrice?.toFixed(5)}</strong></p>
-                  <p>Risk: <strong>{autoResult.riskPips} pips</strong></p>
-                  <p>TP1: <strong className="text-emerald-600 dark:text-emerald-400">{autoResult.takeProfit1Price?.toFixed(5)}</strong></p>
-                  <p>R:R1: <strong>1:{autoResult.riskReward1}</strong></p>
-                  {autoResult.takeProfit2Price != null && (
-                    <>
-                      <p>TP2: <strong className="text-emerald-600 dark:text-emerald-400">{autoResult.takeProfit2Price?.toFixed(5)}</strong></p>
-                      <p>R:R2: <strong>1:{autoResult.riskReward2}</strong></p>
-                    </>
-                  )}
-                  {autoResult.takeProfit3Price != null && (
-                    <>
-                      <p>TP3: <strong className="text-emerald-600 dark:text-emerald-400">{autoResult.takeProfit3Price?.toFixed(5)}</strong></p>
-                      <p>R:R3: <strong>1:{autoResult.riskReward3}</strong></p>
-                    </>
-                  )}
+                  <Section icon={Wallet} title="Levels">
+                    <div className={`grid gap-2 text-xs ${isMobile ? "grid-cols-2" : "grid-cols-3"}`}>
+                      <p>Entry: <strong className="text-primary">{signal.entryPrice?.toFixed(5)}</strong></p>
+                      <p>SL: <strong className="text-rose-600 dark:text-rose-400">{signal.stopLossPrice?.toFixed(5)}</strong></p>
+                      <p>Risk: <strong>{signal.riskPips} pips</strong></p>
+                      <p>TP1: <strong className="text-emerald-600 dark:text-emerald-400">{signal.takeProfit1Price?.toFixed(5)}</strong></p>
+                      <p>R:R1: <strong>1:{signal.riskReward1}</strong></p>
+                      {signal.takeProfit2Price != null && (
+                        <>
+                          <p>TP2: <strong className="text-emerald-600 dark:text-emerald-400">{signal.takeProfit2Price?.toFixed(5)}</strong></p>
+                          <p>R:R2: <strong>1:{signal.riskReward2}</strong></p>
+                        </>
+                      )}
+                      {signal.takeProfit3Price != null && (
+                        <>
+                          <p>TP3: <strong className="text-emerald-600 dark:text-emerald-400">{signal.takeProfit3Price?.toFixed(5)}</strong></p>
+                          <p>R:R3: <strong>1:{signal.riskReward3}</strong></p>
+                        </>
+                      )}
+                    </div>
+                  </Section>
+
+                  <div className={`mt-3 flex items-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs ${
+                    signal.executionError
+                      ? "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                      : signal.executionId
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : "border-border bg-card text-muted-foreground"
+                  }`}>
+                    <Check className="h-3.5 w-3.5" />
+                    {signal.executionError
+                      ? `${signal.orderType} could not be queued.`
+                      : signal.executionId
+                        ? signal.duplicate
+                          ? "Duplicate analysis ignored. The existing execution was kept."
+                          : "Signal saved and queued for MT5. Check Broker → Recent executions for the result."
+                        : "Signal analyzed, but no execution was queued."}
+                  </div>
                 </div>
-              </Section>
-
-              <div className="mt-3 flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-700 dark:text-emerald-400">
-                <Check className="h-3.5 w-3.5" />
-                {autoResult?.executionId
-                  ? autoResult.duplicate
-                    ? "Duplicate analysis ignored. The existing execution was kept."
-                    : "Signal saved and queued for MT5. Check Broker → Recent executions for the result."
-                  : "Signal analyzed, but no execution was queued."}
-              </div>
+              ))}
             </div>
           )}
         </div>

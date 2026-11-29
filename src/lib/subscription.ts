@@ -132,18 +132,18 @@ export function gateSignal<T extends Record<string, any>>(
 
   const clone: any = JSON.parse(JSON.stringify(payload));
 
-  if (clone?.signal) {
+  const signals = [clone?.signal, ...(Array.isArray(clone?.signals) ? clone.signals : [])];
+  for (const signal of signals) {
+    if (!signal) continue;
     for (const n of lockedTps) {
-      if (`takeProfit${n}Price` in clone.signal) {
-        clone.signal[`takeProfit${n}Price`] = null;
+      if (`takeProfit${n}Price` in signal) {
+        signal[`takeProfit${n}Price`] = null;
       }
-      if (`rewardPips${n}` in clone.signal) clone.signal[`rewardPips${n}`] = null;
-      if (`riskReward${n}` in clone.signal) clone.signal[`riskReward${n}`] = null;
+      if (`rewardPips${n}` in signal) signal[`rewardPips${n}`] = null;
+      if (`riskReward${n}` in signal) signal[`riskReward${n}`] = null;
     }
-    if (!access.descriptions) {
-      if (Array.isArray(clone.signal.tradeManagement)) {
-        clone.signal.tradeManagement = [];
-      }
+    if (!access.descriptions && Array.isArray(signal.tradeManagement)) {
+      signal.tradeManagement = [];
     }
   }
 
