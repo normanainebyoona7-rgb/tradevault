@@ -464,7 +464,7 @@ Price check: ${priceCheck}`;
     const primaryPayload = signalPayloads[0];
     const payload = {
       ...primaryPayload,
-      signals: signalPayloads,
+      signals: signalPayloads.map((item) => item.signal),
       signalCount: signalPayloads.length,
       direction: signalPayloads.length > 1 ? "BOTH" : primaryPayload.direction,
       analysis: signalPayloads.map((item) => item.analysis).join("\n\n---\n\n"),
