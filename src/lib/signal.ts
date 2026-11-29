@@ -96,7 +96,7 @@ export interface InstitutionalMetadata {
   gates: {
     institutionalOrderBlock: true;
     displacement: true;
-    fvgOverlap: true;
+    fvgOverlap: boolean;
     liquiditySweep: boolean;
     freshUnmitigated: true;
     structureAligned: boolean;
@@ -234,6 +234,11 @@ function zoneOverlap(
   return Math.max(0, top - bottom);
 }
 
+function hasFvgOverlap(block: InstitutionalOrderBlock): boolean {
+  return block.fvgTop > block.fvgBottom &&
+    zoneOverlap(block, { top: block.fvgTop, bottom: block.fvgBottom }) > 0;
+}
+
 function detectInstitutionalOrderBlocks(
   candles: Candle[],
   strict: boolean,
@@ -278,8 +283,9 @@ function detectInstitutionalOrderBlocks(
     const fvgTop = bullish ? displacement.low : first.low;
     const fvgBottom = bullish ? first.high : displacement.high;
     const fvgSize = fvgTop - fvgBottom;
-    if (fvgSize < avgRange * (strict ? 0.2 : 0.1)) continue;
-    if (zoneOverlap({ top, bottom }, { top: fvgTop, bottom: fvgBottom }) <= 0) continue;
+    const fvgOverlap = zoneOverlap({ top, bottom }, { top: fvgTop, bottom: fvgBottom });
+    if (strict && fvgSize < avgRange * 0.2) continue;
+    if (strict && fvgOverlap <= 0) continue;
 
     const sweeps = detectLiquiditySweeps(candles.slice(0, i + 1), strict ? 10 : 20);
     const sweep = sweeps
@@ -561,7 +567,7 @@ export function buildInstitutionalSignal(
   if (strictBlocks.length === 0 && fallbackBlocks.length === 0) {
     return {
       setup: null,
-      reason: `No fresh, unmitigated ${input.timeframe} order block with displacement and FVG overlap is available.`,
+      reason: `No fresh, unmitigated ${input.timeframe} order block with displacement and a structural break is available.`,
       notes,
     };
   }
@@ -612,6 +618,8 @@ export function buildInstitutionalSignal(
     invalidation: "close-beyond-zone",
   };
   const missedGates: string[] = [];
+  const fvgOverlap = hasFvgOverlap(selected.block);
+  if (!fvgOverlap) missedGates.push("FVG overlap");
   if (!selected.structureAligned) missedGates.push("SMC structure");
   if (!selected.premiumDiscountAligned) missedGates.push("premium/discount");
   if (!selected.volumeProfileAligned) missedGates.push("feed volume profile");
@@ -621,7 +629,9 @@ export function buildInstitutionalSignal(
 
   notes.push(
     `${input.timeframe} ${selected.selection === "institutional" ? "institutional" : "best-valid"} ${zone.type} order block: ${zone.bottom.toFixed(5)} - ${zone.top.toFixed(5)}`,
-    `${input.timeframe} displacement broke ${selected.block.structureEvent.level.toFixed(5)} and overlaps a ${(selected.block.fvgTop - selected.block.fvgBottom).toFixed(5)} FVG`,
+    fvgOverlap
+      ? `${input.timeframe} displacement broke ${selected.block.structureEvent.level.toFixed(5)} and overlaps a ${(selected.block.fvgTop - selected.block.fvgBottom).toFixed(5)} FVG`
+      : `${input.timeframe} displacement broke ${selected.block.structureEvent.level.toFixed(5)}; no FVG overlap is available`,
     selected.block.sweep
       ? `${input.timeframe} ${direction === "long" ? "sell-side" : "buy-side"} liquidity sweep reclaimed before displacement`
       : `${input.timeframe} swing liquidity used because no fresh same-direction sweep is available`,
@@ -684,7 +694,7 @@ export function buildInstitutionalSignal(
         smaAligned: false,
         vwapAligned: false,
         orderBlockNear: true,
-        fvgNear: true,
+        fvgNear: fvgOverlap,
         structureAligned: selected.structureAligned,
         premiumDiscountAligned: selected.premiumDiscountAligned,
         liquiditySweepAligned: selected.block.sweep != null,
@@ -740,7 +750,7 @@ export function buildInstitutionalSignal(
         gates: {
           institutionalOrderBlock: true,
           displacement: true,
-          fvgOverlap: true,
+          fvgOverlap,
           liquiditySweep: selected.block.sweep != null,
           freshUnmitigated: true,
           structureAligned: selected.structureAligned,

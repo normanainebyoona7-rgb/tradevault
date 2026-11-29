@@ -362,7 +362,7 @@ export async function POST(request: Request) {
 
     const analysisText = `${signal.signalLabel} — ${pair} (${timeframe} selected-timeframe analysis)
 
-${timeframe} SMC: market structure, displacement, FVG overlap, liquidity sweep/reclaim
+${timeframe} SMC: market structure, displacement${signal.institutional.gates.fvgOverlap ? ", FVG overlap" : ""}${signal.institutional.gates.liquiditySweep ? ", liquidity sweep/reclaim" : ""}
 ${timeframe} order block: ${signal.institutional.selection === "best-valid" ? "best valid fallback" : "institutional validation"}
 Volume profile: ${signal.institutional.pocEntry ? "POC entry inside the order block" : "POC context; 25% order-block entry"}
 Execution: ${uiOrderType} only — no market-order conversion

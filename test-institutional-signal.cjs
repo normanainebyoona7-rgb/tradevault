@@ -159,6 +159,7 @@ test("validated bullish setup emits a reachable POC BUY_LIMIT with exact R targe
   assert.equal(signal.signalLabel, "BUY LIMIT");
   assert.equal(signal.institutional.selection, "institutional");
   assert.equal(signal.institutional.pocEntry, true);
+  assert.equal(signal.institutional.gates.fvgOverlap, true);
   assert.equal(signal.entry, input.overlays.volumeProfile.poc);
   assert.ok(signal.entry < input.currentPrice);
   assert.ok(signal.stopLoss < signal.institutional.liquidityLevel);
@@ -187,6 +188,17 @@ test("estimated range-proxy volume falls back without claiming feed-volume confi
   assert.ok(result.setup, result.reason);
   assert.equal(result.setup.institutional.selection, "best-valid");
   assert.equal(result.setup.institutional.gates.volumeProfile, false);
+  assert.equal(result.setup.orderType, "limit");
+});
+
+test("a fresh displaced order block without FVG uses a disclosed best-valid fallback", () => {
+  const input = makeFixture();
+  input.candles[88].high = 1.0940;
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.institutional.selection, "best-valid");
+  assert.equal(result.setup.institutional.gates.fvgOverlap, false);
+  assert.ok(result.setup.institutional.missedGates.includes("FVG overlap"));
   assert.equal(result.setup.orderType, "limit");
 });
 
