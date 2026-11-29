@@ -1,7 +1,7 @@
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays, VolumeProfile } from "@/lib/overlays";
 import type { VerifiedPrice } from "@/lib/analysis";
-import { pipSize } from "@/lib/pairs";
+import { pipSize, priceDecimals } from "@/lib/pairs";
 import {
   detectLiquiditySweeps,
   detectMarketStructure,
@@ -239,6 +239,49 @@ function hasFvgOverlap(block: InstitutionalOrderBlock): boolean {
     zoneOverlap(block, { top: block.fvgTop, bottom: block.fvgBottom }) > 0;
 }
 
+// =====================================================================
+// ROUNDING + SANITY — the fix for "SL/TP not measured well"
+// =====================================================================
+function roundTo(pair: string, value: number): number {
+  const d = priceDecimals(pair);
+  return Number(value.toFixed(d));
+}
+
+/**
+ * Snap entry, SL, and TPs to the pair's decimals, then enforce strict ordering.
+ * Guarantees the levels sent to the broker are valid for MT5:
+ *   long:  SL < entry < TP1 < TP2 < TP3
+ *   short: SL > entry > TP1 > TP2 > TP3
+ */
+function snapLevels(
+  pair: string,
+  direction: SignalDirection,
+  entry: number,
+  stopLoss: number,
+  tps: [number, number, number],
+): { entry: number; stopLoss: number; tps: [number, number, number] } {
+  const d = priceDecimals(pair);
+  const tick = Number((10 ** -d).toFixed(d));
+
+  let e = roundTo(pair, entry);
+  let sl = roundTo(pair, stopLoss);
+  let [t1, t2, t3] = [roundTo(pair, tps[0]), roundTo(pair, tps[1]), roundTo(pair, tps[2])];
+
+  if (direction === "long") {
+    if (sl >= e) sl = roundTo(pair, e - tick);
+    if (t1 <= e) t1 = roundTo(pair, e + tick);
+    if (t2 <= t1) t2 = roundTo(pair, t1 + tick);
+    if (t3 <= t2) t3 = roundTo(pair, t2 + tick);
+  } else {
+    if (sl <= e) sl = roundTo(pair, e + tick);
+    if (t1 >= e) t1 = roundTo(pair, e - tick);
+    if (t2 >= t1) t2 = roundTo(pair, t1 - tick);
+    if (t3 >= t2) t3 = roundTo(pair, t2 - tick);
+  }
+
+  return { entry: e, stopLoss: sl, tps: [t1, t2, t3] };
+}
+
 function detectInstitutionalOrderBlocks(
   candles: Candle[],
   strict: boolean,
@@ -296,12 +339,8 @@ function detectInstitutionalOrderBlocks(
 
     const priorStructure = detectMarketStructure(priorCandles);
     const eventType: StructureEvent["type"] = bullish
-      ? priorStructure.trend === "bullish"
-        ? "BOS"
-        : "CHoCH"
-      : priorStructure.trend === "bearish"
-        ? "BOS"
-        : "CHoCH";
+      ? priorStructure.trend === "bullish" ? "BOS" : "CHoCH"
+      : priorStructure.trend === "bearish" ? "BOS" : "CHoCH";
 
     const later = candles.slice(i + 1);
     if (bullish && later.some((candle) => candle.low <= top)) continue;
@@ -401,19 +440,13 @@ function buildLiquidityStop(
   }
 
   const valid = candidates
-    .filter((candidate) =>
-      direction === "long" ? candidate.price < entry : candidate.price > entry,
-    )
+    .filter((candidate) => direction === "long" ? candidate.price < entry : candidate.price > entry)
     .map((candidate) => ({
       ...candidate,
       distance: Math.abs(entry - candidate.price) + buffer,
     }))
     .filter((candidate) => candidate.distance >= atr * 0.75 && candidate.distance <= atr * 6)
-    .sort((a, b) =>
-      direction === "long"
-        ? b.price - a.price
-        : a.price - b.price,
-    );
+    .sort((a, b) => direction === "long" ? b.price - a.price : a.price - b.price);
 
   const selected = valid.find((candidate) => candidate.source === "sweep") ?? valid[0];
   if (!selected) return null;
@@ -450,10 +483,7 @@ function findSupplyDemand(
 ): SupplyDemandZone | null {
   return zones
     .filter((zone) => zone.type === (direction === "long" ? "demand" : "supply"))
-    .map((zone) => ({
-      zone,
-      overlap: zoneOverlap(zone, block),
-    }))
+    .map((zone) => ({ zone, overlap: zoneOverlap(zone, block) }))
     .filter(({ zone, overlap }) => overlap > 0 && zone.formedAt <= block.formedAt)
     .sort((a, b) => b.overlap - a.overlap)[0]?.zone ?? null;
 }
@@ -498,23 +528,10 @@ export function buildInstitutionalSignal(
     const collected: SignalCandidate[] = [];
     for (const block of blocks) {
       const direction: SignalDirection = block.type === "bullish" ? "long" : "short";
-      const resolved = resolveEntry(
-        direction,
-        block,
-        profile,
-        atr,
-        input.currentPrice,
-        input.pair,
-      );
+      const resolved = resolveEntry(direction, block, profile, atr, input.currentPrice, input.pair);
       if (!resolved) continue;
 
-      const stop = buildLiquidityStop(
-        input.pair,
-        direction,
-        resolved.entry,
-        input.candles,
-        block,
-      );
+      const stop = buildLiquidityStop(input.pair, direction, resolved.entry, input.candles, block);
       if (!stop) continue;
 
       const center = (block.top + block.bottom) / 2;
@@ -524,8 +541,7 @@ export function buildInstitutionalSignal(
         (direction === "long" && structure.lastEvent?.direction === "bullish") ||
         (direction === "short" && structure.lastEvent?.direction === "bearish");
       const premiumDiscountAligned =
-        pd != null &&
-        (direction === "long" ? center <= pd.equilibrium : center >= pd.equilibrium);
+        pd != null && (direction === "long" ? center <= pd.equilibrium : center >= pd.equilibrium);
       const volumeAligned = volumeProfileAligned(direction, block, profile, atr);
       if (requireInstitutionalConfluence && (!structureAligned || !volumeAligned || !block.sweep)) {
         continue;
@@ -544,8 +560,7 @@ export function buildInstitutionalSignal(
       if (selection === "best-valid") score = Math.min(84, score);
 
       collected.push({
-        block,
-        direction,
+        block, direction,
         entry: resolved.entry,
         stop,
         supplyDemand,
@@ -571,7 +586,6 @@ export function buildInstitutionalSignal(
       notes,
     };
   }
-
   if (candidates.length === 0) {
     return {
       setup: null,
@@ -587,17 +601,25 @@ export function buildInstitutionalSignal(
   const direction = selected.direction;
   const sign = direction === "long" ? 1 : -1;
   const riskDistance = Math.abs(selected.entry - selected.stop.stopLoss);
-  const takeProfits: [number, number, number] = [
+  const rawTPs: [number, number, number] = [
     selected.entry + sign * riskDistance,
     selected.entry + sign * riskDistance * 1.5,
     selected.entry + sign * riskDistance * 3,
   ];
+
+  // ✅ ROUND + SANITY: what actually goes to the UI and the broker
+  const snapped = snapLevels(input.pair, direction, selected.entry, selected.stop.stopLoss, rawTPs);
+  const entry = snapped.entry;
+  const stopLoss = snapped.stopLoss;
+  const takeProfits = snapped.tps;
+  const finalRisk = Math.abs(entry - stopLoss);
+
   const unit = pipSize(input.pair);
-  const riskPips = Math.round(riskDistance / unit);
+  const riskPips = Math.round(finalRisk / unit);
   const rewardPips: [number, number, number] = [
-    Math.round(Math.abs(takeProfits[0] - selected.entry) / unit),
-    Math.round(Math.abs(takeProfits[1] - selected.entry) / unit),
-    Math.round(Math.abs(takeProfits[2] - selected.entry) / unit),
+    Math.round(Math.abs(takeProfits[0] - entry) / unit),
+    Math.round(Math.abs(takeProfits[1] - entry) / unit),
+    Math.round(Math.abs(takeProfits[2] - entry) / unit),
   ];
   const riskReward: [string, string, string] = [
     riskPips > 0 ? (rewardPips[0] / riskPips).toFixed(1) : "0",
@@ -612,7 +634,7 @@ export function buildInstitutionalSignal(
     top: selected.block.top,
     bottom: selected.block.bottom,
     strength: selected.score,
-    distanceToPrice: Math.abs(input.currentPrice - selected.entry),
+    distanceToPrice: Math.abs(input.currentPrice - entry),
     formedAt: selected.block.formedAt,
     source: "order-block",
     invalidation: "close-beyond-zone",
@@ -628,22 +650,22 @@ export function buildInstitutionalSignal(
   if (!selected.block.sweep) missedGates.push("liquidity sweep");
 
   notes.push(
-    `${input.timeframe} ${selected.selection === "institutional" ? "institutional" : "best-valid"} ${zone.type} order block: ${zone.bottom.toFixed(5)} - ${zone.top.toFixed(5)}`,
+    `${input.timeframe} ${selected.selection === "institutional" ? "institutional" : "best-valid"} ${zone.type} order block: ${zone.bottom.toFixed(priceDecimals(input.pair))} - ${zone.top.toFixed(priceDecimals(input.pair))}`,
     fvgOverlap
-      ? `${input.timeframe} displacement broke ${selected.block.structureEvent.level.toFixed(5)} and overlaps a ${(selected.block.fvgTop - selected.block.fvgBottom).toFixed(5)} FVG`
-      : `${input.timeframe} displacement broke ${selected.block.structureEvent.level.toFixed(5)}; no FVG overlap is available`,
+      ? `${input.timeframe} displacement broke ${selected.block.structureEvent.level.toFixed(priceDecimals(input.pair))} and overlaps a ${(selected.block.fvgTop - selected.block.fvgBottom).toFixed(priceDecimals(input.pair))} FVG`
+      : `${input.timeframe} displacement broke ${selected.block.structureEvent.level.toFixed(priceDecimals(input.pair))}; no FVG overlap is available`,
     selected.block.sweep
       ? `${input.timeframe} ${direction === "long" ? "sell-side" : "buy-side"} liquidity sweep reclaimed before displacement`
       : `${input.timeframe} swing liquidity used because no fresh same-direction sweep is available`,
     selected.pocEntry
-      ? `Entry pinned to ${input.timeframe} volume-profile POC ${profile!.poc.toFixed(5)}`
+      ? `Entry pinned to ${input.timeframe} volume-profile POC ${profile!.poc.toFixed(priceDecimals(input.pair))}`
       : `Entry placed 25% inside the ${input.timeframe} order block; POC is outside the zone`,
     selected.supplyDemand
       ? `${input.timeframe} supply/demand overlap confirmed`
       : `${input.timeframe} supply/demand overlap unavailable; order-block validity retained`,
-    `${input.timeframe} SL beyond ${selected.stop.source} liquidity ${selected.stop.level.toFixed(5)} with ${selected.stop.buffer.toFixed(5)} ATR buffer`,
-    `${signalLabel}: ${selected.entry.toFixed(5)}; no market-order conversion`,
-    `TPs: ${takeProfits[0].toFixed(5)} / ${takeProfits[1].toFixed(5)} / ${takeProfits[2].toFixed(5)} (1.0R / 1.5R / 3.0R)`,
+    `${input.timeframe} SL beyond ${selected.stop.source} liquidity ${selected.stop.level.toFixed(priceDecimals(input.pair))} with ${selected.stop.buffer.toFixed(priceDecimals(input.pair))} ATR buffer`,
+    `${signalLabel}: ${entry.toFixed(priceDecimals(input.pair))}; no market-order conversion`,
+    `TPs: ${takeProfits[0].toFixed(priceDecimals(input.pair))} / ${takeProfits[1].toFixed(priceDecimals(input.pair))} / ${takeProfits[2].toFixed(priceDecimals(input.pair))} (1.0R / 1.5R / 3.0R)`,
   );
   if (selected.selection === "best-valid") {
     notes.push(`Best-valid fallback selected; missing optional confluence: ${missedGates.join(", ") || "none"}`);
@@ -670,8 +692,8 @@ export function buildInstitutionalSignal(
       direction,
       orderType: "limit",
       signalLabel,
-      entry: selected.entry,
-      stopLoss: selected.stop.stopLoss,
+      entry,
+      stopLoss,
       takeProfit1: takeProfits[0],
       takeProfit2: takeProfits[1],
       takeProfit3: takeProfits[2],
