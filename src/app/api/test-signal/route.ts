@@ -6,19 +6,12 @@ import {
   TIMEFRAME_SECONDS,
   getCandlesWithSource,
   getClosedCandles,
-  type Candle,
 } from "@/lib/data/candles";
 import { computeOverlays } from "@/lib/overlays";
 import { PAIRS } from "@/lib/pairs";
-import { buildInstitutionalSignal } from "@/lib/signal";
+import { buildInstitutionalSignal, type AnalysisTimeframe } from "@/lib/signal";
 
 const TIMEFRAMES = new Set(["1m", "5m", "15m", "30m", "1H", "4H", "1D"]);
-
-function candlesClosedBy(candles: Candle[], timeframe: string, closeTime: number): Candle[] {
-  return getClosedCandles(candles, timeframe)
-    .filter((candle) => candle.time + TIMEFRAME_SECONDS[timeframe] <= closeTime)
-    .slice(-300);
-}
 
 export async function GET(request: Request) {
   const session = await getSession();
@@ -36,51 +29,45 @@ export async function GET(request: Request) {
     );
   }
 
-  const selectedPromise = getCandlesWithSource(pair, timeframe, 340);
-  const [selectedDataset, h4Dataset, h1Dataset, m15Dataset] = await Promise.all([
-    selectedPromise,
-    timeframe === "4H" ? selectedPromise : getCandlesWithSource(pair, "4H", 340),
-    timeframe === "1H" ? selectedPromise : getCandlesWithSource(pair, "1H", 340),
-    timeframe === "15m" ? selectedPromise : getCandlesWithSource(pair, "15m", 340),
-  ]);
-
-  const m15Closed = getClosedCandles(m15Dataset.candles, "15m").slice(-300);
-  const m15Latest = m15Closed.at(-1);
-  if (!m15Latest || m15Closed.length < 100) {
+  const dataset = await getCandlesWithSource(pair, timeframe, 340);
+  const candles = getClosedCandles(dataset.candles, timeframe).slice(-300);
+  const latest = candles.at(-1);
+  if (!latest || candles.length < 120) {
     return NextResponse.json(
-      { error: "Insufficient M15 market data" },
-      { status: 409 }
-    );
-  }
-  const closeTime = m15Latest.time + TIMEFRAME_SECONDS["15m"];
-  const h4Candles = candlesClosedBy(h4Dataset.candles, "4H", closeTime);
-  const h1Candles = candlesClosedBy(h1Dataset.candles, "1H", closeTime);
-  const m15Candles = candlesClosedBy(m15Dataset.candles, "15m", closeTime);
-  if (h4Candles.length < 100 || h1Candles.length < 100 || m15Candles.length < 100) {
-    return NextResponse.json(
-      { error: "Insufficient H4, H1, or M15 market data" },
+      { error: `Insufficient ${timeframe} market data` },
       { status: 409 }
     );
   }
 
-  const marketCandle = m15Dataset.candles.at(-1);
+  const ageMs = Date.now() - (latest.time + TIMEFRAME_SECONDS[timeframe]) * 1000;
+  const staleAfterMs = timeframe === "1D"
+    ? 3 * 86400_000
+    : Math.max(TIMEFRAME_SECONDS[timeframe] * 3000, 15 * 60_000);
+  if (ageMs > staleAfterMs) {
+    return NextResponse.json(
+      { error: "Market data is stale", message: `Latest ${timeframe} candle is ${Math.round(ageMs / 60000)} minutes old.` },
+      { status: 409 }
+    );
+  }
+
+  const marketCandle = dataset.candles.at(-1);
   if (
     !marketCandle ||
-    marketCandle.time < m15Latest.time ||
+    marketCandle.time < latest.time ||
     !Number.isFinite(marketCandle.close) ||
     marketCandle.close <= 0
   ) {
     return NextResponse.json(
-      { error: "Live price unavailable", message: "No usable latest M15 server candle." },
+      { error: "Live price unavailable", message: `No usable latest ${timeframe} server candle.` },
       { status: 409 }
     );
   }
 
   const verified = await getVerifiedPrice(pair, {
     price: marketCandle.close,
-    rawPrice: m15Dataset.basisAdjustment?.rawPrice,
-    source: m15Dataset.source,
-    timeframe: "15m",
+    rawPrice: dataset.basisAdjustment?.rawPrice,
+    source: dataset.source,
+    timeframe,
     time: marketCandle.time,
   });
   if (!verified.ok) {
@@ -96,12 +83,9 @@ export async function GET(request: Request) {
       : marketCandle.close;
   const result = buildInstitutionalSignal({
     pair,
-    candles: { "4H": h4Candles, "1H": h1Candles, "15m": m15Candles },
-    overlays: {
-      "4H": computeOverlays(pair, h4Candles),
-      "1H": computeOverlays(pair, h1Candles),
-      "15m": computeOverlays(pair, m15Candles),
-    },
+    timeframe: timeframe as AnalysisTimeframe,
+    candles,
+    overlays: computeOverlays(pair, candles),
     verifiedPrice: verified,
     currentPrice,
   });
@@ -109,10 +93,10 @@ export async function GET(request: Request) {
   if (!result.setup) {
     return NextResponse.json(
       {
-        error: "No institutional setup",
+        error: "No valid order-block setup",
         message: result.reason,
         selectedTimeframe: timeframe,
-        strategy: { bias: "4H", setup: "1H", entry: "15m", liquidity: "1H" },
+        strategy: { analysis: timeframe, setup: timeframe, entry: timeframe, liquidity: timeframe },
       },
       { status: 409 }
     );
@@ -121,7 +105,7 @@ export async function GET(request: Request) {
   return NextResponse.json({
     ...result,
     selectedTimeframe: timeframe,
-    selectedDataset: selectedDataset.source,
-    strategy: { bias: "4H", setup: "1H", entry: "15m", liquidity: "1H" },
+    selectedDataset: dataset.source,
+    strategy: { analysis: timeframe, setup: timeframe, entry: timeframe, liquidity: timeframe },
   });
 }

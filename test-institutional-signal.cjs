@@ -27,11 +27,10 @@ require.extensions[".ts"] = function (module, filename) {
 };
 
 const { buildInstitutionalSignal } = require(path.join(root, "src", "lib", "signal.ts"));
+const { detectMarketStructure, premiumDiscount } = require(path.join(root, "src", "lib", "market-structure.ts"));
 
 const START = Math.floor(Date.UTC(2026, 0, 1) / 1000);
-const H4 = 4 * 60 * 60;
 const H1 = 60 * 60;
-const M15 = 15 * 60;
 
 function candle(time, open, high, low, close, volume = 100) {
   return {
@@ -45,32 +44,8 @@ function candle(time, open, high, low, close, volume = 100) {
   };
 }
 
-function makeH4() {
-  return Array.from({ length: 120 }, (_, i) => {
-    const time = START + i * H4;
-    const base = 1.085 + Math.sin(i / 4) * 0.0007;
-    const value = candle(
-      time,
-      base - 0.0002,
-      base + 0.0004,
-      base - 0.0004,
-      base + 0.0001,
-    );
-    if (i === 0) return candle(time, 1.0804, 1.0810, 1.0800, 1.0805);
-    if (i === 70) return candle(time, 1.1150, 1.1200, 1.0810, 1.1190);
-    if (i === 80) return candle(time, 1.0920, 1.0942, 1.0930, 1.0935);
-    if (i >= 81 && i <= 109) return candle(time, 1.0924, 1.0936, 1.0931, 1.0930);
-    if (i === 110) return candle(time, 1.0942, 1.0965, 1.0940, 1.0960);
-    if (i > 110) {
-      const close = 1.0961 + (i - 110) * 0.00015;
-      return candle(time, close - 0.0003, Math.min(1.1200, close + 0.0004), close - 0.0005, close);
-    }
-    return value;
-  });
-}
-
-function makeH1() {
-  const candles = Array.from({ length: 100 }, (_, i) => {
+function makeCandles() {
+  const candles = Array.from({ length: 120 }, (_, i) => {
     const time = START + i * H1;
     const base = 1.0918 + Math.sin(i / 5) * 0.0004;
     return candle(time, base, base + 0.0005, base - 0.0005, base + 0.0001);
@@ -85,20 +60,10 @@ function makeH1() {
   }
   candles[89] = candle(START + 89 * H1, 1.0940, 1.0942, 1.0925, 1.0932);
   candles[90] = candle(START + 90 * H1, 1.0933, 1.0970, 1.0936, 1.0965, 900);
-  for (let i = 91; i < 100; i++) {
-    const close = 1.0964 + (i - 91) * 0.00012;
-    candles[i] = candle(START + i * H1, close - 0.0002, close + 0.0010, 1.0950, close);
+  for (let i = 91; i < candles.length; i++) {
+    const close = 1.0964 + (i - 91) * 0.00008;
+    candles[i] = candle(START + i * H1, close - 0.0002, close + 0.0003, close - 0.0004, close);
   }
-  return candles;
-}
-
-function makeM15() {
-  const candles = Array.from({ length: 100 }, (_, i) => {
-    const time = START + i * M15;
-    const close = 1.0950 + Math.sin(i / 6) * 0.00005;
-    return candle(time, close - 0.0001, close + 0.0003, 1.0945, close);
-  });
-  candles[99] = candle(START + 99 * M15, 1.0948, 1.0960, 1.0942, 1.0955, 700);
   return candles;
 }
 
@@ -113,25 +78,14 @@ function mirrorCandle(value) {
   };
 }
 
-function overlay({ zones = [], profile = null, sma9 = 1.098, sma21 = 1.095 } = {}) {
-  return {
-    sdZones: zones,
-    sma9: [{ time: START, value: sma9 }],
-    sma21: [{ time: START, value: sma21 }],
-    volumeProfile: profile,
-  };
-}
-
-function makeFixture() {
-  const h4 = makeH4();
-  const h1 = makeH1();
-  const m15 = makeM15();
-  const h4Zone = {
+function makeFixture(timeframe = "1H") {
+  const candles = makeCandles();
+  const zone = {
     type: "demand",
     top: 1.0950,
     bottom: 1.0920,
     index: 10,
-    formedAt: h4[10].time,
+    formedAt: candles[10].time,
     swingHigh: 1.0950,
     swingLow: 1.0920,
     distanceToPrice: 0.0030,
@@ -148,50 +102,43 @@ function makeFixture() {
   };
   return {
     pair: "EUR/USD",
-    candles: { "4H": h4, "1H": h1, "15m": m15 },
+    timeframe,
+    candles,
     overlays: {
-      "4H": overlay({ zones: [h4Zone], profile: null }),
-      "1H": overlay({ zones: [], profile }),
-      "15m": overlay({ zones: [], profile: null }),
+      sdZones: [zone],
+      volumeProfile: profile,
+      structure: detectMarketStructure(candles),
+      premiumDiscount: premiumDiscount(candles, 60),
     },
     currentPrice: 1.0980,
   };
 }
 
 function mirrorFixture(fixture) {
-  const zone = fixture.overlays["4H"].sdZones[0];
-  const profile = fixture.overlays["1H"].volumeProfile;
+  const candles = fixture.candles.map(mirrorCandle);
+  const zone = fixture.overlays.sdZones[0];
+  const profile = fixture.overlays.volumeProfile;
   return {
     pair: fixture.pair,
-    candles: {
-      "4H": fixture.candles["4H"].map(mirrorCandle),
-      "1H": fixture.candles["1H"].map(mirrorCandle),
-      "15m": fixture.candles["15m"].map(mirrorCandle),
-    },
+    timeframe: fixture.timeframe,
+    candles,
     overlays: {
-      "4H": overlay({
-        zones: [{
-          ...zone,
-          type: "supply",
-          top: 2.2 - zone.bottom,
-          bottom: 2.2 - zone.top,
-          swingHigh: 2.2 - zone.swingLow,
-          swingLow: 2.2 - zone.swingHigh,
-        }],
-        profile: null,
-        sma9: 1.102,
-        sma21: 1.105,
-      }),
-      "1H": overlay({
-        zones: [],
-        profile: {
-          ...profile,
-          poc: 2.2 - profile.poc,
-          vah: 2.2 - profile.val,
-          val: 2.2 - profile.vah,
-        },
-      }),
-      "15m": overlay({ zones: [], profile: null }),
+      sdZones: [{
+        ...zone,
+        type: "supply",
+        top: 2.2 - zone.bottom,
+        bottom: 2.2 - zone.top,
+        swingHigh: 2.2 - zone.swingLow,
+        swingLow: 2.2 - zone.swingHigh,
+      }],
+      volumeProfile: {
+        ...profile,
+        poc: 2.2 - profile.poc,
+        vah: 2.2 - profile.val,
+        val: 2.2 - profile.vah,
+      },
+      structure: detectMarketStructure(candles),
+      premiumDiscount: premiumDiscount(candles, 60),
     },
     currentPrice: 2.2 - fixture.currentPrice,
   };
@@ -203,13 +150,16 @@ function expectNoSetup(input, reasonPattern) {
   if (reasonPattern) assert.match(result.reason, reasonPattern);
 }
 
-test("validated bullish setup emits a reachable BUY_LIMIT with exact R targets", () => {
+test("validated bullish setup emits a reachable POC BUY_LIMIT with exact R targets", () => {
   const input = makeFixture();
   const result = buildInstitutionalSignal(input);
   assert.ok(result.setup, result.reason);
   const signal = result.setup;
   assert.equal(signal.orderType, "limit");
   assert.equal(signal.signalLabel, "BUY LIMIT");
+  assert.equal(signal.institutional.selection, "institutional");
+  assert.equal(signal.institutional.pocEntry, true);
+  assert.equal(signal.entry, input.overlays.volumeProfile.poc);
   assert.ok(signal.entry < input.currentPrice);
   assert.ok(signal.stopLoss < signal.institutional.liquidityLevel);
   assert.ok(signal.institutional.atrBuffer > 0);
@@ -217,64 +167,104 @@ test("validated bullish setup emits a reachable BUY_LIMIT with exact R targets",
   assert.ok(Math.abs(signal.takeProfit1 - (signal.entry + risk)) < 1e-10);
   assert.ok(Math.abs(signal.takeProfit2 - (signal.entry + risk * 1.5)) < 1e-10);
   assert.ok(Math.abs(signal.takeProfit3 - (signal.entry + risk * 3)) < 1e-10);
-  assert.equal(signal.institutional.biasTimeframe, "4H");
-  assert.equal(signal.institutional.setupTimeframe, "1H");
-  assert.equal(signal.institutional.entryTimeframe, "15m");
-  assert.equal(signal.institutional.liquidityTimeframe, "1H");
   assert.doesNotMatch(JSON.stringify(signal), /MARKET_(?:BUY|SELL)|"orderType":"market"/i);
 });
 
-test("mirrored validated bearish setup emits a reachable SELL_LIMIT", () => {
+test("mirrored validated bearish setup emits a reachable POC SELL_LIMIT", () => {
   const input = mirrorFixture(makeFixture());
   const result = buildInstitutionalSignal(input);
   assert.ok(result.setup, result.reason);
   assert.equal(result.setup.signalLabel, "SELL LIMIT");
   assert.equal(result.setup.orderType, "limit");
+  assert.equal(result.setup.institutional.pocEntry, true);
   assert.ok(result.setup.entry > input.currentPrice);
 });
 
-test("estimated range-proxy volume cannot authorize an institutional entry", () => {
+test("estimated range-proxy volume falls back without claiming feed-volume confirmation", () => {
   const input = makeFixture();
-  input.overlays["1H"].volumeProfile.source = "range-proxy";
-  expectNoSetup(input, /No H1 zone passes/);
+  input.overlays.volumeProfile.source = "range-proxy";
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.institutional.selection, "best-valid");
+  assert.equal(result.setup.institutional.gates.volumeProfile, false);
+  assert.equal(result.setup.orderType, "limit");
 });
 
-test("a mitigated H1 order block is rejected", () => {
+test("a mitigated selected-timeframe order block is rejected", () => {
   const input = makeFixture();
-  input.candles["1H"][95].low = input.overlays["4H"].sdZones[0].bottom;
-  expectNoSetup(input, /No fresh H1 institutional order block|No H1 zone passes/);
+  input.candles[105].low = input.overlays.sdZones[0].bottom;
+  expectNoSetup(input, /No fresh|No reachable/);
 });
 
 test("a limit that price has already crossed is never converted to market", () => {
   const input = makeFixture();
   input.currentPrice = 1.0900;
-  expectNoSetup(input, /No H1 zone passes/);
+  expectNoSetup(input, /No reachable/);
 });
 
-test("missing H4 supply/demand overlap fails closed", () => {
+test("missing supply/demand overlap keeps a valid order-block signal", () => {
   const input = makeFixture();
-  input.overlays["4H"].sdZones = [];
-  expectNoSetup(input, /overlaps an H4 supply\/demand zone/);
+  input.overlays.sdZones = [];
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.institutional.supplyDemand, null);
+  assert.ok(result.setup.institutional.missedGates.includes("supply/demand overlap"));
 });
 
-test("M15 without a fresh confirmation is rejected", () => {
+test("SMC disagreement selects a clearly labeled best-valid fallback", () => {
   const input = makeFixture();
-  input.candles["15m"][99] = candle(START + 99 * M15, 1.0950, 1.0954, 1.0946, 1.0952);
-  expectNoSetup(input, /No H1 zone passes/);
+  input.overlays.structure = {
+    trend: "neutral",
+    lastEvent: null,
+    events: [],
+    lastSwingHigh: null,
+    lastSwingLow: null,
+  };
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.institutional.selection, "best-valid");
+  assert.equal(result.setup.institutional.gates.structureAligned, false);
+  assert.equal(result.setup.confirmation.status, "partial");
 });
 
-test("H4 structure and moving-average disagreement fails closed", () => {
-  const input = makeFixture();
-  input.overlays["4H"].sma9 = [{ time: START, value: 1.0900 }];
-  input.overlays["4H"].sma21 = [{ time: START, value: 1.1000 }];
-  expectNoSetup(input, /H4 structure/);
+test("selected timeframe controls analysis, entry, risk, and setup identity", () => {
+  const input = makeFixture("15m");
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.timeframe, "15m");
+  assert.equal(result.setup.riskTimeframe, "15m");
+  assert.equal(result.setup.institutional.analysisTimeframe, "15m");
+  assert.equal(result.setup.institutional.entryTimeframe, "15m");
+  assert.equal(result.setup.institutional.liquidityTimeframe, "15m");
+  assert.match(result.setup.setupId, /:15m:/);
 });
 
-test("the same order block keeps a stable setup identity", () => {
+test("the same selected-timeframe order block keeps a stable setup identity", () => {
   const first = buildInstitutionalSignal(makeFixture()).setup;
   const moved = makeFixture();
   moved.currentPrice += 0.0002;
   const second = buildInstitutionalSignal(moved).setup;
   assert.ok(first && second);
   assert.equal(first.setupId, second.setupId);
+});
+
+test("POC outside the block uses a 25% order-block entry", () => {
+  const input = makeFixture();
+  input.overlays.volumeProfile.poc = 1.0970;
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.institutional.pocEntry, false);
+  assert.notEqual(result.setup.entry, input.overlays.volumeProfile.poc);
+  assert.ok(result.setup.entry >= result.setup.zone.bottom);
+  assert.ok(result.setup.entry <= result.setup.zone.top);
+});
+
+test("no valid order block is fabricated when the chart has none", () => {
+  const input = makeFixture();
+  input.candles = Array.from({ length: 120 }, (_, i) =>
+    candle(START + i * H1, 1.0995, 1.1000, 1.0990, 1.0996),
+  );
+  input.overlays.structure = detectMarketStructure(input.candles);
+  input.overlays.premiumDiscount = premiumDiscount(input.candles, 60);
+  expectNoSetup(input, /No fresh, unmitigated/);
 });

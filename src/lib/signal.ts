@@ -14,11 +14,12 @@ import {
 } from "@/lib/market-structure";
 import type { SupplyDemandZone } from "@/lib/zone-strategy";
 
+export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
 export type OrderType = "limit";
 export type SignalLabel = "BUY LIMIT" | "SELL LIMIT";
 export type Confidence = "HIGH" | "MEDIUM";
-export type InstitutionalTimeframe = "4H" | "1H" | "15m";
+export type SignalSelection = "institutional" | "best-valid";
 
 export interface SignalZone {
   type: "supply" | "demand";
@@ -63,13 +64,13 @@ export interface InstitutionalOrderBlock {
   displacementIndex: number;
   fvgTop: number;
   fvgBottom: number;
-  sweep: LiquiditySweep;
+  sweep: LiquiditySweep | null;
   structureEvent: StructureEvent;
 }
 
 export interface InstitutionalTimeframeCheck {
-  timeframe: InstitutionalTimeframe;
-  role: "bias" | "setup/liquidity" | "entry confirmation";
+  timeframe: AnalysisTimeframe;
+  role: "analysis/setup/liquidity";
   direction: SignalDirection;
   score: number;
   confidence: Confidence;
@@ -78,41 +79,38 @@ export interface InstitutionalTimeframeCheck {
 }
 
 export interface InstitutionalMetadata {
-  biasTimeframe: "4H";
-  setupTimeframe: "1H";
-  entryTimeframe: "15m";
-  liquidityTimeframe: "1H";
-  h4Structure: MarketStructure;
-  h4PremiumDiscount: PremiumDiscount;
-  h4SupplyDemand: SupplyDemandZone;
+  analysisTimeframe: AnalysisTimeframe;
+  setupTimeframe: AnalysisTimeframe;
+  entryTimeframe: AnalysisTimeframe;
+  liquidityTimeframe: AnalysisTimeframe;
+  selection: SignalSelection;
+  missedGates: string[];
+  structure: MarketStructure;
+  premiumDiscount: PremiumDiscount | null;
+  supplyDemand: SupplyDemandZone | null;
   orderBlock: InstitutionalOrderBlock;
-  h1PremiumDiscount: PremiumDiscount;
-  m15Confirmation: {
-    type: "BOS" | "CHoCH" | "liquidity_sweep";
-    event: StructureEvent | null;
-    sweep: LiquiditySweep | null;
-  };
+  volumeProfile: VolumeProfile | null;
+  pocEntry: boolean;
   liquidityLevel: number;
   atrBuffer: number;
   gates: {
-    h4Bias: true;
-    h4SupplyDemand: true;
     institutionalOrderBlock: true;
     displacement: true;
     fvgOverlap: true;
-    liquiditySweep: true;
+    liquiditySweep: boolean;
     freshUnmitigated: true;
-    premiumDiscount: true;
-    volumeProfile: true;
-    m15Confirmation: true;
-    h1LiquidityStop: true;
+    structureAligned: boolean;
+    premiumDiscount: boolean;
+    volumeProfile: boolean;
+    pocAligned: boolean;
+    selectedTfLiquidityStop: true;
     limitStillReachable: true;
   };
 }
 
 export interface TradingSignal {
   pair: string;
-  timeframe: "15m";
+  timeframe: AnalysisTimeframe;
   timestamp: number;
   direction: SignalDirection;
   orderType: OrderType;
@@ -128,19 +126,19 @@ export interface TradingSignal {
   zone: SignalZone;
   entryCandle: SignalEntryCandle;
   confluences: SignalConfluences;
-  volumeProfile: VolumeProfile;
+  volumeProfile: VolumeProfile | null;
   confidence: Confidence;
   score: number;
   setupId: string;
-  riskTimeframe: "1H";
+  riskTimeframe: AnalysisTimeframe;
   riskBasis: string;
   notes: string[];
   confirmation: {
-    status: "strong";
+    status: "strong" | "partial";
     scoreAdjustment: 0;
-    supporting: 3;
+    supporting: number;
     opposing: 0;
-    unavailable: 0;
+    unavailable: number;
     checks: InstitutionalTimeframeCheck[];
     notes: string[];
   };
@@ -162,8 +160,9 @@ export interface TradingSignal {
 
 export interface InstitutionalSignalInput {
   pair: string;
-  candles: Record<InstitutionalTimeframe, Candle[]>;
-  overlays: Record<InstitutionalTimeframe, Overlays>;
+  timeframe: AnalysisTimeframe;
+  candles: Candle[];
+  overlays: Overlays;
   verifiedPrice?: VerifiedPrice;
   currentPrice: number;
 }
@@ -174,26 +173,26 @@ export interface InstitutionalSignalResult {
   notes: string[];
 }
 
-interface H4Bias {
-  direction: SignalDirection;
-  structure: MarketStructure;
-  premiumDiscount: PremiumDiscount;
-  event: StructureEvent;
-  smaAligned: boolean;
-}
-
-interface M15Confirmation {
-  type: "BOS" | "CHoCH" | "liquidity_sweep";
-  event: StructureEvent | null;
-  sweep: LiquiditySweep | null;
-}
-
 interface LiquidityStop {
   stopLoss: number;
   level: number;
   buffer: number;
   atr: number;
   source: "sweep" | "swing";
+}
+
+interface SignalCandidate {
+  block: InstitutionalOrderBlock;
+  direction: SignalDirection;
+  entry: number;
+  stop: LiquidityStop;
+  supplyDemand: SupplyDemandZone | null;
+  premiumDiscountAligned: boolean;
+  volumeProfileAligned: boolean;
+  structureAligned: boolean;
+  pocEntry: boolean;
+  score: number;
+  selection: SignalSelection;
 }
 
 function averageRange(candles: Candle[], period = 30): number {
@@ -235,38 +234,10 @@ function zoneOverlap(
   return Math.max(0, top - bottom);
 }
 
-function evaluateH4Bias(input: InstitutionalSignalInput): H4Bias | null {
-  const candles = input.candles["4H"];
-  const overlays = input.overlays["4H"];
-  const structure = detectMarketStructure(candles);
-  const pd = premiumDiscount(candles, 60);
-  const event = structure.lastEvent;
-  if (!pd || !event || structure.trend === "neutral" || event.index < candles.length - 20) {
-    return null;
-  }
-
-  const direction: SignalDirection | null =
-    structure.trend === "bullish" && event.direction === "bullish"
-      ? "long"
-      : structure.trend === "bearish" && event.direction === "bearish"
-        ? "short"
-        : null;
-  if (direction === null) return null;
-  if (direction === "long" && pd.position > 0.55) return null;
-  if (direction === "short" && pd.position < 0.45) return null;
-
-  const sma9 = overlays.sma9.at(-1)?.value;
-  const sma21 = overlays.sma21.at(-1)?.value;
-  const smaAligned =
-    sma9 != null &&
-    sma21 != null &&
-    (direction === "long" ? sma9 > sma21 : sma9 < sma21);
-  if (!smaAligned) return null;
-
-  return { direction, structure, premiumDiscount: pd, event, smaAligned };
-}
-
-function detectInstitutionalOrderBlocks(candles: Candle[]): InstitutionalOrderBlock[] {
+function detectInstitutionalOrderBlocks(
+  candles: Candle[],
+  strict: boolean,
+): InstitutionalOrderBlock[] {
   if (candles.length < 30) return [];
   const avgRange = averageRange(candles, 30);
   const atr = calcATR(candles, 14);
@@ -278,13 +249,14 @@ function detectInstitutionalOrderBlocks(candles: Candle[]): InstitutionalOrderBl
     const displacement = candles[i];
     const range = displacement.high - displacement.low;
     const body = Math.abs(displacement.close - displacement.open);
-    if (range < avgRange * 1.25 || body < range * 0.55) continue;
+    if (range < avgRange * (strict ? 1.25 : 1.05)) continue;
+    if (body < range * (strict ? 0.55 : 0.45)) continue;
 
     const bullish = displacement.close > displacement.open;
     const bearish = displacement.close < displacement.open;
     if (!bullish && !bearish) continue;
-    if (bullish && displacement.close < displacement.low + range * 0.7) continue;
-    if (bearish && displacement.close > displacement.high - range * 0.3) continue;
+    if (bullish && displacement.close < displacement.low + range * (strict ? 0.7 : 0.65)) continue;
+    if (bearish && displacement.close > displacement.high - range * (strict ? 0.3 : 0.35)) continue;
     if (bullish && base.close >= base.open) continue;
     if (bearish && base.close <= base.open) continue;
 
@@ -306,14 +278,15 @@ function detectInstitutionalOrderBlocks(candles: Candle[]): InstitutionalOrderBl
     const fvgTop = bullish ? displacement.low : first.low;
     const fvgBottom = bullish ? first.high : displacement.high;
     const fvgSize = fvgTop - fvgBottom;
-    if (fvgSize < avgRange * 0.2) continue;
+    if (fvgSize < avgRange * (strict ? 0.2 : 0.1)) continue;
     if (zoneOverlap({ top, bottom }, { top: fvgTop, bottom: fvgBottom }) <= 0) continue;
 
-    const sweeps = detectLiquiditySweeps(candles.slice(0, i + 1), 10);
+    const sweeps = detectLiquiditySweeps(candles.slice(0, i + 1), strict ? 10 : 20);
     const sweep = sweeps
       .filter((candidate) => candidate.side === (bullish ? "sell_side" : "buy_side"))
-      .at(-1);
-    if (!sweep || i - sweep.index > 10) continue;
+      .at(-1) ?? null;
+    if (strict && (!sweep || i - sweep.index > 10)) continue;
+    if (!strict && sweep && i - sweep.index > 20) continue;
 
     const priorStructure = detectMarketStructure(priorCandles);
     const eventType: StructureEvent["type"] = bullish
@@ -348,8 +321,9 @@ function detectInstitutionalOrderBlocks(candles: Candle[]): InstitutionalOrderBl
     });
   }
 
+  const lookback = strict ? 80 : candles.length;
   return blocks
-    .filter((block) => block.displacementIndex >= candles.length - 40)
+    .filter((block) => block.displacementIndex >= candles.length - lookback)
     .sort((a, b) => b.displacementIndex - a.displacementIndex);
 }
 
@@ -367,44 +341,27 @@ function volumeProfileAligned(
     : zone.bottom >= profile.poc - atr * 0.25;
 }
 
-function evaluateM15Confirmation(
-  candles: Candle[],
+function resolveEntry(
   direction: SignalDirection,
-  zone: Pick<SupplyDemandZone, "top" | "bottom">,
-): M15Confirmation | null {
-  if (candles.length < 30) return null;
-  const latest = candles.at(-1)!;
-  if (direction === "long" && latest.close <= zone.top) return null;
-  if (direction === "short" && latest.close >= zone.bottom) return null;
-
-  const structure = detectMarketStructure(candles);
-  const matchingEvent = structure.events
-    .filter((event) => event.direction === (direction === "long" ? "bullish" : "bearish"))
-    .at(-1);
-  const recentMatching =
-    matchingEvent != null && matchingEvent.index >= candles.length - 12 ? matchingEvent : null;
-  const opposingEvent = structure.events
-    .filter((event) => event.direction === (direction === "long" ? "bearish" : "bullish"))
-    .at(-1);
-  if (opposingEvent && opposingEvent.index >= candles.length - 6) return null;
-
-  const sweeps = detectLiquiditySweeps(candles, 20);
-  const matchingSweep = sweeps
-    .filter((sweep) => sweep.side === (direction === "long" ? "sell_side" : "buy_side"))
-    .at(-1);
-  const recentSweep =
-    matchingSweep != null && matchingSweep.index >= candles.length - 12 ? matchingSweep : null;
-  const opposingSweep = sweeps
-    .filter((sweep) => sweep.side === (direction === "long" ? "buy_side" : "sell_side"))
-    .at(-1);
-  if (opposingSweep && opposingSweep.index >= candles.length - 6) return null;
-
-  if (!recentMatching && !recentSweep) return null;
-  return {
-    type: recentMatching?.type ?? "liquidity_sweep",
-    event: recentMatching,
-    sweep: recentSweep,
-  };
+  block: InstitutionalOrderBlock,
+  profile: VolumeProfile | null,
+  atr: number,
+  currentPrice: number,
+  pair: string,
+): { entry: number; pocEntry: boolean } | null {
+  const height = block.top - block.bottom;
+  const zoneEntry = direction === "long"
+    ? block.top - height * 0.25
+    : block.bottom + height * 0.25;
+  const pocInside = profile != null && profile.poc >= block.bottom && profile.poc <= block.top;
+  const entry = pocInside ? profile.poc : zoneEntry;
+  const distance = Math.abs(currentPrice - entry);
+  if (distance < Math.max(atr * 0.1, pipSize(pair) * 3)) return null;
+  if (distance > atr * 8) return null;
+  if (direction === "long" && entry >= currentPrice) return null;
+  if (direction === "short" && entry <= currentPrice) return null;
+  if (entry < block.bottom || entry > block.top) return null;
+  return { entry, pocEntry: pocInside };
 }
 
 function buildLiquidityStop(
@@ -419,17 +376,19 @@ function buildLiquidityStop(
   const buffer = Math.max(atr * 0.35, pipSize(pair) * 2);
   const candidates: { price: number; source: "sweep" | "swing"; index: number }[] = [];
 
-  const sweepCandle = candles[block.sweep.index];
-  if (sweepCandle) {
-    candidates.push({
-      price: direction === "long" ? sweepCandle.low : sweepCandle.high,
-      source: "sweep",
-      index: block.sweep.index,
-    });
+  if (block.sweep) {
+    const sweepCandle = candles[block.sweep.index];
+    if (sweepCandle) {
+      candidates.push({
+        price: direction === "long" ? sweepCandle.low : sweepCandle.high,
+        source: "sweep",
+        index: block.sweep.index,
+      });
+    }
   }
 
   for (const swing of detectSwingPoints(candles, 2)) {
-    if (swing.index > block.displacementIndex || swing.index < candles.length - 50) continue;
+    if (swing.index > block.displacementIndex || swing.index < candles.length - 80) continue;
     if (direction === "long" && swing.kind !== "low") continue;
     if (direction === "short" && swing.kind !== "high") continue;
     candidates.push({ price: swing.price, source: "swing", index: swing.index });
@@ -478,6 +437,21 @@ function priceVerification(verifiedPrice: VerifiedPrice | undefined): TradingSig
   };
 }
 
+function findSupplyDemand(
+  direction: SignalDirection,
+  block: InstitutionalOrderBlock,
+  zones: SupplyDemandZone[],
+): SupplyDemandZone | null {
+  return zones
+    .filter((zone) => zone.type === (direction === "long" ? "demand" : "supply"))
+    .map((zone) => ({
+      zone,
+      overlap: zoneOverlap(zone, block),
+    }))
+    .filter(({ zone, overlap }) => overlap > 0 && zone.formedAt <= block.formedAt)
+    .sort((a, b) => b.overlap - a.overlap)[0]?.zone ?? null;
+}
+
 export function buildInstitutionalSignal(
   input: InstitutionalSignalInput,
 ): InstitutionalSignalResult {
@@ -492,135 +466,110 @@ export function buildInstitutionalSignal(
       notes,
     };
   }
-  if (
-    input.candles["4H"].length < 120 ||
-    input.candles["1H"].length < 100 ||
-    input.candles["15m"].length < 100
-  ) {
+  if (input.candles.length < 120) {
     return {
       setup: null,
-      reason: "Insufficient closed H4, H1, or M15 market data for an institutional setup.",
+      reason: `Insufficient closed ${input.timeframe} candles for a valid order-block setup.`,
       notes,
     };
   }
 
-  const bias = evaluateH4Bias(input);
-  if (!bias) {
-    return {
-      setup: null,
-      reason: "H4 structure, premium/discount, and SMA bias do not agree on a directional setup.",
-      notes,
-    };
+  const structure = input.overlays.structure;
+  const pd = input.overlays.premiumDiscount ?? premiumDiscount(input.candles, 60);
+  const profile = input.overlays.volumeProfile;
+  const atr = calcATR(input.candles, 14);
+  if (atr <= 0) {
+    return { setup: null, reason: `${input.timeframe} ATR is unavailable.`, notes };
   }
 
-  const blocks = detectInstitutionalOrderBlocks(input.candles["1H"]);
-  const h4Zones = input.overlays["4H"].sdZones.filter((zone) =>
-    bias.direction === "long" ? zone.type === "demand" : zone.type === "supply",
-  );
-  if (blocks.length === 0 || h4Zones.length === 0) {
-    return {
-      setup: null,
-      reason: "No fresh H1 institutional order block overlaps an H4 supply/demand zone.",
-      notes,
-    };
-  }
+  const strictBlocks = detectInstitutionalOrderBlocks(input.candles, true);
+  const fallbackBlocks = detectInstitutionalOrderBlocks(input.candles, false);
+  const collectCandidates = (
+    blocks: InstitutionalOrderBlock[],
+    selection: SignalSelection,
+    requireInstitutionalConfluence: boolean,
+  ): SignalCandidate[] => {
+    const collected: SignalCandidate[] = [];
+    for (const block of blocks) {
+      const direction: SignalDirection = block.type === "bullish" ? "long" : "short";
+      const resolved = resolveEntry(
+        direction,
+        block,
+        profile,
+        atr,
+        input.currentPrice,
+        input.pair,
+      );
+      if (!resolved) continue;
 
-  const h1PremiumDiscount = premiumDiscount(input.candles["1H"], 60);
-  const h1Profile = input.overlays["1H"].volumeProfile;
-  const h1Atr = calcATR(input.candles["1H"], 14);
-  if (!h1PremiumDiscount || h1Atr <= 0 || !h1Profile) {
-    return {
-      setup: null,
-      reason: "H1 premium/discount, ATR, or volume-profile data is unavailable.",
-      notes,
-    };
-  }
+      const stop = buildLiquidityStop(
+        input.pair,
+        direction,
+        resolved.entry,
+        input.candles,
+        block,
+      );
+      if (!stop) continue;
 
-  const candidates: {
-    block: InstitutionalOrderBlock;
-    h4Zone: SupplyDemandZone;
-    entry: number;
-    stop: LiquidityStop;
-    m15: M15Confirmation;
-    score: number;
-    overlapRatio: number;
-  }[] = [];
+      const center = (block.top + block.bottom) / 2;
+      const structureAligned =
+        (direction === "long" && structure.trend === "bullish") ||
+        (direction === "short" && structure.trend === "bearish") ||
+        (direction === "long" && structure.lastEvent?.direction === "bullish") ||
+        (direction === "short" && structure.lastEvent?.direction === "bearish");
+      const premiumDiscountAligned =
+        pd != null &&
+        (direction === "long" ? center <= pd.equilibrium : center >= pd.equilibrium);
+      const volumeAligned = volumeProfileAligned(direction, block, profile, atr);
+      if (requireInstitutionalConfluence && (!structureAligned || !volumeAligned || !block.sweep)) {
+        continue;
+      }
+      const supplyDemand = findSupplyDemand(direction, block, input.overlays.sdZones);
 
-  for (const block of blocks) {
-    if (bias.direction === "long" && block.type !== "bullish") continue;
-    if (bias.direction === "short" && block.type !== "bearish") continue;
+      let score = selection === "institutional" ? 72 : 54;
+      if (structureAligned) score += selection === "institutional" ? 8 : 7;
+      if (premiumDiscountAligned) score += 4;
+      if (volumeAligned) score += 8;
+      if (resolved.pocEntry) score += 4;
+      if (supplyDemand) score += 4;
+      if (block.sweep) score += 4;
+      if (block.structureEvent.type === "BOS") score += 3;
+      if (block.fvgTop - block.fvgBottom >= averageRange(input.candles, 30) * 0.5) score += 2;
+      if (selection === "best-valid") score = Math.min(84, score);
 
-    const center = (block.top + block.bottom) / 2;
-    if (bias.direction === "long" && center > h1PremiumDiscount.equilibrium) continue;
-    if (bias.direction === "short" && center < h1PremiumDiscount.equilibrium) continue;
-    if (!volumeProfileAligned(bias.direction, block, h1Profile, h1Atr)) continue;
-
-    const h4Zone = h4Zones
-      .map((zone) => ({
-        zone,
-        overlap: zoneOverlap(zone, block),
-      }))
-      .filter(({ zone, overlap }) =>
-        overlap > 0 && zone.formedAt <= block.formedAt,
-      )
-      .sort((a, b) =>
-        b.overlap / Math.min(b.zone.top - b.zone.bottom, block.top - block.bottom) -
-        a.overlap / Math.min(a.zone.top - a.zone.bottom, block.top - block.bottom),
-      )[0]?.zone;
-    if (!h4Zone) continue;
-    const overlapRatio =
-      zoneOverlap(h4Zone, block) /
-      Math.min(h4Zone.top - h4Zone.bottom, block.top - block.bottom);
-    if (overlapRatio < 0.25) continue;
-
-    const height = block.top - block.bottom;
-    const entry =
-      bias.direction === "long"
-        ? block.top - height * 0.25
-        : block.bottom + height * 0.25;
-    const distance = Math.abs(input.currentPrice - entry);
-    if (distance < Math.max(h1Atr * 0.1, pipSize(input.pair) * 3)) continue;
-    if (distance > h1Atr * 6) continue;
-    if (bias.direction === "long" && entry >= input.currentPrice) continue;
-    if (bias.direction === "short" && entry <= input.currentPrice) continue;
-    if (entry < block.bottom || entry > block.top) continue;
-
-    const m15 = evaluateM15Confirmation(input.candles["15m"], bias.direction, block);
-    if (!m15) continue;
-    const stop = buildLiquidityStop(input.pair, bias.direction, entry, input.candles["1H"], block);
-    if (!stop) continue;
-
-    let score = 80;
-    if (bias.event.type === "BOS") score += 3;
-    if (overlapRatio >= 0.5) score += 3;
-    if (block.displacementIndex - block.sweep.index <= 3) score += 2;
-    if (block.fvgTop - block.fvgBottom >= averageRange(input.candles["1H"], 30) * 0.5) score += 2;
-    if (Math.abs(center - h1Profile.poc) <= h1Atr * 0.5) score += 3;
-    if (m15.event && m15.sweep) score += 3;
-    const h4Profile = input.overlays["4H"].volumeProfile;
-    if (
-      h4Profile?.source === "feed-volume" &&
-      center >= h4Profile.val &&
-      center <= h4Profile.vah
-    ) {
-      score += 2;
+      collected.push({
+        block,
+        direction,
+        entry: resolved.entry,
+        stop,
+        supplyDemand,
+        premiumDiscountAligned,
+        volumeProfileAligned: volumeAligned,
+        structureAligned,
+        pocEntry: resolved.pocEntry,
+        score: Math.min(96, score),
+        selection,
+      });
     }
+    return collected;
+  };
 
-    candidates.push({
-      block,
-      h4Zone,
-      entry,
-      stop,
-      m15,
-      score: Math.min(96, score),
-      overlapRatio,
-    });
+  const candidates = collectCandidates(strictBlocks, "institutional", true);
+  if (candidates.length === 0) {
+    candidates.push(...collectCandidates(fallbackBlocks, "best-valid", false));
+  }
+  if (strictBlocks.length === 0 && fallbackBlocks.length === 0) {
+    return {
+      setup: null,
+      reason: `No fresh, unmitigated ${input.timeframe} order block with displacement and FVG overlap is available.`,
+      notes,
+    };
   }
 
   if (candidates.length === 0) {
     return {
       setup: null,
-      reason: "No H1 zone passes freshness, FVG, sweep, volume-profile, M15 confirmation, and reachable-limit checks.",
+      reason: `No reachable ${input.timeframe} order-block limit has valid liquidity for an ATR-protected stop.`,
       notes,
     };
   }
@@ -629,7 +578,7 @@ export function buildInstitutionalSignal(
     b.score - a.score || Math.abs(input.currentPrice - a.entry) - Math.abs(input.currentPrice - b.entry),
   );
   const selected = candidates[0];
-  const direction = bias.direction;
+  const direction = selected.direction;
   const sign = direction === "long" ? 1 : -1;
   const riskDistance = Math.abs(selected.entry - selected.stop.stopLoss);
   const takeProfits: [number, number, number] = [
@@ -662,46 +611,43 @@ export function buildInstitutionalSignal(
     source: "order-block",
     invalidation: "close-beyond-zone",
   };
+  const missedGates: string[] = [];
+  if (!selected.structureAligned) missedGates.push("SMC structure");
+  if (!selected.premiumDiscountAligned) missedGates.push("premium/discount");
+  if (!selected.volumeProfileAligned) missedGates.push("feed volume profile");
+  if (!selected.pocEntry) missedGates.push("POC inside order block");
+  if (!selected.supplyDemand) missedGates.push("supply/demand overlap");
+  if (!selected.block.sweep) missedGates.push("liquidity sweep");
 
   notes.push(
-    `H4 ${direction.toUpperCase()} bias: ${bias.event.type} ${bias.event.direction}, ${(bias.premiumDiscount.position * 100).toFixed(0)}% of dealing range`,
-    `H1 institutional ${zone.type}: ${zone.bottom.toFixed(5)} - ${zone.top.toFixed(5)}`,
-    `H1 displacement broke ${selected.block.structureEvent.level.toFixed(5)} and overlaps a ${(selected.block.fvgTop - selected.block.fvgBottom).toFixed(5)} FVG`,
-    `H1 ${direction === "long" ? "sell-side" : "buy-side"} liquidity sweep reclaimed before displacement`,
-    `H4 supply/demand overlap: ${(selected.overlapRatio * 100).toFixed(0)}%`,
-    `H1 volume profile (${h1Profile.source}): POC ${h1Profile.poc.toFixed(5)}, VAH ${h1Profile.vah.toFixed(5)}, VAL ${h1Profile.val.toFixed(5)}`,
-    `M15 confirmation: ${selected.m15.type}`,
-    `H1 SL beyond ${selected.stop.source} liquidity ${selected.stop.level.toFixed(5)} with ${selected.stop.buffer.toFixed(5)} ATR buffer`,
+    `${input.timeframe} ${selected.selection === "institutional" ? "institutional" : "best-valid"} ${zone.type} order block: ${zone.bottom.toFixed(5)} - ${zone.top.toFixed(5)}`,
+    `${input.timeframe} displacement broke ${selected.block.structureEvent.level.toFixed(5)} and overlaps a ${(selected.block.fvgTop - selected.block.fvgBottom).toFixed(5)} FVG`,
+    selected.block.sweep
+      ? `${input.timeframe} ${direction === "long" ? "sell-side" : "buy-side"} liquidity sweep reclaimed before displacement`
+      : `${input.timeframe} swing liquidity used because no fresh same-direction sweep is available`,
+    selected.pocEntry
+      ? `Entry pinned to ${input.timeframe} volume-profile POC ${profile!.poc.toFixed(5)}`
+      : `Entry placed 25% inside the ${input.timeframe} order block; POC is outside the zone`,
+    selected.supplyDemand
+      ? `${input.timeframe} supply/demand overlap confirmed`
+      : `${input.timeframe} supply/demand overlap unavailable; order-block validity retained`,
+    `${input.timeframe} SL beyond ${selected.stop.source} liquidity ${selected.stop.level.toFixed(5)} with ${selected.stop.buffer.toFixed(5)} ATR buffer`,
     `${signalLabel}: ${selected.entry.toFixed(5)}; no market-order conversion`,
     `TPs: ${takeProfits[0].toFixed(5)} / ${takeProfits[1].toFixed(5)} / ${takeProfits[2].toFixed(5)} (1.0R / 1.5R / 3.0R)`,
   );
+  if (selected.selection === "best-valid") {
+    notes.push(`Best-valid fallback selected; missing optional confluence: ${missedGates.join(", ") || "none"}`);
+  }
 
+  const supporting = selected.structureAligned ? 1 : 0;
   const checks: InstitutionalTimeframeCheck[] = [
     {
-      timeframe: "4H",
-      role: "bias",
+      timeframe: input.timeframe,
+      role: "analysis/setup/liquidity",
       direction,
       score: selected.score,
       confidence,
-      candleCount: input.candles["4H"].length,
-      available: true,
-    },
-    {
-      timeframe: "1H",
-      role: "setup/liquidity",
-      direction,
-      score: selected.score,
-      confidence,
-      candleCount: input.candles["1H"].length,
-      available: true,
-    },
-    {
-      timeframe: "15m",
-      role: "entry confirmation",
-      direction,
-      score: selected.score,
-      confidence,
-      candleCount: input.candles["15m"].length,
+      candleCount: input.candles.length,
       available: true,
     },
   ];
@@ -709,8 +655,8 @@ export function buildInstitutionalSignal(
   return {
     setup: {
       pair: input.pair,
-      timeframe: "15m",
-      timestamp: input.candles["15m"].at(-1)!.time,
+      timeframe: input.timeframe,
+      timestamp: input.candles.at(-1)!.time,
       direction,
       orderType: "limit",
       signalLabel,
@@ -727,76 +673,81 @@ export function buildInstitutionalSignal(
         type: "institutional",
         direction: direction === "long" ? "bullish" : "bearish",
         probability: selected.score,
-        reason: `Validated H1 order block with ${selected.m15.type} M15 confirmation`,
+        reason: selected.pocEntry
+          ? `Validated ${input.timeframe} order block with POC entry`
+          : `Validated ${input.timeframe} order block with a 25% zone entry`,
       },
       confluences: {
         roundNumber: false,
         supertrendAligned: false,
         rsiAligned: false,
-        smaAligned: bias.smaAligned,
+        smaAligned: false,
         vwapAligned: false,
         orderBlockNear: true,
         fvgNear: true,
-        structureAligned: true,
-        premiumDiscountAligned: true,
-        liquiditySweepAligned: true,
-        volumeProfileAligned: true,
+        structureAligned: selected.structureAligned,
+        premiumDiscountAligned: selected.premiumDiscountAligned,
+        liquiditySweepAligned: selected.block.sweep != null,
+        volumeProfileAligned: selected.volumeProfileAligned,
         session: session.name,
         sessionFavorable: session.favorable,
       },
-      volumeProfile: h1Profile,
+      volumeProfile: profile,
       confidence,
       score: selected.score,
       setupId: [
-        "sniper",
+        selected.selection,
         input.pair,
+        input.timeframe,
         direction,
-        "H1",
         selected.block.formedAt,
         selected.block.bottom.toFixed(8),
         selected.block.top.toFixed(8),
       ].join(":"),
-      riskTimeframe: "1H",
-      riskBasis: "H1 liquidity SL + ATR buffer + 1.0R / 1.5R / 3.0R TPs",
+      riskTimeframe: input.timeframe,
+      riskBasis: `${input.timeframe} liquidity SL + ATR buffer + 1.0R / 1.5R / 3.0R TPs`,
       notes,
       confirmation: {
-        status: "strong",
+        status: selected.selection === "institutional" && selected.structureAligned ? "strong" : "partial",
         scoreAdjustment: 0,
-        supporting: 3,
+        supporting,
         opposing: 0,
-        unavailable: 0,
+        unavailable: 1 - supporting,
         checks,
         notes: [
-          "H4 bias: aligned",
-          "H1 setup and liquidity: validated",
-          "M15 entry confirmation: aligned",
+          selected.structureAligned
+            ? `${input.timeframe} SMC structure: aligned`
+            : `${input.timeframe} SMC structure: not aligned; valid order block used`,
+          `${input.timeframe} setup and liquidity: validated`,
+          `${input.timeframe} limit entry: ${selected.pocEntry ? "POC" : "25% inside order block"}`,
         ],
       },
       institutional: {
-        biasTimeframe: "4H",
-        setupTimeframe: "1H",
-        entryTimeframe: "15m",
-        liquidityTimeframe: "1H",
-        h4Structure: bias.structure,
-        h4PremiumDiscount: bias.premiumDiscount,
-        h4SupplyDemand: selected.h4Zone,
+        analysisTimeframe: input.timeframe,
+        setupTimeframe: input.timeframe,
+        entryTimeframe: input.timeframe,
+        liquidityTimeframe: input.timeframe,
+        selection: selected.selection,
+        missedGates,
+        structure,
+        premiumDiscount: pd,
+        supplyDemand: selected.supplyDemand,
         orderBlock: selected.block,
-        h1PremiumDiscount,
-        m15Confirmation: selected.m15,
+        volumeProfile: profile,
+        pocEntry: selected.pocEntry,
         liquidityLevel: selected.stop.level,
         atrBuffer: selected.stop.buffer,
         gates: {
-          h4Bias: true,
-          h4SupplyDemand: true,
           institutionalOrderBlock: true,
           displacement: true,
           fvgOverlap: true,
-          liquiditySweep: true,
+          liquiditySweep: selected.block.sweep != null,
           freshUnmitigated: true,
-          premiumDiscount: true,
-          volumeProfile: true,
-          m15Confirmation: true,
-          h1LiquidityStop: true,
+          structureAligned: selected.structureAligned,
+          premiumDiscount: selected.premiumDiscountAligned,
+          volumeProfile: selected.volumeProfileAligned,
+          pocAligned: selected.pocEntry,
+          selectedTfLiquidityStop: true,
           limitStillReachable: true,
         },
       },

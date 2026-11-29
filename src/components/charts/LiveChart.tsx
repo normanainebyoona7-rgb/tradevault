@@ -1476,7 +1476,12 @@ export function LiveChart({
               </p>
               {s?.executionTimeframe && (
                 <p className="mt-1 text-[11px] font-semibold text-muted-foreground">
-                  H4 bias · H1 setup/liquidity · M15 limit entry · {s.analysisTimeframe || analysis.timeframe} chart
+                  {s.executionTimeframe} SMC + volume profile · {s.institutional?.pocEntry ? "POC" : "order-block"} limit · {s.analysisTimeframe || analysis.timeframe} chart
+                </p>
+              )}
+              {s?.institutional?.selection === "best-valid" && (
+                <p className="mt-1 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                  Best-valid order-block fallback · partial confluence
                 </p>
               )}
             </div>
