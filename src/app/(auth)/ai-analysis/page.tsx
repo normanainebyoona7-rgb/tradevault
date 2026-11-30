@@ -12,7 +12,7 @@ import {
   Sparkles,
   Waves,
 } from "lucide-react";
-import { LiveChart } from "@/components/charts/LiveChart";
+import { LiveChart, type ViewerRole } from "@/components/charts/LiveChart";
 
 const ENGINE_CHECKS = [
   {
@@ -48,18 +48,30 @@ const ENGINE_CHECKS = [
   {
     icon: ShieldCheck,
     title: "Risk model",
-    body: "ATR-based stop, 1R / 1.5R / 3R targets, and broker-configured position sizing.",
+    body: "ATR-based stop, 1.272 / 1.618 / 2.0 / 2.618 fib-extension targets, and broker-configured position sizing.",
   },
 ];
 
 export default function AIAnalysisPage() {
-  const [userTier, setUserTier] = useState("free");
+  const [userTier, setUserTier] = useState<string>("free");
+  const [viewerRole, setViewerRole] = useState<ViewerRole>("free");
 
   useEffect(() => {
     fetch("/api/session")
       .then((res) => res.json())
       .then((data) => {
-        if (data.user) setUserTier(data.user.tier || "free");
+        if (!data.user) return;
+        const tier = (data.user.tier || "free").toLowerCase();
+        setUserTier(tier);
+        if (data.user.isAdmin) {
+          setViewerRole("admin");
+        } else if (tier === "vvip") {
+          setViewerRole("vvip");
+        } else if (tier === "vip") {
+          setViewerRole("vip");
+        } else {
+          setViewerRole("free");
+        }
       })
       .catch(() => {});
   }, []);
@@ -83,7 +95,7 @@ export default function AIAnalysisPage() {
         </div>
       </div>
 
-      <LiveChart initialPair="XAU/USD" />
+      <LiveChart initialPair="XAU/USD" viewerRole={viewerRole} />
 
       <section className="rounded-2xl border border-border bg-card p-5 shadow-card">
         <div className="mb-4 flex items-center gap-2">

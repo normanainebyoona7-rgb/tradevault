@@ -2,7 +2,7 @@
 // Selected-timeframe SMC, order-block, supply/demand, and volume-profile/POC analysis.
 // Analysis emits only BUY_LIMIT or SELL_LIMIT with selected-timeframe liquidity/ATR stops.
 //
-// Tier gating: free = TP1 only, vip = TP1+TP2, vvip = TP1..TP3 + descriptions.
+// Tier gating: free = TP1 only, vip = TP1+TP2, vvip = TP1..TP4 + descriptions.
 // Admins (by email) bypass tier gating and always get vvip access.
 // Enforcement happens server-side via gateSignal() — locked TPs never leave.
 //
@@ -70,7 +70,7 @@ function buildSmcPayload(
     score: smcSignal?.score ?? 0,
     confidence: smcSignal?.confidence ?? "NEUTRAL",
     confluences: (smcSignal?.confluences ?? [])
-      .filter((line) => !/\b(?:SL|TPs?|TP[1-3])\b/i.test(line))
+      .filter((line) => !/\b(?:SL|TPs?|TP[1-4])\b/i.test(line))
       .map((line) => line.replace(/^[^\p{L}\p{N}]+/u, "")),
     entry: smcSignal?.entry ?? null,
     stopLoss: smcSignal?.stopLoss ?? null,
@@ -282,95 +282,105 @@ export async function POST(request: Request) {
         { status: 409 }
       );
     }
+
     const signalPayloads = result.setups.map((signal) => {
-    const smcBase = buildSmcPayload(pair, toSmcCandles(candles), overlays);
-    const smc = {
-      ...smcBase,
-      direction: signal.direction,
-      score: signal.score,
-      confidence: signal.confidence,
-      confluences: [...smcBase.confluences, ...signal.notes],
-      mtfAlignment: signal.confirmation.status,
-      confirmation: signal.confirmation,
-    };
-    const structureLine = overlays.structure.lastEvent
-      ? `${overlays.structure.lastEvent.type} ${overlays.structure.lastEvent.direction}`
-      : `structure ${overlays.structure.trend}`;
-    const pdLine = overlays.premiumDiscount
-      ? `${overlays.premiumDiscount.zone} (${(overlays.premiumDiscount.position * 100).toFixed(0)}% of range)`
-      : "range unknown";
-    const priceCheck = `Verified: ${verifiedPrice.primarySource} vs ${verifiedPrice.comparisonSource} (${verifiedPrice.diffPct.toFixed(3)}% difference)`;
-    const sourceLabel = dataset.basisAdjustment
-      ? "server Yahoo futures candles basis-aligned to Swissquote spot + independent price verification"
-      : `server ${dataset.source} candles`;
-    const volumeLine = overlays.volumeProfile
-      ? `Volume profile (${overlays.volumeProfile.source}): POC ${formatPrice(pair, overlays.volumeProfile.poc)} | VAH ${formatPrice(pair, overlays.volumeProfile.vah)} | VAL ${formatPrice(pair, overlays.volumeProfile.val)}`
-      : "Volume profile: unavailable";
+      const smcBase = buildSmcPayload(pair, toSmcCandles(candles), overlays);
+      const smc = {
+        ...smcBase,
+        direction: signal.direction,
+        score: signal.score,
+        confidence: signal.confidence,
+        confluences: [...smcBase.confluences, ...signal.notes],
+        mtfAlignment: signal.confirmation.status,
+        confirmation: signal.confirmation,
+      };
+      const structureLine = overlays.structure.lastEvent
+        ? `${overlays.structure.lastEvent.type} ${overlays.structure.lastEvent.direction}`
+        : `structure ${overlays.structure.trend}`;
+      const pdLine = overlays.premiumDiscount
+        ? `${overlays.premiumDiscount.zone} (${(overlays.premiumDiscount.position * 100).toFixed(0)}% of range)`
+        : "range unknown";
+      const priceCheck = `Verified: ${verifiedPrice.primarySource} vs ${verifiedPrice.comparisonSource} (${verifiedPrice.diffPct.toFixed(3)}% difference)`;
+      const sourceLabel = dataset.basisAdjustment
+        ? "server Yahoo futures candles basis-aligned to Swissquote spot + independent price verification"
+        : `server ${dataset.source} candles`;
+      const volumeLine = overlays.volumeProfile
+        ? `Volume profile (${overlays.volumeProfile.source}): POC ${formatPrice(pair, overlays.volumeProfile.poc)} | VAH ${formatPrice(pair, overlays.volumeProfile.vah)} | VAL ${formatPrice(pair, overlays.volumeProfile.val)}`
+        : "Volume profile: unavailable";
 
-    const isLong = signal.direction === "long";
-    const zoneHeight = Math.abs(signal.zone!.top - signal.zone!.bottom);
-    const swingStart = isLong
-      ? overlays.structure.lastSwingLow?.price ?? signal.zone!.bottom
-      : overlays.structure.lastSwingHigh?.price ?? signal.zone!.top;
-    const swingEnd = isLong
-      ? overlays.structure.lastSwingHigh?.price ?? signal.zone!.top
-      : overlays.structure.lastSwingLow?.price ?? signal.zone!.bottom;
-    const swingRange = Math.abs(swingEnd - swingStart);
-    const fibDirection = isLong ? 1 : -1;
+      const isLong = signal.direction === "long";
+      const zoneHeight = Math.abs(signal.zone!.top - signal.zone!.bottom);
+      const fib = signal.fibonacci;
+      const swingStart = fib
+        ? fib.swingLow
+        : isLong
+          ? overlays.structure.lastSwingLow?.price ?? signal.zone!.bottom
+          : overlays.structure.lastSwingHigh?.price ?? signal.zone!.top;
+      const swingEnd = fib
+        ? fib.swingHigh
+        : isLong
+          ? overlays.structure.lastSwingHigh?.price ?? signal.zone!.top
+          : overlays.structure.lastSwingLow?.price ?? signal.zone!.bottom;
+      const swingRange = Math.abs(swingEnd - swingStart);
+      const fibDirection = isLong ? 1 : -1;
 
-    const fibonacci = {
-      swingStart,
-      swingEnd,
-      swingRange,
-      ext_1_272: swingEnd + fibDirection * swingRange * 0.272,
-      ext_1_618: swingEnd + fibDirection * swingRange * 0.618,
-      ext_2_0: swingEnd + fibDirection * swingRange * 1.0,
-      ret_0_236: swingEnd - fibDirection * swingRange * 0.236,
-    };
+      const fibonacci = {
+        swingStart,
+        swingEnd,
+        swingRange,
+        retracement: fib?.retracement ?? signal.entry,
+        direction: signal.direction,
+        // Standard ext levels used by most traders
+        ext_1_272: swingEnd + fibDirection * swingRange * 0.272,
+        ext_1_618: swingEnd + fibDirection * swingRange * 0.618,
+        ext_2_0: swingEnd + fibDirection * swingRange * 1.0,
+        ext_2_618: swingEnd + fibDirection * swingRange * 1.618,
+        ret_0_236: swingEnd - fibDirection * swingRange * 0.236,
+      };
 
-    const sessionWeight =
-      signal.confluences.session === "LONDON-NY OVERLAP"
-        ? "Highest liquidity"
-        : signal.confluences.session === "LONDON" ||
-            signal.confluences.session === "NEW YORK"
-          ? "High liquidity"
-          : signal.confluences.session === "ASIAN"
-            ? "Lower volatility"
-            : "Reduced liquidity";
+      const sessionWeight =
+        signal.confluences.session === "LONDON-NY OVERLAP"
+          ? "Highest liquidity"
+          : signal.confluences.session === "LONDON" ||
+              signal.confluences.session === "NEW YORK"
+            ? "High liquidity"
+            : signal.confluences.session === "ASIAN"
+              ? "Lower volatility"
+              : "Reduced liquidity";
 
-    const tradeManagement: string[] = [];
-    if (isLong) {
-      const breakEvenTrigger = signal.zone!.top + zoneHeight * 0.5;
-      tradeManagement.push(
-        `Move SL to break-even at ${formatPrice(pair, signal.entry)} after a closed candle above ${formatPrice(pair, breakEvenTrigger)}`
-      );
-      tradeManagement.push("Trail SL under new bullish large range candles");
-    } else {
-      const breakEvenTrigger = signal.zone!.bottom - zoneHeight * 0.5;
-      tradeManagement.push(
-        `Move SL to break-even at ${formatPrice(pair, signal.entry)} after a closed candle below ${formatPrice(pair, breakEvenTrigger)}`
-      );
-      tradeManagement.push("Trail SL above new bearish large range candles");
-    }
+      const tradeManagement: string[] = [];
+      if (isLong) {
+        const breakEvenTrigger = signal.zone!.top + zoneHeight * 0.5;
+        tradeManagement.push(
+          `Move SL to break-even at ${formatPrice(pair, signal.entry)} after a closed candle above ${formatPrice(pair, breakEvenTrigger)}`
+        );
+        tradeManagement.push("Trail SL under new bullish large range candles");
+      } else {
+        const breakEvenTrigger = signal.zone!.bottom - zoneHeight * 0.5;
+        tradeManagement.push(
+          `Move SL to break-even at ${formatPrice(pair, signal.entry)} after a closed candle below ${formatPrice(pair, breakEvenTrigger)}`
+        );
+        tradeManagement.push("Trail SL above new bearish large range candles");
+      }
 
-    const uiOrderType = isLong ? "BUY_LIMIT" : "SELL_LIMIT";
-    const uiOrderDesc = isLong
-      ? `${timeframe} Buy Limit — pending below price at a validated ${timeframe} demand order block`
-      : `${timeframe} Sell Limit — pending above price at a validated ${timeframe} supply order block`;
+      const uiOrderType = isLong ? "BUY_LIMIT" : "SELL_LIMIT";
+      const uiOrderDesc = isLong
+        ? `${timeframe} Buy Limit — pending below price at a validated ${timeframe} demand order block`
+        : `${timeframe} Sell Limit — pending above price at a validated ${timeframe} supply order block`;
 
-    const direction = isLong ? "LONG" : "SHORT";
+      const direction = isLong ? "LONG" : "SHORT";
 
-    const analysisText = `${signal.signalLabel} — ${pair} (${timeframe} selected-timeframe analysis)
+      const analysisText = `${signal.signalLabel} — ${pair} (${timeframe} selected-timeframe analysis)
 
 ${timeframe} SMC: market structure, displacement${signal.institutional.gates.fvgOverlap ? ", FVG overlap" : ""}${signal.institutional.gates.liquiditySweep ? ", liquidity sweep/reclaim" : ""}
 ${timeframe} order block: ${signal.institutional.selection === "best-valid" ? "best valid fallback" : "institutional validation"}
 Volume profile: ${signal.institutional.pocEntry ? "POC entry inside the order block" : "POC context; 25% order-block entry"}
 Execution: ${uiOrderType} only — no market-order conversion
 Confirmation: ${signal.confirmation.status.toUpperCase()} — ${signal.confirmation.checks
-      .map((check) => `${timeframeLabel(check.timeframe)} ${check.role} ${check.direction.toUpperCase()} (${check.score}/100)`)
-      .join(", ")}
+        .map((check) => `${timeframeLabel(check.timeframe)} ${check.role} ${check.direction.toUpperCase()} (${check.score}/100)`)
+        .join(", ")}
 Stop timeframe: ${timeframeLabel(signal.riskTimeframe)} liquidity + ATR buffer
-Targets: 1.0R / 1.5R / 3.0R from stop loss
+Targets: TP1-3 = 1.0R / 1.5R / 3.0R; TP4 = 2.618 fib extension
 Zone: ${signal.zone!.type.toUpperCase()} ${formatPrice(pair, signal.zone!.bottom)} - ${formatPrice(pair, signal.zone!.top)}
 Zone source: ${signal.zone!.source}
 Entry: ${formatPrice(pair, signal.entry)}
@@ -378,10 +388,11 @@ Stop loss (${timeframeLabel(signal.riskTimeframe)} liquidity + ATR buffer): ${fo
 TP1 (1.0R): ${formatPrice(pair, signal.takeProfit1)}
 TP2 (1.5R): ${formatPrice(pair, signal.takeProfit2)}
 TP3 (3.0R): ${formatPrice(pair, signal.takeProfit3)}
+TP4 (2.618 fib): ${formatPrice(pair, signal.takeProfit4)}
 
 Confidence: ${signal.confidence} (${signal.score}/100)
 Risk: ${signal.riskPips} pips
-R:R = 1:${signal.riskReward[0]} / 1:${signal.riskReward[1]} / 1:${signal.riskReward[2]}
+R:R = 1:${signal.riskReward[0]} / 1:${signal.riskReward[1]} / 1:${signal.riskReward[2]} / 1:${signal.riskReward[3]}
 
 SMC/ICT: ${smc.direction.toUpperCase()} bias, ${smc.score}/100 (${smc.confidence})
 Structure: ${structureLine}
@@ -390,75 +401,80 @@ Killzone: ${smc.killzone.active ? smc.killzone.name : "No active killzone"}
 ${volumeLine}
 Price check: ${priceCheck}`;
 
-    return {
-      status: "signal",
-      analysis: analysisText,
-      smc: {
-        ...smc,
-        stopLoss: signal.stopLoss,
-        takeProfit1: signal.takeProfit1,
-        takeProfit2: signal.takeProfit2,
-        takeProfit3: signal.takeProfit3,
-        riskTimeframe: signal.riskTimeframe,
-        riskBasis: signal.riskBasis,
-      },
-      signal: {
-        direction: signal.direction,
-        orderType: uiOrderType,
-        orderTypeDescription: uiOrderDesc,
-        signalLabel: signal.signalLabel,
-
-        currentPrice,
-        entryPrice: signal.entry,
-        stopLossPrice: signal.stopLoss,
-        takeProfit1Price: signal.takeProfit1,
-        takeProfit2Price: signal.takeProfit2,
-        takeProfit3Price: signal.takeProfit3,
-
-        riskPips: signal.riskPips,
-        rewardPips1: signal.rewardPips[0],
-        rewardPips2: signal.rewardPips[1],
-        rewardPips3: signal.rewardPips[2],
-
-        riskReward1: signal.riskReward[0],
-        riskReward2: signal.riskReward[1],
-        riskReward3: signal.riskReward[2],
-
-        confidence: signal.confidence,
-        confidenceScore: signal.score,
-        signalScore: signal.score,
-        setupId: signal.setupId,
-        candleTime: chartLatest.time,
-
-        timeframe,
-        analysisTimeframe: timeframe,
-        executionTimeframe: timeframe,
-        riskTimeframe: signal.riskTimeframe,
-        riskBasis: signal.riskBasis,
-        confirmation: signal.confirmation,
-        institutional: signal.institutional,
-        dataSource: `${sourceLabel} (verified)`,
+      return {
         status: "signal",
-
-        zone: signal.zone,
-        entrySignal: signal.entryCandle,
-        confluences: signal.notes,
-        candleCount: candles.length,
-        confluenceBreakdown: signal.confluences,
-        volumeProfile: signal.volumeProfile,
-
-        fibonacci,
-        positionSizing: {
-          lots: null,
-          note: "Lot size is calculated from the connected broker account and configured risk at execution.",
+        analysis: analysisText,
+        smc: {
+          ...smc,
+          stopLoss: signal.stopLoss,
+          takeProfit1: signal.takeProfit1,
+          takeProfit2: signal.takeProfit2,
+          takeProfit3: signal.takeProfit3,
+          takeProfit4: signal.takeProfit4,
+          riskTimeframe: signal.riskTimeframe,
+          riskBasis: signal.riskBasis,
         },
-        session: signal.confluences.session,
-        sessionWeight,
-        tradeManagement,
-        priceVerification: signal.priceVerification,
-      },
-      direction,
-    };
+        signal: {
+          direction: signal.direction,
+          orderType: uiOrderType,
+          orderTypeDescription: uiOrderDesc,
+          signalLabel: signal.signalLabel,
+
+          currentPrice,
+          entryPrice: signal.entry,
+          stopLossPrice: signal.stopLoss,
+          takeProfit1Price: signal.takeProfit1,
+          takeProfit2Price: signal.takeProfit2,
+          takeProfit3Price: signal.takeProfit3,
+          takeProfit4Price: signal.takeProfit4,
+
+          riskPips: signal.riskPips,
+          rewardPips1: signal.rewardPips[0],
+          rewardPips2: signal.rewardPips[1],
+          rewardPips3: signal.rewardPips[2],
+          rewardPips4: signal.rewardPips[3],
+
+          riskReward1: signal.riskReward[0],
+          riskReward2: signal.riskReward[1],
+          riskReward3: signal.riskReward[2],
+          riskReward4: signal.riskReward[3],
+
+          confidence: signal.confidence,
+          confidenceScore: signal.score,
+          signalScore: signal.score,
+          setupId: signal.setupId,
+          candleTime: chartLatest.time,
+
+          timeframe,
+          analysisTimeframe: timeframe,
+          executionTimeframe: timeframe,
+          riskTimeframe: signal.riskTimeframe,
+          riskBasis: signal.riskBasis,
+          confirmation: signal.confirmation,
+          institutional: signal.institutional,
+          dataSource: `${sourceLabel} (verified)`,
+          status: "signal",
+
+          zone: signal.zone,
+          entrySignal: signal.entryCandle,
+          confluences: signal.notes,
+          candleCount: candles.length,
+          confluenceBreakdown: signal.confluences,
+          volumeProfile: signal.volumeProfile,
+
+          fibonacci,
+          fibonacciAnchors: signal.fibonacci,
+          positionSizing: {
+            lots: null,
+            note: "Lot size is calculated from the connected broker account and configured risk at execution.",
+          },
+          session: signal.confluences.session,
+          sessionWeight,
+          tradeManagement,
+          priceVerification: signal.priceVerification,
+        },
+        direction,
+      };
     });
 
     const primaryPayload = signalPayloads[0];

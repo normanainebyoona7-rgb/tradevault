@@ -909,6 +909,7 @@ export default function AdminPage() {
               onTimeframeChange={setAutoTimeframe}
               initialPair={autoPair}
               initialTimeframe={autoTimeframe}
+              viewerRole="admin"
             />
           </div>
 
@@ -942,7 +943,6 @@ export default function AdminPage() {
             </div>
           )}
 
-          {/* NEUTRAL STATE — no valid trade */}
           {autoStatus === "neutral" && (
             <div className="mt-5 rounded-xl border border-border bg-muted/40 p-4 text-sm">
               <p className="mb-2 flex items-center gap-2 text-sm font-bold text-muted-foreground">
@@ -963,7 +963,6 @@ export default function AdminPage() {
             </div>
           )}
 
-          {/* SIGNAL STATE */}
           {autoStatus === "signal" && autoResult && autoResult.direction !== "neutral" && (
             <div className="mt-5 rounded-xl border border-primary/30 bg-accent/60 p-4 text-sm">
               <p className="mb-3 flex items-center gap-2 text-sm font-bold text-primary">
@@ -1017,6 +1016,12 @@ export default function AdminPage() {
                         <>
                           <p>TP3: <strong className="text-emerald-600 dark:text-emerald-400">{signal.takeProfit3Price?.toFixed(5)}</strong></p>
                           <p>R:R3: <strong>1:{signal.riskReward3}</strong></p>
+                        </>
+                      )}
+                      {signal.takeProfit4Price != null && (
+                        <>
+                          <p>TP4 (2.618 fib): <strong className="text-sky-600 dark:text-sky-400">{signal.takeProfit4Price?.toFixed(5)}</strong></p>
+                          <p>R:R4: <strong>1:{signal.riskReward4}</strong></p>
                         </>
                       )}
                     </div>
@@ -1452,7 +1457,6 @@ export default function AdminPage() {
       {/* ======= BROKER ======= */}
       {activeTab === "broker" && (
         <div className="space-y-4">
-          {/* ---- Manual trade ---- */}
           <div className={PANEL}>
             <div className="mb-1 flex items-center gap-2">
               <Crosshair className="h-4 w-4 text-primary" />
@@ -1576,7 +1580,6 @@ export default function AdminPage() {
             </div>
           </div>
 
-          {/* ---- Connection ---- */}
           <div className={PANEL}>
             <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
