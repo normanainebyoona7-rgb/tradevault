@@ -82,6 +82,18 @@ interface FibonacciAnchors {
   direction: "long" | "short";
 }
 
+interface FvgSignal {
+  type: "bullish" | "bearish";
+  top: number;
+  bottom: number;
+  mid: number;
+  retested: boolean;
+  respected: boolean;
+  fresh: boolean;
+  confluentWithOB: boolean;
+  score: number;
+}
+
 interface ChartSetup {
   pair: string;
   direction: "long" | "short";
@@ -93,6 +105,7 @@ interface ChartSetup {
   takeProfit3Price?: number | null;
   takeProfit4Price?: number | null;
   fibonacci?: FibonacciAnchors | null;
+  fvgSignal?: FvgSignal | null;
 }
 
 interface AnalysisResult {
@@ -117,6 +130,12 @@ function tpsForRole(role: ViewerRole): { tp2: boolean; tp3: boolean; tp4: boolea
   if (role === "admin" || role === "vvip") return { tp2: true, tp3: true, tp4: true, fib: true };
   if (role === "vip") return { tp2: true, tp3: false, tp4: false, fib: false };
   return { tp2: false, tp3: false, tp4: false, fib: false };
+}
+
+function fvgBadgeClass(score: number): string {
+  if (score >= 60) return "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+  if (score >= 40) return "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+  return "border-border bg-muted text-muted-foreground";
 }
 
 export function LiveChart({
@@ -391,6 +410,24 @@ export function LiveChart({
             startTime: Number(setup.zone.formedAt),
           }
         );
+
+        // FVG retest zone — dashed rectangle for admin/VVIP
+        if (access.fib && setup.fvgSignal) {
+          const fvg = setup.fvgSignal;
+          addBox(
+            setupIndex < 0 ? Math.max(0, candles.length - 8) : setupIndex,
+            fvg.top,
+            fvg.bottom,
+            {
+              fill: fvg.type === "bullish" ? "rgba(139,92,246,0.10)" : "rgba(236,72,153,0.10)",
+              border: fvg.type === "bullish" ? "rgba(139,92,246,0.75)" : "rgba(236,72,153,0.75)",
+              labelColor: fvg.type === "bullish" ? "#7c3aed" : "#db2777",
+              label: `FVG RETEST ${fvg.score}/100`,
+              dashed: true,
+              startTime: Number(setup.zone.formedAt),
+            }
+          );
+        }
 
         const levels: [number | null | undefined, string, string][] = [
           [setup.entryPrice, isLong ? "AI BUY ENTRY" : "AI SELL ENTRY", isLong ? "#059669" : "#e11d48"],
@@ -1236,6 +1273,11 @@ export function LiveChart({
             if (showTp4 && signal.takeProfit4Price != null) rows.push({ label: "TP4 (2.618 fib)", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" });
             rows.push({ label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" });
 
+            const fvg = signal.fvgSignal as FvgSignal | null | undefined;
+            const fvgTags = fvg
+              ? [fvg.retested ? "retested" : null, fvg.respected ? "respected" : null, fvg.fresh ? "fresh" : null, fvg.confluentWithOB ? "OB-overlap" : null].filter(Boolean).join(", ")
+              : "";
+
             return (
               <div key={signal.setupId} className="mb-3 rounded-xl border border-border bg-card p-3">
                 <div className="mb-2 flex items-center justify-between gap-2">
@@ -1256,6 +1298,13 @@ export function LiveChart({
                     </div>
                   ))}
                 </div>
+                {fvg && (
+                  <div className={`mt-2 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold ${fvgBadgeClass(fvg.score)}`}>
+                    <span>FVG retest ✓ {fvg.type}</span>
+                    {fvgTags && <span className="text-[10px] opacity-80">· {fvgTags}</span>}
+                    <span className="ml-auto tabular-nums">{fvg.score}/100</span>
+                  </div>
+                )}
               </div>
             );
           })}

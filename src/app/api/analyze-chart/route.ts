@@ -118,7 +118,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    // ---- Admin kill switch + ban enforcement ----
     let dbUser: any = null;
     try {
       await dbConnect();
@@ -330,13 +329,22 @@ export async function POST(request: Request) {
         swingRange,
         retracement: fib?.retracement ?? signal.entry,
         direction: signal.direction,
-        // Standard ext levels used by most traders
         ext_1_272: swingEnd + fibDirection * swingRange * 0.272,
         ext_1_618: swingEnd + fibDirection * swingRange * 0.618,
         ext_2_0: swingEnd + fibDirection * swingRange * 1.0,
         ext_2_618: swingEnd + fibDirection * swingRange * 1.618,
         ret_0_236: swingEnd - fibDirection * swingRange * 0.236,
       };
+
+      const fvgSignal = signal.fvgSignal;
+      const fvgLine = fvgSignal
+        ? `FVG retest: ${fvgSignal.type} ${formatPrice(pair, fvgSignal.bottom)} → ${formatPrice(pair, fvgSignal.top)} (score ${fvgSignal.score}/100, ${[
+            fvgSignal.retested ? "retested" : null,
+            fvgSignal.respected ? "respected" : null,
+            fvgSignal.fresh ? "fresh" : null,
+            fvgSignal.confluentWithOB ? "OB-overlap" : null,
+          ].filter(Boolean).join(", ")})`
+        : "FVG retest: not confirmed";
 
       const sessionWeight =
         signal.confluences.session === "LONDON-NY OVERLAP"
@@ -374,6 +382,7 @@ export async function POST(request: Request) {
 
 ${timeframe} SMC: market structure, displacement${signal.institutional.gates.fvgOverlap ? ", FVG overlap" : ""}${signal.institutional.gates.liquiditySweep ? ", liquidity sweep/reclaim" : ""}
 ${timeframe} order block: ${signal.institutional.selection === "best-valid" ? "best valid fallback" : "institutional validation"}
+${fvgLine}
 Volume profile: ${signal.institutional.pocEntry ? "POC entry inside the order block" : "POC context; 25% order-block entry"}
 Execution: ${uiOrderType} only — no market-order conversion
 Confirmation: ${signal.confirmation.status.toUpperCase()} — ${signal.confirmation.checks
@@ -464,6 +473,7 @@ Price check: ${priceCheck}`;
 
           fibonacci,
           fibonacciAnchors: signal.fibonacci,
+          fvgSignal,
           positionSizing: {
             lots: null,
             note: "Lot size is calculated from the connected broker account and configured risk at execution.",
@@ -536,8 +546,9 @@ Price check: ${priceCheck}`;
               analysisTimeframe: timeframe,
               executionTimeframe: timeframe,
               riskTimeframe: signal.riskTimeframe,
-              notes: `AI ${timeframe} selected-timeframe SMC/order-block analysis; ${signal.institutional.pocEntry ? "POC entry" : "25% order-block entry"}; ${signal.confirmation.status}; ${signal.riskBasis} SL/TP`,
+              notes: `AI ${timeframe} selected-timeframe SMC/order-block analysis; ${signal.institutional.pocEntry ? "POC entry" : "25% order-block entry"}; ${signal.confirmation.status}; ${signal.riskBasis} SL/TP${signal.fvgSignal ? `; FVG retest ${signal.fvgSignal.score}/100` : ""}`,
               institutional: signal.institutional,
+              fvgSignal: signal.fvgSignal,
             },
           });
           executions.push({

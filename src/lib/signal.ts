@@ -13,6 +13,11 @@ import {
   type StructureEvent,
 } from "@/lib/market-structure";
 import type { SupplyDemandZone } from "@/lib/zone-strategy";
+import {
+  findFvgRetest,
+  describeFvgRetest,
+  type FvgRetest,
+} from "@/lib/fvg-retest";
 
 export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
@@ -104,10 +109,12 @@ export interface InstitutionalMetadata {
   liquidityLevel: number;
   atrBuffer: number;
   fib: FibonacciAnchors | null;
+  fvgRetest: FvgRetest | null;
   gates: {
     institutionalOrderBlock: true;
     displacement: true;
     fvgOverlap: boolean;
+    fvgRetest: boolean;
     liquiditySweep: boolean;
     freshUnmitigated: true;
     structureAligned: boolean;
@@ -139,6 +146,7 @@ export interface TradingSignal {
   entryCandle: SignalEntryCandle;
   confluences: SignalConfluences;
   volumeProfile: VolumeProfile | null;
+  fvgSignal: FvgRetest | null;
   confidence: Confidence;
   score: number;
   setupId: string;
@@ -205,6 +213,7 @@ interface SignalCandidate {
   volumeProfileAligned: boolean;
   structureAligned: boolean;
   pocEntry: boolean;
+  fvgRetest: FvgRetest | null;
   score: number;
   selection: SignalSelection;
 }
@@ -494,9 +503,6 @@ function resolveEntry(
 
 // =====================================================================
 // ENTRY BUFFER — nudge limit entries toward market to avoid missed fills.
-// For BUY LIMIT: entry + ATR × 0.15 (higher = fills sooner).
-// For SELL LIMIT: entry - ATR × 0.15 (lower = fills sooner).
-// Capped at ATR × 0.5, and never crosses current market price.
 // =====================================================================
 function applyEntryBuffer(
   direction: SignalDirection,
@@ -510,11 +516,9 @@ function applyEntryBuffer(
 
   if (direction === "long") {
     const buffered = entry + buffer;
-    // BUY LIMIT must stay below current market
     return buffered >= currentPrice ? currentPrice - Math.max(atr * 0.05, buffer * 0.1) : buffered;
   }
   const buffered = entry - buffer;
-  // SELL LIMIT must stay above current market
   return buffered <= currentPrice ? currentPrice + Math.max(atr * 0.05, buffer * 0.1) : buffered;
 }
 
@@ -595,7 +599,6 @@ function buildLiquidityStop(
     candidates.push({ price: swing.price, source: "swing", index: swing.index });
   }
 
-  // ✅ SL buffer widened to ATR × 0.6 (was ATR × 0.35)
   const baseBuffer = Math.max(atr * 0.6, pipSize(pair) * 3);
 
   const valid = candidates
@@ -708,7 +711,6 @@ export function buildInstitutionalSignal(
       const resolved = resolveEntry(direction, block, profile, atr, input.currentPrice, input.pair);
       if (!resolved) continue;
 
-      // ✅ Apply entry buffer AFTER institutional selection, BEFORE SL calc
       const bufferedEntry = applyEntryBuffer(
         direction,
         resolved.entry,
@@ -719,6 +721,15 @@ export function buildInstitutionalSignal(
       const stop = buildLiquidityStop(input.pair, direction, bufferedEntry, input.candles, block);
       if (!stop) continue;
 
+      // ✅ FVG retest detection
+      const fvgRetest = findFvgRetest(
+        direction,
+        input.candles,
+        input.overlays.fvgs,
+        block,
+        input.currentPrice,
+      );
+
       const center = (block.top + block.bottom) / 2;
       const structureAligned =
         (direction === "long" && structure.trend === "bullish") ||
@@ -728,9 +739,13 @@ export function buildInstitutionalSignal(
       const premiumDiscountAligned =
         pd != null && (direction === "long" ? center <= pd.equilibrium : center >= pd.equilibrium);
       const volumeAligned = volumeProfileAligned(direction, block, profile, atr);
-      if (requireInstitutionalConfluence && (!structureAligned || !volumeAligned || !block.sweep)) {
-        continue;
+
+      // ✅ Strict gate: now also requires FVG retest (score >= 40)
+      if (requireInstitutionalConfluence) {
+        if (!structureAligned || !volumeAligned || !block.sweep) continue;
+        if (!fvgRetest || fvgRetest.score < 40) continue;
       }
+
       const supplyDemand = findSupplyDemand(direction, block, input.overlays.sdZones);
 
       let score = selection === "institutional" ? 72 : 54;
@@ -742,6 +757,14 @@ export function buildInstitutionalSignal(
       if (block.sweep) score += 4;
       if (block.structureEvent.type === "BOS") score += 3;
       if (block.fvgTop - block.fvgBottom >= averageRange(input.candles, 30) * 0.5) score += 2;
+
+      // ✅ FVG retest score boost
+      if (fvgRetest) {
+        if (fvgRetest.score >= 60) score += 10;
+        else if (fvgRetest.score >= 40) score += 5;
+        else score += 3;
+      }
+
       if (selection === "best-valid") score = Math.min(84, score);
 
       collected.push({
@@ -753,6 +776,7 @@ export function buildInstitutionalSignal(
         volumeProfileAligned: volumeAligned,
         structureAligned,
         pocEntry: resolved.pocEntry,
+        fvgRetest,
         score: Math.min(96, score),
         selection,
       });
@@ -849,6 +873,8 @@ export function buildInstitutionalSignal(
     if (!selected.pocEntry) missedGates.push("POC inside order block");
     if (!selected.supplyDemand) missedGates.push("supply/demand overlap");
     if (!selected.block.sweep) missedGates.push("liquidity sweep");
+    if (!selected.fvgRetest) missedGates.push("FVG retest");
+    else if (selected.fvgRetest.score < 40) missedGates.push("FVG retest < 40");
 
     const d = priceDecimals(input.pair);
     setupNotes.push(
@@ -865,6 +891,9 @@ export function buildInstitutionalSignal(
       selected.supplyDemand
         ? `${input.timeframe} supply/demand overlap confirmed`
         : `${input.timeframe} supply/demand overlap unavailable; order-block validity retained`,
+      selected.fvgRetest
+        ? describeFvgRetest(selected.fvgRetest, input.pair, d)
+        : `${input.timeframe} FVG retest not confirmed — will fall back to best-valid`,
       `${input.timeframe} SL beyond ${selected.stop.source} liquidity ${selected.stop.level.toFixed(d)} with ${selected.stop.buffer.toFixed(d)} ATR buffer (0.6×ATR, min/max clamped)`,
       `${signalLabel}: ${entry.toFixed(d)}; no market-order conversion`,
       `TP1-3 (1.0R / 1.5R / 3.0R): ${tp1.toFixed(d)} / ${tp2.toFixed(d)} / ${tp3.toFixed(d)}`,
@@ -876,7 +905,9 @@ export function buildInstitutionalSignal(
       setupNotes.push(`Best-valid fallback selected; missing optional confluence: ${missedGates.join(", ") || "none"}`);
     }
 
-    const supporting = selected.structureAligned ? 1 : 0;
+    const supporting =
+      (selected.structureAligned ? 1 : 0) +
+      (selected.fvgRetest && selected.fvgRetest.score >= 40 ? 1 : 0);
     const checks: InstitutionalTimeframeCheck[] = [
       {
         timeframe: input.timeframe,
@@ -922,7 +953,7 @@ export function buildInstitutionalSignal(
           smaAligned: false,
           vwapAligned: false,
           orderBlockNear: true,
-          fvgNear: fvgOverlap,
+          fvgNear: fvgOverlap || (selected.fvgRetest?.confluentWithOB ?? false),
           structureAligned: selected.structureAligned,
           premiumDiscountAligned: selected.premiumDiscountAligned,
           liquiditySweepAligned: selected.block.sweep != null,
@@ -931,6 +962,7 @@ export function buildInstitutionalSignal(
           sessionFavorable: session.favorable,
         },
         volumeProfile: profile,
+        fvgSignal: selected.fvgRetest,
         confidence,
         score: selected.score,
         setupId: [
@@ -943,7 +975,7 @@ export function buildInstitutionalSignal(
           selected.block.top.toFixed(8),
         ].join(":"),
         riskTimeframe: input.timeframe,
-        riskBasis: `${input.timeframe} liquidity SL + ATR buffer (0.6×ATR, min/max clamped) + 1.0R/1.5R/3.0R TPs + 2.618 fib TP4`,
+        riskBasis: `${input.timeframe} liquidity SL + ATR buffer (0.6×ATR, min/max clamped) + 1.0R/1.5R/3.0R TPs + 2.618 fib TP4${selected.fvgRetest ? " + FVG retest confirmed" : ""}`,
         notes: setupNotes,
         fibonacci: fib,
         confirmation: {
@@ -951,12 +983,15 @@ export function buildInstitutionalSignal(
           scoreAdjustment: 0,
           supporting,
           opposing: 0,
-          unavailable: 1 - supporting,
+          unavailable: 2 - supporting,
           checks,
           notes: [
             selected.structureAligned
               ? `${input.timeframe} SMC structure: aligned`
               : `${input.timeframe} SMC structure: not aligned; valid order block used`,
+            selected.fvgRetest
+              ? `${input.timeframe} FVG retest: score ${selected.fvgRetest.score}/100`
+              : `${input.timeframe} FVG retest: not confirmed`,
             `${input.timeframe} setup and liquidity: validated`,
             `${input.timeframe} limit entry: ${selected.pocEntry ? "POC" : "25% inside order block"} + 0.15×ATR buffer`,
           ],
@@ -977,10 +1012,12 @@ export function buildInstitutionalSignal(
           liquidityLevel: selected.stop.level,
           atrBuffer: selected.stop.buffer,
           fib,
+          fvgRetest: selected.fvgRetest,
           gates: {
             institutionalOrderBlock: true,
             displacement: true,
             fvgOverlap,
+            fvgRetest: (selected.fvgRetest?.score ?? 0) >= 40,
             liquiditySweep: selected.block.sweep != null,
             freshUnmitigated: true,
             structureAligned: selected.structureAligned,
