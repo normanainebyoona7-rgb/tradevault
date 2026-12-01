@@ -391,21 +391,70 @@ function buildStructuralStop(pair: string, direction: SignalDirection, entry: nu
 }
 
 function buildStructuralTps(pair: string, direction: SignalDirection, entry: number, stopLoss: number, block: InstitutionalOrderBlock, overlays: Overlays): { tps: [number, number, number]; sources: ("liquidity" | "fvg" | "orderblock" | "ratio")[] } {
-  const risk = Math.abs(entry - stopLoss); if (risk <= 0) return { tps: [entry, entry, entry], sources: ["ratio", "ratio", "ratio"] };
+  const risk = Math.abs(entry - stopLoss); 
+  if (risk <= 0) return { tps: [entry, entry, entry], sources: ["ratio", "ratio", "ratio"] };
+  
+  // REQUIREMENT: TPs can never be smaller than the SL risk (minimum 1R)
   const minSpacing = risk * 0.25;
   const pool: { price: number; source: "liquidity" | "fvg" | "orderblock" }[] = [];
+  
   const liquidity: SMCLiquidity[] = overlays.liquidityZones ?? [];
-  for (const l of liquidity) { if (direction === "long" && l.type === "buy_side" && l.price > entry) pool.push({ price: l.price, source: "liquidity" }); if (direction === "short" && l.type === "sell_side" && l.price < entry) pool.push({ price: l.price, source: "liquidity" }); }
+  for (const l of liquidity) { 
+    // Only accept liquidity that gives AT LEAST 1R profit
+    const distance = Math.abs(l.price - entry);
+    if (distance < risk) continue;
+    
+    if (direction === "long" && l.type === "buy_side" && l.price > entry) pool.push({ price: l.price, source: "liquidity" }); 
+    if (direction === "short" && l.type === "sell_side" && l.price < entry) pool.push({ price: l.price, source: "liquidity" }); 
+  }
+  
   const fvgs: SMCFVG[] = overlays.fvgs ?? [];
-  for (const f of fvgs) { if (direction === "long" && f.type === "bearish" && f.bottom > entry) pool.push({ price: f.bottom, source: "fvg" }); if (direction === "short" && f.type === "bullish" && f.top < entry) pool.push({ price: f.top, source: "fvg" }); }
+  for (const f of fvgs) { 
+    const dist = direction === "long" ? f.bottom - entry : entry - f.top;
+    if (dist < risk) continue; // Must be at least 1R away
+    if (direction === "long" && f.type === "bearish" && f.bottom > entry) pool.push({ price: f.bottom, source: "fvg" }); 
+    if (direction === "short" && f.type === "bullish" && f.top < entry) pool.push({ price: f.top, source: "fvg" }); 
+  }
+  
   const obs: SMCOrderBlock[] = overlays.orderBlocks ?? [];
-  for (const o of obs) { if (direction === "long" && o.type === "bearish" && o.bottom > entry) pool.push({ price: o.bottom, source: "orderblock" }); if (direction === "short" && o.type === "bullish" && o.top < entry) pool.push({ price: o.top, source: "orderblock" }); }
+  for (const o of obs) { 
+    const dist = direction === "long" ? o.bottom - entry : entry - o.top;
+    if (dist < risk) continue; // Must be at least 1R away
+    if (direction === "long" && o.type === "bearish" && o.bottom > entry) pool.push({ price: o.bottom, source: "orderblock" }); 
+    if (direction === "short" && o.type === "bullish" && o.top < entry) pool.push({ price: o.top, source: "orderblock" }); 
+  }
+  
   pool.sort((a, b) => Math.abs(a.price - entry) - Math.abs(b.price - entry));
   const chosen: { price: number; source: "liquidity" | "fvg" | "orderblock" | "ratio" }[] = [];
-  const acceptable = (price: number) => { if (direction === "long" && price <= entry) return false; if (direction === "short" && price >= entry) return false; if (chosen.length === 0) return true; const prev = chosen[chosen.length - 1].price; return direction === "long" ? price >= prev + minSpacing : price <= prev - minSpacing; };
+  
+  const acceptable = (price: number) => { 
+    if (direction === "long" && price <= entry) return false; 
+    if (direction === "short" && price >= entry) return false; 
+    if (chosen.length === 0) return true; 
+    const prev = chosen[chosen.length - 1].price; 
+    return direction === "long" ? price >= prev + minSpacing : price <= prev - minSpacing; 
+  };
+  
   for (const cand of pool) { if (chosen.length >= 3) break; if (!acceptable(cand.price)) continue; chosen.push({ price: roundTo(pair, cand.price), source: cand.source }); }
+  
+  // Fallback: If not enough structural TPs, fill with AT LEAST 1.5R, 2.5R, 4R (Never 1R so SL is never wider than TP)
   const sign = direction === "long" ? 1 : -1;
-  while (chosen.length < 3) { const idx = chosen.length; const ratio = idx === 0 ? 1.0 : idx === 1 ? 1.5 : 3.0; const price = roundTo(pair, entry + sign * risk * ratio); if (chosen.length > 0) { const prev = chosen[chosen.length - 1].price; const valid = direction === "long" ? price > prev : price < prev; if (!valid) { const bumped = direction === "long" ? prev + minSpacing : prev - minSpacing; chosen.push({ price: roundTo(pair, bumped), source: "ratio" }); continue; } } chosen.push({ price, source: "ratio" }); }
+  while (chosen.length < 3) { 
+    const idx = chosen.length; 
+    const ratio = idx === 0 ? 1.5 : idx === 1 ? 2.5 : 4.0; // Changed 1.0 to 1.5
+    const price = roundTo(pair, entry + sign * risk * ratio); 
+    if (chosen.length > 0) { 
+      const prev = chosen[chosen.length - 1].price; 
+      const valid = direction === "long" ? price > prev : price < prev; 
+      if (!valid) { 
+        const bumped = direction === "long" ? prev + minSpacing : prev - minSpacing; 
+        chosen.push({ price: roundTo(pair, bumped), source: "ratio" }); 
+        continue; 
+      } 
+    } 
+    chosen.push({ price, source: "ratio" }); 
+  }
+  
   return { tps: [chosen[0].price, chosen[1].price, chosen[2].price], sources: [chosen[0].source, chosen[1].source, chosen[2].source] };
 }
 
