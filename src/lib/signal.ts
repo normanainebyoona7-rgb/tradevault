@@ -78,18 +78,13 @@ export interface InstitutionalTimeframeCheck {
   available: true;
 }
 
-/**
- * Swing anchors used by the chart to draw trend-based Fibonacci extensions.
- * For a long:  swingLow < retracement < swingHigh  (entry acts as retracement)
- * For a short: swingHigh > retracement > swingLow
- */
 export interface FibonacciAnchors {
   swingLow: number;
   swingHigh: number;
   retracement: number;
   swingLowTime: number;
   swingHighTime: number;
-  range: number; // swingHigh - swingLow
+  range: number;
   direction: SignalDirection;
 }
 
@@ -266,11 +261,6 @@ function roundTo(pair: string, value: number): number {
   return Number(value.toFixed(d));
 }
 
-/**
- * Snap entry, SL, and TPs to the pair's decimals, then enforce strict ordering.
- * TP1-3 are the existing risk multiples (1.0R / 1.5R / 3.0R).
- * TP4 is computed separately from Fibonacci extension and passed in by the caller.
- */
 function snapLevels(
   pair: string,
   direction: SignalDirection,
@@ -503,6 +493,32 @@ function resolveEntry(
 }
 
 // =====================================================================
+// ENTRY BUFFER — nudge limit entries toward market to avoid missed fills.
+// For BUY LIMIT: entry + ATR × 0.15 (higher = fills sooner).
+// For SELL LIMIT: entry - ATR × 0.15 (lower = fills sooner).
+// Capped at ATR × 0.5, and never crosses current market price.
+// =====================================================================
+function applyEntryBuffer(
+  direction: SignalDirection,
+  entry: number,
+  currentPrice: number,
+  atr: number,
+): number {
+  const desired = atr * 0.15;
+  const cap = atr * 0.5;
+  const buffer = Math.min(desired, cap);
+
+  if (direction === "long") {
+    const buffered = entry + buffer;
+    // BUY LIMIT must stay below current market
+    return buffered >= currentPrice ? currentPrice - Math.max(atr * 0.05, buffer * 0.1) : buffered;
+  }
+  const buffered = entry - buffer;
+  // SELL LIMIT must stay above current market
+  return buffered <= currentPrice ? currentPrice + Math.max(atr * 0.05, buffer * 0.1) : buffered;
+}
+
+// =====================================================================
 // SL FIX — minimum and maximum stop distance per pair
 // =====================================================================
 const MIN_STOP_PIPS: Record<string, number> = {
@@ -529,16 +545,14 @@ function clampStopBuffer(
   atr: number,
 ): { stopLoss: number; buffer: number } {
   const unit = pipSize(pair);
-  const sign = rawStop < entry ? -1 : 1; // long → negative direction
+  const sign = rawStop < entry ? -1 : 1;
   const minPips = MIN_STOP_PIPS[pair] ?? DEFAULT_MIN_STOP_PIPS;
   const maxPips = MAX_STOP_PIPS[pair] ?? DEFAULT_MAX_STOP_PIPS;
 
-  // Absolute distance floors/caps
   const absDistance = Math.abs(entry - rawStop);
   const minDistance = minPips * unit;
   const maxDistance = maxPips * unit;
 
-  // ATR sanity: never below 0.75 ATR, never above 6 ATR
   const atrMin = atr * 0.75;
   const atrMax = atr * 6;
 
@@ -581,8 +595,8 @@ function buildLiquidityStop(
     candidates.push({ price: swing.price, source: "swing", index: swing.index });
   }
 
-  // ATR-based buffer (matches old behavior), then clamped by min/max floor
-  const baseBuffer = Math.max(atr * 0.35, pipSize(pair) * 2);
+  // ✅ SL buffer widened to ATR × 0.6 (was ATR × 0.35)
+  const baseBuffer = Math.max(atr * 0.6, pipSize(pair) * 3);
 
   const valid = candidates
     .filter((candidate) =>
@@ -601,7 +615,6 @@ function buildLiquidityStop(
         distance,
       };
     })
-    // Post-clamp sanity: distance must be within [min, max] and [0.75, 6] ATR
     .filter((candidate) => {
       const withinAtr = candidate.distance >= atr * 0.75 && candidate.distance <= atr * 6;
       const unit = pipSize(pair);
@@ -695,7 +708,15 @@ export function buildInstitutionalSignal(
       const resolved = resolveEntry(direction, block, profile, atr, input.currentPrice, input.pair);
       if (!resolved) continue;
 
-      const stop = buildLiquidityStop(input.pair, direction, resolved.entry, input.candles, block);
+      // ✅ Apply entry buffer AFTER institutional selection, BEFORE SL calc
+      const bufferedEntry = applyEntryBuffer(
+        direction,
+        resolved.entry,
+        input.currentPrice,
+        atr,
+      );
+
+      const stop = buildLiquidityStop(input.pair, direction, bufferedEntry, input.candles, block);
       if (!stop) continue;
 
       const center = (block.top + block.bottom) / 2;
@@ -725,7 +746,7 @@ export function buildInstitutionalSignal(
 
       collected.push({
         block, direction,
-        entry: resolved.entry,
+        entry: bufferedEntry,
         stop,
         supplyDemand,
         premiumDiscountAligned,
@@ -782,12 +803,10 @@ export function buildInstitutionalSignal(
     const direction = selected.direction;
     const sign = direction === "long" ? 1 : -1;
 
-    // Build fib anchors from swings (used only for TP4 extension + chart drawing)
     const fib = buildFibAnchors(input.pair, direction, selected.entry, input.candles);
     const fallbackTp4 = selected.entry + sign * Math.abs(selected.entry - selected.stop.stopLoss) * 4;
     const tp4Raw = fibExtensionTp4(fib, fallbackTp4);
 
-    // Snap all levels; TP1-3 keep the 1.0R / 1.5R / 3.0R math, TP4 = fib 2.618
     const snapped = snapLevels(input.pair, direction, selected.entry, selected.stop.stopLoss, tp4Raw);
     const entry = snapped.entry;
     const stopLoss = snapped.stopLoss;
@@ -841,12 +860,12 @@ export function buildInstitutionalSignal(
         ? `${input.timeframe} ${direction === "long" ? "sell-side" : "buy-side"} liquidity sweep reclaimed before displacement`
         : `${input.timeframe} swing liquidity used because no fresh same-direction sweep is available`,
       selected.pocEntry
-        ? `Entry pinned to ${input.timeframe} volume-profile POC ${profile!.poc.toFixed(d)}`
-        : `Entry placed 25% inside the ${input.timeframe} order block; POC is outside the zone`,
+        ? `Entry pinned to ${input.timeframe} volume-profile POC ${profile!.poc.toFixed(d)} + ATR buffer (0.15×ATR toward market)`
+        : `Entry placed 25% inside the ${input.timeframe} order block + ATR buffer (0.15×ATR toward market); POC is outside the zone`,
       selected.supplyDemand
         ? `${input.timeframe} supply/demand overlap confirmed`
         : `${input.timeframe} supply/demand overlap unavailable; order-block validity retained`,
-      `${input.timeframe} SL beyond ${selected.stop.source} liquidity ${selected.stop.level.toFixed(d)} with ${selected.stop.buffer.toFixed(d)} ATR buffer (min/max clamped)`,
+      `${input.timeframe} SL beyond ${selected.stop.source} liquidity ${selected.stop.level.toFixed(d)} with ${selected.stop.buffer.toFixed(d)} ATR buffer (0.6×ATR, min/max clamped)`,
       `${signalLabel}: ${entry.toFixed(d)}; no market-order conversion`,
       `TP1-3 (1.0R / 1.5R / 3.0R): ${tp1.toFixed(d)} / ${tp2.toFixed(d)} / ${tp3.toFixed(d)}`,
       fib
@@ -893,8 +912,8 @@ export function buildInstitutionalSignal(
           direction: (direction === "long" ? "bullish" : "bearish") as "bullish" | "bearish",
           probability: selected.score,
           reason: selected.pocEntry
-            ? `Validated ${input.timeframe} order block with POC entry`
-            : `Validated ${input.timeframe} order block with a 25% zone entry`,
+            ? `Validated ${input.timeframe} order block with POC entry + ATR buffer`
+            : `Validated ${input.timeframe} order block with a 25% zone entry + ATR buffer`,
         },
         confluences: {
           roundNumber: false,
@@ -924,7 +943,7 @@ export function buildInstitutionalSignal(
           selected.block.top.toFixed(8),
         ].join(":"),
         riskTimeframe: input.timeframe,
-        riskBasis: `${input.timeframe} liquidity SL + ATR buffer (min/max clamped) + 1.0R/1.5R/3.0R TPs + 2.618 fib TP4`,
+        riskBasis: `${input.timeframe} liquidity SL + ATR buffer (0.6×ATR, min/max clamped) + 1.0R/1.5R/3.0R TPs + 2.618 fib TP4`,
         notes: setupNotes,
         fibonacci: fib,
         confirmation: {
@@ -939,7 +958,7 @@ export function buildInstitutionalSignal(
               ? `${input.timeframe} SMC structure: aligned`
               : `${input.timeframe} SMC structure: not aligned; valid order block used`,
             `${input.timeframe} setup and liquidity: validated`,
-            `${input.timeframe} limit entry: ${selected.pocEntry ? "POC" : "25% inside order block"}`,
+            `${input.timeframe} limit entry: ${selected.pocEntry ? "POC" : "25% inside order block"} + 0.15×ATR buffer`,
           ],
         },
         institutional: {
