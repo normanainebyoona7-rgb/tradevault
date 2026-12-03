@@ -64,9 +64,38 @@ export async function POST(request: Request) {
     const h1Overlays = computeOverlays(pair, h1Candles);
     const m5Overlays = computeOverlays(pair, m5Candles);
 
+       // Pick the best H4 Supply/Demand zone (closest + aligned with D1 bias)
+    let bestH4Zone = null;
+    if (h4Overlays.sdZones?.length > 0) {
+      const currentPrice = m5Candles[m5Candles.length - 1].close;
+      const preferredType = d1Structure.trend === "bullish" ? "demand" : 
+                            d1Structure.trend === "bearish" ? "supply" : null;
+
+      const candidates = preferredType 
+        ? h4Overlays.sdZones.filter((z: any) => z.type === preferredType)
+        : h4Overlays.sdZones;
+
+      if (candidates.length > 0) {
+        bestH4Zone = candidates
+          .map((z: any) => ({
+            ...z,
+            distance: Math.abs(currentPrice - (z.top + z.bottom) / 2)
+          }))
+          .sort((a: any, b: any) => a.distance - b.distance)[0];
+      } else {
+        // fallback to closest zone of any type
+        bestH4Zone = h4Overlays.sdZones
+          .map((z: any) => ({
+            ...z,
+            distance: Math.abs(currentPrice - (z.top + z.bottom) / 2)
+          }))
+          .sort((a: any, b: any) => a.distance - b.distance)[0];
+      }
+    }
+
     const mtf: MTFContext = {
       d1Trend: d1Structure.trend,
-      h4Zone: h4Overlays.sdZones.length > 0 ? h4Overlays.sdZones[0] : null,
+      h4Zone: bestH4Zone,
       h1Liquidity: h1Overlays.liquidityZones,
       h1Poc: h1Overlays.volumeProfile?.poc || null,
       m5Structure: m5Overlays.structure,
