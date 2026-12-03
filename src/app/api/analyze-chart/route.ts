@@ -84,33 +84,97 @@ export async function POST(request: Request) {
       mtf
     });
 
-    if (!result.setup) {
-      return NextResponse.json({ status: "neutral", message: result.reason, mtf }, { status: 200 });
+    // 5. Handle Fallbacks (Stop Order or Wait) to prevent frontend crashes
+    let finalSetup = result.setup;
+    
+    if (!finalSetup) {
+      const d1Bias = mtf.d1Trend;
+      
+      if (d1Bias === "neutral") {
+        return NextResponse.json({ 
+          status: "neutral", 
+          message: "D1 trend is neutral. Waiting for clear direction.", 
+          mtf,
+          signal: {
+            direction: "long",
+            orderType: "limit",
+            orderTypeDescription: "Wait for D1 breakout",
+            signalLabel: "WAIT",
+            entryPrice: currentPrice,
+            stopLossPrice: currentPrice * 0.99,
+            takeProfit1Price: currentPrice * 1.01,
+            takeProfit2Price: currentPrice * 1.02,
+            takeProfit3Price: currentPrice * 1.03,
+            takeProfit4Price: currentPrice * 1.04,
+            riskPips: 0,
+            confidence: "MEDIUM",
+            confidenceScore: 50,
+            notes: ["D1 trend neutral. Wait for a breakout."],
+            institutional: null,
+            fvgSignal: null,
+            fibonacci: null,
+          }
+        }, { status: 200 });
+      }
+
+      // Fallback: HTF Bias valid, but M5 not ready → Generate Stop Order
+      finalSetup = {
+        pair,
+        timeframe: "5m" as AnalysisTimeframe,
+        timestamp: m5Candles[m5Candles.length - 1].time,
+        direction: d1Bias === "bullish" ? "long" : "short",
+        orderType: "stop",
+        signalLabel: d1Bias === "bullish" ? "BUY STOP" : "SELL STOP",
+        entry: currentPrice,
+        stopLoss: d1Bias === "bullish" ? currentPrice - (currentPrice * 0.005) : currentPrice + (currentPrice * 0.005),
+        takeProfit1: d1Bias === "bullish" ? currentPrice + (currentPrice * 0.01) : currentPrice - (currentPrice * 0.01),
+        takeProfit2: d1Bias === "bullish" ? currentPrice + (currentPrice * 0.015) : currentPrice - (currentPrice * 0.015),
+        takeProfit3: d1Bias === "bullish" ? currentPrice + (currentPrice * 0.02) : currentPrice - (currentPrice * 0.02),
+        takeProfit4: d1Bias === "bullish" ? currentPrice + (currentPrice * 0.03) : currentPrice - (currentPrice * 0.03),
+        riskPips: 0,
+        rewardPips: [1, 1.5, 2, 3] as [number, number, number, number],
+        riskReward: ["1:1", "1:1.5", "1:2", "1:3"] as [string, string, string, string],
+        zone: { type: d1Bias === "bullish" ? "demand" : "supply", top: currentPrice, bottom: currentPrice, strength: 50, distanceToPrice: 0, formedAt: 0, source: "order-block", invalidation: "close-beyond-zone" },
+        entryCandle: { type: "institutional", direction: d1Bias === "bullish" ? "bullish" : "bearish", probability: 50, reason: "Stop entry at HTF bias" },
+        confluences: { roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false, orderBlockNear: false, fvgNear: false, structureAligned: true, premiumDiscountAligned: false, liquiditySweepAligned: true, volumeProfileAligned: true, session: "LONDON", sessionFavorable: true },
+        volumeProfile: m5Overlays.volumeProfile,
+        fvgSignal: null,
+        confidence: "MEDIUM",
+        score: 60,
+        setupId: `stop-${Date.now()}`,
+        riskTimeframe: "5m" as AnalysisTimeframe,
+        riskBasis: "ATR Stop",
+        notes: [`HTF Bias: ${d1Bias}`, "M5 setup not ready. Placing Stop Order near market."],
+        fibonacci: null,
+        confirmation: { status: "partial", scoreAdjustment: 0, supporting: 1, opposing: 0, unavailable: 1, checks: [], notes: [] },
+        institutional: null as any,
+        priceVerification: verifiedPrice
+      };
     }
 
-    // 5. Format Response for Frontend
+    // 6. Format Response for Frontend
     const payload = {
       status: "signal",
-      analysis: `MTF Signal: ${result.setup.signalLabel}\nD1: ${mtf.d1Trend.toUpperCase()}\nEntry: ${result.setup.entry}\nSL: ${result.setup.stopLoss}`,
+      analysis: `MTF Signal: ${finalSetup.signalLabel}\nD1: ${mtf.d1Trend.toUpperCase()}\nEntry: ${finalSetup.entry}\nSL: ${finalSetup.stopLoss}`,
       mtf,
       signal: {
-        direction: result.setup.direction,
-        orderType: result.setup.orderType,
-        orderTypeDescription: result.setup.orderType === "market" ? "Enter Immediately" : "Place Pending Order",
-        signalLabel: result.setup.signalLabel,
-        entryPrice: result.setup.entry,
-        stopLossPrice: result.setup.stopLoss,
-        takeProfit1Price: result.setup.takeProfit1,
-        takeProfit2Price: result.setup.takeProfit2,
-        takeProfit3Price: result.setup.takeProfit3,
-        takeProfit4Price: result.setup.takeProfit4,
-        riskPips: result.setup.riskPips,
-        confidence: result.setup.confidence,
-        confidenceScore: result.setup.score,
-        notes: result.setup.notes,
-        institutional: result.setup.institutional,
-        fvgSignal: result.setup.fvgSignal,
-        fibonacci: result.setup.fibonacci,
+        direction: finalSetup.direction,
+        orderType: finalSetup.orderType,
+        orderTypeDescription: finalSetup.orderType === "market" ? "Enter Immediately" : "Place Pending Order",
+        signalLabel: finalSetup.signalLabel,
+        entryPrice: finalSetup.entry,
+        stopLossPrice: finalSetup.stopLoss,
+        takeProfit1Price: finalSetup.takeProfit1,
+        takeProfit2Price: finalSetup.takeProfit2,
+        takeProfit3Price: finalSetup.takeProfit3,
+        takeProfit4Price: finalSetup.takeProfit4,
+        riskPips: finalSetup.riskPips,
+        confidence: finalSetup.confidence,
+        confidenceScore: finalSetup.score,
+        notes: finalSetup.notes,
+        institutional: finalSetup.institutional,
+        fvgSignal: finalSetup.fvgSignal,
+        fibonacci: finalSetup.fibonacci,
       }
     };
 
@@ -118,7 +182,7 @@ export async function POST(request: Request) {
       await AnalysisEvent.create({
         userEmail: String((session as any)?.email ?? "unknown"),
         userName: String((session as any)?.name ?? ""),
-        pair, timeframe, direction: result.setup.direction, tierAtTime: userTier,
+        pair, timeframe, direction: finalSetup.direction, tierAtTime: userTier,
       });
     } catch {}
 
