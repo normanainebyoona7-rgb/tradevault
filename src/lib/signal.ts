@@ -357,12 +357,17 @@ function applyEntryBuffer(direction: SignalDirection, entry: number, currentPric
   const buffered = entry - buffer; return buffered <= currentPrice ? currentPrice + Math.max(atr * 0.05, buffer * 0.1) : buffered;
 }
 
+// 🚨 NEW SL LOGIC: Pure ATR + Liquidity (NO PIPS)
 function buildStructuralStop(pair: string, direction: SignalDirection, entry: number, block: InstitutionalOrderBlock, candles: Candle[], overlays: Overlays): StructuralStop | null {
   const atr = calcATR(candles, 14); 
   if (atr <= 0) return null;
+
+  // Use 0.5 ATR as the wick buffer behind the liquidity level
   const buffer = atr * 0.5; 
+  
   const liquidity: SMCLiquidity[] = overlays.liquidityZones ?? [];
   
+  // 1. Try to find a liquidity pool behind the entry
   const oppositeLiq = liquidity
     .filter((l) => direction === "long" ? l.type === "sell_side" && l.price < entry : l.type === "buy_side" && l.price > entry)
     .map((l) => ({ ...l, distance: Math.abs(entry - l.price) }))
@@ -371,12 +376,16 @@ function buildStructuralStop(pair: string, direction: SignalDirection, entry: nu
   for (const liq of oppositeLiq) {
     const rawStop = direction === "long" ? liq.price - buffer : liq.price + buffer;
     const slDistance = Math.abs(entry - rawStop);
+    
+    // SANITY: SL must be at least 1.0 ATR away from entry to avoid noise
     const finalStop = slDistance < atr * 1.0 
       ? (direction === "long" ? entry - atr * 1.0 : entry + atr * 1.0)
       : rawStop;
+
     return { stopLoss: roundTo(pair, finalStop), level: liq.price, buffer, atr, source: "liquidity" };
   }
 
+  // 2. Fallback to Order Block edge
   const obLevel = direction === "long" ? block.bottom : block.top;
   if ((direction === "long" && obLevel < entry) || (direction === "short" && obLevel > entry)) {
     const rawStop = direction === "long" ? obLevel - buffer : obLevel + buffer;
@@ -387,6 +396,7 @@ function buildStructuralStop(pair: string, direction: SignalDirection, entry: nu
     return { stopLoss: roundTo(pair, finalStop), level: obLevel, buffer, atr, source: "orderblock" };
   }
 
+  // 3. Fallback to FVG edge
   const fvgs: SMCFVG[] = overlays.fvgs ?? [];
   const oppositeFvgs = fvgs
     .filter((f) => direction === "long" ? f.type === "bullish" && f.bottom < entry : f.type === "bearish" && f.top > entry)
@@ -402,6 +412,7 @@ function buildStructuralStop(pair: string, direction: SignalDirection, entry: nu
     return { stopLoss: roundTo(pair, finalStop), level: fvg.price, buffer, atr, source: "fvg" };
   }
 
+  // 4. Pure ATR Fallback (if no structure exists)
   const rawFallback = direction === "long" ? entry - atr * 2 : entry + atr * 2;
   return { stopLoss: roundTo(pair, rawFallback), level: rawFallback, buffer, atr, source: "atr" };
 }
@@ -509,11 +520,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   let selected = strictCandidates[0] || fallbackCandidates[0];
 
   if (!selected) {
-    // 🚨 THE FIX: Buy Limit ABOVE Demand, Sell Limit BELOW Supply
-    const zoneEntry = targetDirection === "long" 
-      ? activeH1Zone.top + (atr * 0.2) 
-      : activeH1Zone.bottom - (atr * 0.2);
-
+    const zoneEntry = targetDirection === "long" ? activeH1Zone.bottom : activeH1Zone.top;
     if (targetDirection === "long" && zoneEntry >= input.currentPrice) return { setup: null, setups: [], reason: "H1 Demand zone is above current price.", notes };
     if (targetDirection === "short" && zoneEntry <= input.currentPrice) return { setup: null, setups: [], reason: "H1 Supply zone is below current price.", notes };
     
@@ -530,13 +537,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         entry: zoneEntry, stopLoss: finalStopLoss, takeProfit1: structuralTps.tps[0], takeProfit2: structuralTps.tps[1], takeProfit3: structuralTps.tps[2], takeProfit4: structuralTps.tps[0] + (structuralTps.tps[0] - zoneEntry),
         riskPips: Math.round(Math.abs(zoneEntry - finalStopLoss) / pipSize(input.pair)), rewardPips: [1, 1.5, 2, 3], riskReward: ["1:1", "1:1.5", "1:2", "1:3"],
         zone: { type: activeH1Zone.type, top: activeH1Zone.top, bottom: activeH1Zone.bottom, strength: 80, distanceToPrice: Math.abs(zoneEntry - input.currentPrice), formedAt: 0, source: "order-block", invalidation: "close-beyond-zone" },
-        entryCandle: { type: "institutional", direction: targetDirection === "long" ? "bullish" : "bearish", probability: 80, reason: "H1 Institutional Zone Edge" },
+        entryCandle: { type: "institutional", direction: targetDirection === "long" ? "bullish" : "bearish", probability: 80, reason: "H1 Institutional Zone" },
         confluences: { roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false, orderBlockNear: true, fvgNear: false, structureAligned: true, premiumDiscountAligned: false, liquiditySweepAligned: false, volumeProfileAligned: true, session: getSession().name, sessionFavorable: true },
         volumeProfile: input.overlays.volumeProfile, fvgSignal: null, confidence: "MEDIUM", score: 75, setupId: `h1-limit-${Date.now()}`, riskTimeframe: input.timeframe, riskBasis: "H1 Zone Edge",
-        notes: [`H1 Bias: ${targetDirection.toUpperCase()}`, `Placing limit ABOVE Demand / BELOW Supply: ${zoneEntry}`], fibonacci: null, confirmation: { status: "strong", scoreAdjustment: 0, supporting: 2, opposing: 0, unavailable: 0, checks: [], notes: [] },
+        notes: [`H1 Bias: ${targetDirection.toUpperCase()}`, `Placing limit at H1 zone edge: ${zoneEntry}`], fibonacci: null, confirmation: { status: "strong", scoreAdjustment: 0, supporting: 2, opposing: 0, unavailable: 0, checks: [], notes: [] },
         institutional: { analysisTimeframe: "1H", setupTimeframe: "1H", entryTimeframe: "5m", liquidityTimeframe: "1H", selection: "best-valid", missedGates: [], structure: mtf.h1Structure, premiumDiscount: null, supplyDemand: activeH1Zone, orderBlock: syntheticBlock, volumeProfile: input.overlays.volumeProfile, pocEntry: false, liquidityLevel: finalStopLoss, atrBuffer: buffer, fib: null, fvgRetest: null, slSource: "orderblock", tpSources: structuralTps.sources, gates: { institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false, liquiditySweep: false, freshUnmitigated: true, structureAligned: true, premiumDiscount: true, volumeProfile: true, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true } },
         priceVerification: input.verifiedPrice
-      }, setups: [], reason: "H1 limit order placed at zone edge.", notes: [] };
+      }, setups: [], reason: "H1 limit order placed.", notes: [] };
   }
 
   const direction = selected.direction;
