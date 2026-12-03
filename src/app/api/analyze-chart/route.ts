@@ -11,6 +11,19 @@ import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
 import AnalysisEvent from "@/lib/models/analysis-event";
 
+// Helper to calculate ATR inside the API route to avoid import issues
+function calcATR(candles: any[], period = 14): number {
+  if (candles.length < 2) return 0;
+  const sample = candles.slice(-(period + 1));
+  let total = 0;
+  for (let i = 1; i < sample.length; i++) {
+    const candle = sample[i];
+    const previous = sample[i - 1];
+    total += Math.max(candle.high - candle.low, Math.abs(candle.high - previous.close), Math.abs(candle.low - previous.close));
+  }
+  return total / Math.max(1, sample.length - 1);
+}
+
 export async function POST(request: Request) {
   try {
     const session = await getSession();
@@ -127,35 +140,40 @@ export async function POST(request: Request) {
       };
     }
 
-    // 🚨 6. STRICT PRICE VALIDATION (THE FIX) 🚨
+    // 🚨 6. STRICT PRICE VALIDATION WITH DYNAMIC ATR 🚨
     const isLong = finalSetup.direction === "long";
     const isShort = finalSetup.direction === "short";
     const orderType = finalSetup.orderType;
 
-    // BUY LIMIT must be below current price
+    // Calculate actual ATR for this specific pair (ETH, BTC, etc.)
+    const atr = calcATR(m5Candles, 14);
+    // Use 0.2 * ATR as the safety buffer (so ETH moves $5, not $1.50)
+    const safetyBuffer = Math.max(atr * 0.2, currentPrice * 0.0002); 
+
+    // BUY LIMIT must be strictly below current price
     if (isLong && orderType === "limit" && finalSetup.entry >= currentPrice) {
-        finalSetup.entry = currentPrice - (currentPrice * 0.0005); // Force just below price
+        finalSetup.entry = currentPrice - safetyBuffer;
     }
-    // SELL LIMIT must be above current price
+    // SELL LIMIT must be strictly above current price
     if (isShort && orderType === "limit" && finalSetup.entry <= currentPrice) {
-        finalSetup.entry = currentPrice + (currentPrice * 0.0005); // Force just above price
+        finalSetup.entry = currentPrice + safetyBuffer;
     }
-    // BUY STOP must be above current price
+    // BUY STOP must be strictly above current price
     if (isLong && orderType === "stop" && finalSetup.entry <= currentPrice) {
-        finalSetup.entry = currentPrice + (currentPrice * 0.0005); // Force just above price
+        finalSetup.entry = currentPrice + safetyBuffer;
     }
-    // SELL STOP must be below current price
+    // SELL STOP must be strictly below current price
     if (isShort && orderType === "stop" && finalSetup.entry >= currentPrice) {
-        finalSetup.entry = currentPrice - (currentPrice * 0.0005); // Force just below price
+        finalSetup.entry = currentPrice - safetyBuffer;
     }
 
     // Final sanity: If entry flipped, recalculate SL/TP to maintain direction
     if (isLong) {
-        if (finalSetup.stopLoss >= finalSetup.entry) finalSetup.stopLoss = finalSetup.entry - (Math.abs(finalSetup.takeProfit1 - finalSetup.entry) || currentPrice * 0.001);
-        if (finalSetup.takeProfit1 <= finalSetup.entry) finalSetup.takeProfit1 = finalSetup.entry + (Math.abs(finalSetup.entry - finalSetup.stopLoss) || currentPrice * 0.002);
+        if (finalSetup.stopLoss >= finalSetup.entry) finalSetup.stopLoss = finalSetup.entry - (Math.abs(finalSetup.takeProfit1 - finalSetup.entry) || atr);
+        if (finalSetup.takeProfit1 <= finalSetup.entry) finalSetup.takeProfit1 = finalSetup.entry + (Math.abs(finalSetup.entry - finalSetup.stopLoss) || atr * 2);
     } else {
-        if (finalSetup.stopLoss <= finalSetup.entry) finalSetup.stopLoss = finalSetup.entry + (Math.abs(finalSetup.entry - finalSetup.takeProfit1) || currentPrice * 0.001);
-        if (finalSetup.takeProfit1 >= finalSetup.entry) finalSetup.takeProfit1 = finalSetup.entry - (Math.abs(finalSetup.stopLoss - finalSetup.entry) || currentPrice * 0.002);
+        if (finalSetup.stopLoss <= finalSetup.entry) finalSetup.stopLoss = finalSetup.entry + (Math.abs(finalSetup.entry - finalSetup.takeProfit1) || atr);
+        if (finalSetup.takeProfit1 >= finalSetup.entry) finalSetup.takeProfit1 = finalSetup.entry - (Math.abs(finalSetup.stopLoss - finalSetup.entry) || atr * 2);
     }
 
     // 7. Format Response for Frontend
