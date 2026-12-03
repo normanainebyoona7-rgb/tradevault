@@ -357,35 +357,64 @@ function applyEntryBuffer(direction: SignalDirection, entry: number, currentPric
   const buffered = entry - buffer; return buffered <= currentPrice ? currentPrice + Math.max(atr * 0.05, buffer * 0.1) : buffered;
 }
 
-const MIN_STOP_PIPS: Record<string, number> = { "EUR/USD": 15, "GBP/USD": 18, "USD/JPY": 15, "AUD/USD": 15, "USD/CAD": 18, "USD/CHF": 18, "NZD/USD": 18, "EUR/GBP": 15, "EUR/JPY": 18, "GBP/JPY": 22, "XAU/USD": 30, "XAG/USD": 50, "BTC/USD": 500, "ETH/USD": 50 };
-const MAX_STOP_PIPS: Record<string, number> = { "EUR/USD": 120, "GBP/USD": 140, "USD/JPY": 120, "AUD/USD": 120, "USD/CAD": 140, "USD/CHF": 140, "NZD/USD": 140, "EUR/GBP": 120, "EUR/JPY": 160, "GBP/JPY": 200, "XAU/USD": 600, "XAG/USD": 800, "BTC/USD": 5000, "ETH/USD": 600 };
-const DEFAULT_MIN_STOP_PIPS = 15; const DEFAULT_MAX_STOP_PIPS = 150;
-
-function clampStop(pair: string, entry: number, rawStop: number, atr: number): number | null {
-  const unit = pipSize(pair); const sign = rawStop < entry ? -1 : 1;
-  const minPips = MIN_STOP_PIPS[pair] ?? DEFAULT_MIN_STOP_PIPS; const maxPips = MAX_STOP_PIPS[pair] ?? DEFAULT_MAX_STOP_PIPS;
-  const absDistance = Math.abs(entry - rawStop); const minDistance = minPips * unit; const maxDistance = maxPips * unit;
-  const atrMin = atr * 0.5; const atrMax = atr * 6;
-  const clamped = Math.min(Math.max(absDistance, minDistance, atrMin), Math.min(maxDistance, atrMax));
-  if (clamped < minDistance || clamped > maxDistance) return null;
-  if (clamped < atrMin || clamped > atrMax) return null;
-  return roundTo(pair, entry + sign * clamped);
-}
-
+// 🚨 NEW SL LOGIC: Pure ATR + Liquidity (NO PIPS)
 function buildStructuralStop(pair: string, direction: SignalDirection, entry: number, block: InstitutionalOrderBlock, candles: Candle[], overlays: Overlays): StructuralStop | null {
-  const atr = calcATR(candles, 14); if (atr <= 0) return null;
-  const buffer = atr * 0.2;
+  const atr = calcATR(candles, 14); 
+  if (atr <= 0) return null;
+
+  // Use 0.5 ATR as the wick buffer behind the liquidity level
+  const buffer = atr * 0.5; 
+  
   const liquidity: SMCLiquidity[] = overlays.liquidityZones ?? [];
-  const oppositeLiq = liquidity.filter((l) => direction === "long" ? l.type === "sell_side" && l.price < entry : l.type === "buy_side" && l.price > entry).map((l) => ({ ...l, distance: Math.abs(entry - l.price) })).filter((l) => l.distance >= atr * 0.5).sort((a, b) => a.distance - b.distance);
-  for (const liq of oppositeLiq) { const raw = direction === "long" ? liq.price - buffer : liq.price + buffer; const clamped = clampStop(pair, entry, raw, atr); if (clamped != null) return { stopLoss: clamped, level: liq.price, buffer, atr, source: "liquidity" }; }
+  
+  // 1. Try to find a liquidity pool behind the entry
+  const oppositeLiq = liquidity
+    .filter((l) => direction === "long" ? l.type === "sell_side" && l.price < entry : l.type === "buy_side" && l.price > entry)
+    .map((l) => ({ ...l, distance: Math.abs(entry - l.price) }))
+    .sort((a, b) => a.distance - b.distance);
+
+  for (const liq of oppositeLiq) {
+    const rawStop = direction === "long" ? liq.price - buffer : liq.price + buffer;
+    const slDistance = Math.abs(entry - rawStop);
+    
+    // SANITY: SL must be at least 1.0 ATR away from entry to avoid noise
+    const finalStop = slDistance < atr * 1.0 
+      ? (direction === "long" ? entry - atr * 1.0 : entry + atr * 1.0)
+      : rawStop;
+
+    return { stopLoss: roundTo(pair, finalStop), level: liq.price, buffer, atr, source: "liquidity" };
+  }
+
+  // 2. Fallback to Order Block edge
   const obLevel = direction === "long" ? block.bottom : block.top;
-  if ((direction === "long" && obLevel < entry) || (direction === "short" && obLevel > entry)) { const raw = direction === "long" ? obLevel - buffer : obLevel + buffer; const clamped = clampStop(pair, entry, raw, atr); if (clamped != null) return { stopLoss: clamped, level: obLevel, buffer, atr, source: "orderblock" }; }
+  if ((direction === "long" && obLevel < entry) || (direction === "short" && obLevel > entry)) {
+    const rawStop = direction === "long" ? obLevel - buffer : obLevel + buffer;
+    const slDistance = Math.abs(entry - rawStop);
+    const finalStop = slDistance < atr * 1.0 
+      ? (direction === "long" ? entry - atr * 1.0 : entry + atr * 1.0)
+      : rawStop;
+    return { stopLoss: roundTo(pair, finalStop), level: obLevel, buffer, atr, source: "orderblock" };
+  }
+
+  // 3. Fallback to FVG edge
   const fvgs: SMCFVG[] = overlays.fvgs ?? [];
-  const oppositeFvgs = fvgs.filter((f) => direction === "long" ? f.type === "bullish" && f.bottom < entry : f.type === "bearish" && f.top > entry).map((f) => ({ price: direction === "long" ? f.bottom : f.top, distance: Math.abs(entry - (direction === "long" ? f.bottom : f.top)) })).filter((f) => f.distance >= atr * 0.5).sort((a, b) => a.distance - b.distance);
-  for (const fvg of oppositeFvgs) { const raw = direction === "long" ? fvg.price - buffer : fvg.price + buffer; const clamped = clampStop(pair, entry, raw, atr); if (clamped != null) return { stopLoss: clamped, level: fvg.price, buffer, atr, source: "fvg" }; }
-  const rawFallback = direction === "long" ? entry - atr * 2 : entry + atr * 2; const clampedFallback = clampStop(pair, entry, rawFallback, atr);
-  if (clampedFallback != null) return { stopLoss: clampedFallback, level: rawFallback, buffer, atr, source: "atr" };
-  return null;
+  const oppositeFvgs = fvgs
+    .filter((f) => direction === "long" ? f.type === "bullish" && f.bottom < entry : f.type === "bearish" && f.top > entry)
+    .map((f) => ({ price: direction === "long" ? f.bottom : f.top, distance: Math.abs(entry - (direction === "long" ? f.bottom : f.top)) }))
+    .sort((a, b) => a.distance - b.distance);
+
+  for (const fvg of oppositeFvgs) {
+    const rawStop = direction === "long" ? fvg.price - buffer : fvg.price + buffer;
+    const slDistance = Math.abs(entry - rawStop);
+    const finalStop = slDistance < atr * 1.0 
+      ? (direction === "long" ? entry - atr * 1.0 : entry + atr * 1.0)
+      : rawStop;
+    return { stopLoss: roundTo(pair, finalStop), level: fvg.price, buffer, atr, source: "fvg" };
+  }
+
+  // 4. Pure ATR Fallback (if no structure exists)
+  const rawFallback = direction === "long" ? entry - atr * 2 : entry + atr * 2;
+  return { stopLoss: roundTo(pair, rawFallback), level: rawFallback, buffer, atr, source: "atr" };
 }
 
 function buildStructuralTps(pair: string, direction: SignalDirection, entry: number, stopLoss: number, block: InstitutionalOrderBlock, overlays: Overlays): { tps: [number, number, number]; sources: ("liquidity" | "fvg" | "orderblock" | "ratio")[] } {
@@ -393,6 +422,7 @@ function buildStructuralTps(pair: string, direction: SignalDirection, entry: num
   if (risk <= 0) return { tps: [entry, entry, entry], sources: ["ratio", "ratio", "ratio"] };
   const minSpacing = risk * 0.25;
   const pool: { price: number; source: "liquidity" | "fvg" | "orderblock" }[] = [];
+  
   const liquidity: SMCLiquidity[] = overlays.liquidityZones ?? [];
   for (const l of liquidity) { 
     const distance = Math.abs(l.price - entry);
@@ -400,6 +430,7 @@ function buildStructuralTps(pair: string, direction: SignalDirection, entry: num
     if (direction === "long" && l.type === "buy_side" && l.price > entry) pool.push({ price: l.price, source: "liquidity" }); 
     if (direction === "short" && l.type === "sell_side" && l.price < entry) pool.push({ price: l.price, source: "liquidity" }); 
   }
+  
   const fvgs: SMCFVG[] = overlays.fvgs ?? [];
   for (const f of fvgs) { 
     const dist = direction === "long" ? f.bottom - entry : entry - f.top;
@@ -407,6 +438,7 @@ function buildStructuralTps(pair: string, direction: SignalDirection, entry: num
     if (direction === "long" && f.type === "bearish" && f.bottom > entry) pool.push({ price: f.bottom, source: "fvg" }); 
     if (direction === "short" && f.type === "bullish" && f.top < entry) pool.push({ price: f.top, source: "fvg" }); 
   }
+  
   const obs: SMCOrderBlock[] = overlays.orderBlocks ?? [];
   for (const o of obs) { 
     const dist = direction === "long" ? o.bottom - entry : entry - o.top;
@@ -414,8 +446,10 @@ function buildStructuralTps(pair: string, direction: SignalDirection, entry: num
     if (direction === "long" && o.type === "bearish" && o.bottom > entry) pool.push({ price: o.bottom, source: "orderblock" }); 
     if (direction === "short" && o.type === "bullish" && o.top < entry) pool.push({ price: o.top, source: "orderblock" }); 
   }
+  
   pool.sort((a, b) => Math.abs(a.price - entry) - Math.abs(b.price - entry));
   const chosen: { price: number; source: "liquidity" | "fvg" | "orderblock" | "ratio" }[] = [];
+  
   const acceptable = (price: number) => { 
     if (direction === "long" && price <= entry) return false; 
     if (direction === "short" && price >= entry) return false; 
@@ -423,7 +457,9 @@ function buildStructuralTps(pair: string, direction: SignalDirection, entry: num
     const prev = chosen[chosen.length - 1].price; 
     return direction === "long" ? price >= prev + minSpacing : price <= prev - minSpacing; 
   };
+  
   for (const cand of pool) { if (chosen.length >= 3) break; if (!acceptable(cand.price)) continue; chosen.push({ price: roundTo(pair, cand.price), source: cand.source }); }
+  
   const sign = direction === "long" ? 1 : -1;
   while (chosen.length < 3) { 
     const idx = chosen.length; 
@@ -440,6 +476,7 @@ function buildStructuralTps(pair: string, direction: SignalDirection, entry: num
     } 
     chosen.push({ price, source: "ratio" }); 
   }
+  
   return { tps: [chosen[0].price, chosen[1].price, chosen[2].price], sources: [chosen[0].source, chosen[1].source, chosen[2].source] };
 }
 
@@ -486,12 +523,15 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     const zoneEntry = targetDirection === "long" ? activeH1Zone.bottom : activeH1Zone.top;
     if (targetDirection === "long" && zoneEntry >= input.currentPrice) return { setup: null, setups: [], reason: "H1 Demand zone is above current price.", notes };
     if (targetDirection === "short" && zoneEntry <= input.currentPrice) return { setup: null, setups: [], reason: "H1 Supply zone is below current price.", notes };
-    const buffer = atr * 0.2;
+    
+    const buffer = atr * 0.5; 
     const sl = targetDirection === "long" ? activeH1Zone.bottom - buffer : activeH1Zone.top + buffer;
+    
     const syntheticBlock: InstitutionalOrderBlock = { type: targetDirection === "long" ? "bullish" : "bearish", top: activeH1Zone.top, bottom: activeH1Zone.bottom, index: 0, formedAt: Date.now(), displacementIndex: 0, fvgTop: 0, fvgBottom: 0, sweep: null, structureEvent: { type: "BOS", direction: targetDirection === "long" ? "bullish" : "bearish", level: 0, index: 0, time: 0 } };
     const stop = buildStructuralStop(input.pair, targetDirection, zoneEntry, syntheticBlock, input.candles, input.overlays);
     const finalStopLoss = stop ? stop.stopLoss : sl;
     const structuralTps = buildStructuralTps(input.pair, targetDirection, zoneEntry, finalStopLoss, syntheticBlock, input.overlays);
+    
     return { setup: {
         pair: input.pair, timeframe: input.timeframe, timestamp: input.candles.at(-1)!.time, direction: targetDirection, orderType: "limit", signalLabel: targetDirection === "long" ? "BUY LIMIT" : "SELL LIMIT",
         entry: zoneEntry, stopLoss: finalStopLoss, takeProfit1: structuralTps.tps[0], takeProfit2: structuralTps.tps[1], takeProfit3: structuralTps.tps[2], takeProfit4: structuralTps.tps[0] + (structuralTps.tps[0] - zoneEntry),
