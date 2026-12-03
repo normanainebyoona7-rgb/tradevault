@@ -23,7 +23,200 @@ export type SignalLabel = "BUY LIMIT" | "SELL LIMIT" | "BUY STOP" | "SELL STOP" 
 export type Confidence = "HIGH" | "MEDIUM";
 export type SignalSelection = "institutional" | "best-valid";
 
-// ... (Interfaces stay the same) ...
+export interface SignalZone {
+  type: "supply" | "demand";
+  top: number;
+  bottom: number;
+  strength: number;
+  distanceToPrice: number;
+  formedAt: number;
+  source: "order-block";
+  invalidation: "close-beyond-zone";
+}
+
+export interface SignalEntryCandle {
+  type: "institutional";
+  direction: "bullish" | "bearish";
+  probability: number;
+  reason: string;
+}
+
+export interface SignalConfluences {
+  roundNumber: boolean;
+  supertrendAligned: boolean;
+  rsiAligned: boolean;
+  smaAligned: boolean;
+  vwapAligned: boolean;
+  orderBlockNear: boolean;
+  fvgNear: boolean;
+  structureAligned: boolean;
+  premiumDiscountAligned: boolean;
+  liquiditySweepAligned: boolean;
+  volumeProfileAligned: boolean;
+  session: string;
+  sessionFavorable: boolean;
+}
+
+export interface InstitutionalOrderBlock {
+  type: "bullish" | "bearish";
+  top: number;
+  bottom: number;
+  index: number;
+  formedAt: number;
+  displacementIndex: number;
+  fvgTop: number;
+  fvgBottom: number;
+  sweep: LiquiditySweep | null;
+  structureEvent: StructureEvent;
+}
+
+export interface InstitutionalTimeframeCheck {
+  timeframe: AnalysisTimeframe;
+  role: "analysis/setup/liquidity";
+  direction: SignalDirection;
+  score: number;
+  confidence: Confidence;
+  candleCount: number;
+  available: true;
+}
+
+export interface FibonacciAnchors {
+  swingLow: number;
+  swingHigh: number;
+  retracement: number;
+  swingLowTime: number;
+  swingHighTime: number;
+  range: number;
+  direction: SignalDirection;
+}
+
+export interface InstitutionalMetadata {
+  analysisTimeframe: AnalysisTimeframe;
+  setupTimeframe: AnalysisTimeframe;
+  entryTimeframe: AnalysisTimeframe;
+  liquidityTimeframe: AnalysisTimeframe;
+  selection: SignalSelection;
+  missedGates: string[];
+  structure: MarketStructure;
+  premiumDiscount: PremiumDiscount | null;
+  supplyDemand: SupplyDemandZone | null;
+  orderBlock: InstitutionalOrderBlock | null;
+  volumeProfile: VolumeProfile | null;
+  pocEntry: boolean;
+  liquidityLevel: number;
+  atrBuffer: number;
+  fib: FibonacciAnchors | null;
+  fvgRetest: FvgRetest | null;
+  slSource: "liquidity" | "orderblock" | "fvg" | "atr";
+  tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio")[];
+  gates: {
+    institutionalOrderBlock: boolean;
+    displacement: boolean;
+    fvgOverlap: boolean;
+    fvgRetest: boolean;
+    liquiditySweep: boolean;
+    freshUnmitigated: boolean;
+    structureAligned: boolean;
+    premiumDiscount: boolean;
+    volumeProfile: boolean;
+    pocAligned: boolean;
+    selectedTfLiquidityStop: boolean;
+    limitStillReachable: boolean;
+  };
+}
+
+export interface TradingSignal {
+  pair: string;
+  timeframe: AnalysisTimeframe;
+  timestamp: number;
+  direction: SignalDirection;
+  orderType: OrderType;
+  signalLabel: SignalLabel;
+  entry: number;
+  stopLoss: number;
+  takeProfit1: number;
+  takeProfit2: number;
+  takeProfit3: number;
+  takeProfit4: number;
+  riskPips: number;
+  rewardPips: [number, number, number, number];
+  riskReward: [string, string, string, string];
+  zone: SignalZone;
+  entryCandle: SignalEntryCandle;
+  confluences: SignalConfluences;
+  volumeProfile: VolumeProfile | null;
+  fvgSignal: FvgRetest | null;
+  confidence: Confidence;
+  score: number;
+  setupId: string;
+  riskTimeframe: AnalysisTimeframe;
+  riskBasis: string;
+  notes: string[];
+  fibonacci: FibonacciAnchors | null;
+  confirmation: {
+    status: "strong" | "partial";
+    scoreAdjustment: 0;
+    supporting: number;
+    opposing: 0;
+    unavailable: number;
+    checks: InstitutionalTimeframeCheck[];
+    notes: string[];
+  };
+  institutional: InstitutionalMetadata;
+  priceVerification?: any;
+}
+
+export interface MTFContext {
+  d1Trend: "bullish" | "bearish" | "neutral";
+  h4Zone: SupplyDemandZone | null;
+  h1Liquidity: SMCLiquidity[];
+  h1Poc: number | null;
+  m5Structure: MarketStructure;
+  m5Sweeps: LiquiditySweep[];
+  m5Fvgs: SMCFVG[];
+  h1Structure: MarketStructure;
+  h1Zones: SupplyDemandZone[];
+}
+
+export interface InstitutionalSignalInput {
+  pair: string;
+  timeframe: AnalysisTimeframe;
+  candles: Candle[];
+  overlays: Overlays;
+  verifiedPrice?: VerifiedPrice;
+  currentPrice: number;
+  mtf: MTFContext;
+}
+
+export interface InstitutionalSignalResult {
+  setup: TradingSignal | null;
+  setups: TradingSignal[];
+  reason: string;
+  notes: string[];
+}
+
+interface StructuralStop {
+  stopLoss: number;
+  level: number;
+  buffer: number;
+  atr: number;
+  source: "liquidity" | "orderblock" | "fvg" | "atr";
+}
+
+interface SignalCandidate {
+  block: InstitutionalOrderBlock;
+  direction: SignalDirection;
+  entry: number;
+  stop: StructuralStop;
+  supplyDemand: SupplyDemandZone | null;
+  premiumDiscountAligned: boolean;
+  volumeProfileAligned: boolean;
+  structureAligned: boolean;
+  pocEntry: boolean;
+  fvgRetest: FvgRetest | null;
+  score: number;
+  selection: SignalSelection;
+}
 
 function averageRange(candles: Candle[], period = 30): number {
   const sample = candles.slice(-period);
@@ -164,11 +357,9 @@ function applyEntryBuffer(direction: SignalDirection, entry: number, currentPric
   const buffered = entry - buffer; return buffered <= currentPrice ? currentPrice + Math.max(atr * 0.05, buffer * 0.1) : buffered;
 }
 
-// 🚨 NEW: SL Logic with pure ATR and Liquidity
 function buildStructuralStop(pair: string, direction: SignalDirection, entry: number, block: InstitutionalOrderBlock, candles: Candle[], overlays: Overlays): StructuralStop | null {
   const atr = calcATR(candles, 14); 
   if (atr <= 0) return null;
-
   const buffer = atr * 0.5; 
   const liquidity: SMCLiquidity[] = overlays.liquidityZones ?? [];
   
@@ -318,10 +509,10 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   let selected = strictCandidates[0] || fallbackCandidates[0];
 
   if (!selected) {
-    // 🚨 NEW LOGIC: BUY LIMIT ABOVE DEMAND, SELL LIMIT BELOW SUPPLY
+    // 🚨 THE FIX: Buy Limit ABOVE Demand, Sell Limit BELOW Supply
     const zoneEntry = targetDirection === "long" 
-      ? activeH1Zone.top + (atr * 0.2) // Buy limit slightly ABOVE the demand zone
-      : activeH1Zone.bottom - (atr * 0.2); // Sell limit slightly BELOW the supply zone
+      ? activeH1Zone.top + (atr * 0.2) 
+      : activeH1Zone.bottom - (atr * 0.2);
 
     if (targetDirection === "long" && zoneEntry >= input.currentPrice) return { setup: null, setups: [], reason: "H1 Demand zone is above current price.", notes };
     if (targetDirection === "short" && zoneEntry <= input.currentPrice) return { setup: null, setups: [], reason: "H1 Supply zone is below current price.", notes };
@@ -342,7 +533,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         entryCandle: { type: "institutional", direction: targetDirection === "long" ? "bullish" : "bearish", probability: 80, reason: "H1 Institutional Zone Edge" },
         confluences: { roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false, orderBlockNear: true, fvgNear: false, structureAligned: true, premiumDiscountAligned: false, liquiditySweepAligned: false, volumeProfileAligned: true, session: getSession().name, sessionFavorable: true },
         volumeProfile: input.overlays.volumeProfile, fvgSignal: null, confidence: "MEDIUM", score: 75, setupId: `h1-limit-${Date.now()}`, riskTimeframe: input.timeframe, riskBasis: "H1 Zone Edge",
-        notes: [`H1 Bias: ${targetDirection.toUpperCase()}`, `Placing limit above Demand/Below Supply: ${zoneEntry}`], fibonacci: null, confirmation: { status: "strong", scoreAdjustment: 0, supporting: 2, opposing: 0, unavailable: 0, checks: [], notes: [] },
+        notes: [`H1 Bias: ${targetDirection.toUpperCase()}`, `Placing limit ABOVE Demand / BELOW Supply: ${zoneEntry}`], fibonacci: null, confirmation: { status: "strong", scoreAdjustment: 0, supporting: 2, opposing: 0, unavailable: 0, checks: [], notes: [] },
         institutional: { analysisTimeframe: "1H", setupTimeframe: "1H", entryTimeframe: "5m", liquidityTimeframe: "1H", selection: "best-valid", missedGates: [], structure: mtf.h1Structure, premiumDiscount: null, supplyDemand: activeH1Zone, orderBlock: syntheticBlock, volumeProfile: input.overlays.volumeProfile, pocEntry: false, liquidityLevel: finalStopLoss, atrBuffer: buffer, fib: null, fvgRetest: null, slSource: "orderblock", tpSources: structuralTps.sources, gates: { institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false, liquiditySweep: false, freshUnmitigated: true, structureAligned: true, premiumDiscount: true, volumeProfile: true, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true } },
         priceVerification: input.verifiedPrice
       }, setups: [], reason: "H1 limit order placed at zone edge.", notes: [] };
