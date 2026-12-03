@@ -34,13 +34,15 @@ export async function GET(request: Request) {
       verifiedPrice,
       currentPrice,
       mtf: {
-        d1Trend: "bullish",
+        d1Trend: "neutral",
         h4Zone: null,
         h1Liquidity: [],
         h1Poc: null,
         m5Structure: overlays.structure,
         m5Sweeps: [],
-        m5Fvgs: overlays.fvgs
+        m5Fvgs: overlays.fvgs,
+        h1Structure: overlays.structure, // Added
+        h1Zones: overlays.sdZones // Added
       }
     });
 
