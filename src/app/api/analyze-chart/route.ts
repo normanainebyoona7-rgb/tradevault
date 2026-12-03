@@ -11,7 +11,6 @@ import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
 import AnalysisEvent from "@/lib/models/analysis-event";
 
-// Helper to calculate ATR inside the API route to avoid import issues
 function calcATR(candles: any[], period = 14): number {
   if (candles.length < 2) return 0;
   const sample = candles.slice(-(period + 1));
@@ -44,7 +43,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
-    // 1. Fetch all 4 timeframes concurrently
     const [d1Data, h4Data, h1Data, m5Data] = await Promise.all([
       getCandlesWithSource(pair, "1D", 100),
       getCandlesWithSource(pair, "4H", 100),
@@ -61,7 +59,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Insufficient data across timeframes" }, { status: 409 });
     }
 
-    // 2. Build MTF Context
     const d1Structure = detectMarketStructure(d1Candles);
     const h4Overlays = computeOverlays(pair, h4Candles);
     const h1Overlays = computeOverlays(pair, h1Candles);
@@ -77,7 +74,6 @@ export async function POST(request: Request) {
       m5Fvgs: m5Overlays.fvgs
     };
 
-    // 3. Price Verification on M5
     const currentPrice = m5Candles[m5Candles.length - 1].close;
     const verifiedPrice = await getVerifiedPrice(pair, { 
       price: currentPrice, 
@@ -86,7 +82,6 @@ export async function POST(request: Request) {
       time: m5Candles[m5Candles.length - 1].time 
     });
 
-    // 4. Build Signal
     const result = buildInstitutionalSignal({
       pair,
       timeframe: timeframe as AnalysisTimeframe,
@@ -99,7 +94,6 @@ export async function POST(request: Request) {
 
     let finalSetup = result.setup;
     
-    // 5. Handle Fallbacks (Stop Order or Wait)
     if (!finalSetup) {
       const d1Bias = mtf.d1Trend;
       
@@ -140,32 +134,30 @@ export async function POST(request: Request) {
       };
     }
 
-    // 🚨 6. STRICT PRICE VALIDATION WITH DYNAMIC ATR 🚨
+    // 🚨 STRICT PRICE VALIDATION (THE REAL FIX) 🚨
     const isLong = finalSetup.direction === "long";
     const isShort = finalSetup.direction === "short";
     const orderType = finalSetup.orderType;
-
-    // Calculate actual ATR for this specific pair (ETH, BTC, etc.)
     const atr = calcATR(m5Candles, 14);
-    // Use 0.2 * ATR as the safety buffer (so ETH moves $5, not $1.50)
-    const safetyBuffer = Math.max(atr * 0.2, currentPrice * 0.0002); 
+    const safetyBuffer = Math.max(atr * 0.2, currentPrice * 0.0002);
 
-    // BUY LIMIT must be strictly below current price
+    // 1. BUY LIMIT: Must be below current price
     if (isLong && orderType === "limit" && finalSetup.entry >= currentPrice) {
         finalSetup.entry = currentPrice - safetyBuffer;
     }
-    // SELL LIMIT must be strictly above current price
+    // 2. SELL LIMIT: Must be above current price
     if (isShort && orderType === "limit" && finalSetup.entry <= currentPrice) {
         finalSetup.entry = currentPrice + safetyBuffer;
     }
-    // BUY STOP must be strictly above current price
+    // 3. BUY STOP: Must be above current price
     if (isLong && orderType === "stop" && finalSetup.entry <= currentPrice) {
         finalSetup.entry = currentPrice + safetyBuffer;
     }
-    // SELL STOP must be strictly below current price
+    // 4. SELL STOP: Must be below current price
     if (isShort && orderType === "stop" && finalSetup.entry >= currentPrice) {
         finalSetup.entry = currentPrice - safetyBuffer;
     }
+    // 5. MARKET: No price constraint (executes at current price)
 
     // Final sanity: If entry flipped, recalculate SL/TP to maintain direction
     if (isLong) {
@@ -176,7 +168,6 @@ export async function POST(request: Request) {
         if (finalSetup.takeProfit1 >= finalSetup.entry) finalSetup.takeProfit1 = finalSetup.entry - (Math.abs(finalSetup.stopLoss - finalSetup.entry) || atr * 2);
     }
 
-    // 7. Format Response for Frontend
     const payload = {
       status: "signal",
       analysis: `MTF Signal: ${finalSetup.signalLabel}\nD1: ${mtf.d1Trend.toUpperCase()}\nEntry: ${finalSetup.entry}\nSL: ${finalSetup.stopLoss}`,
