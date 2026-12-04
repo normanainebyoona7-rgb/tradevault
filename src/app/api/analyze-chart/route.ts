@@ -29,33 +29,30 @@ export async function POST(request: Request) {
 
     await dbConnect();
     const cfg = await getGlobalConfig();
-    if (!cfg.aiEnabled) {
-      return NextResponse.json({ error: "AI disabled", message: cfg.aiDisabledMessage }, { status: 423 });
-    }
+    if (!cfg.aiEnabled) return NextResponse.json({ error: "AI disabled", message: cfg.aiDisabledMessage }, { status: 423 });
 
     const body = await request.json().catch(() => null);
     if (!body) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
 
     const pair = String(body.pair || "EUR/USD");
-    const timeframe = "5m";
     const userTier = resolveTier(session as any);
-    if (!PAIRS.includes(pair)) {
-      return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
-    }
+    if (!PAIRS.includes(pair)) return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
 
-    const [d1Data, h4Data, h1Data, m5Data] = await Promise.all([
+    // Direction = H1, Entry = M15
+    const entryTimeframe = "15m";
+    const [d1Data, h4Data, h1Data, m15Data] = await Promise.all([
       getCandlesWithSource(pair, "1D", 100),
       getCandlesWithSource(pair, "4H", 100),
       getCandlesWithSource(pair, "1H", 150),
-      getCandlesWithSource(pair, "5m", 200),
+      getCandlesWithSource(pair, "15m", 200),
     ]);
 
     const d1Candles = getClosedCandles(d1Data.candles, "1D");
     const h4Candles = getClosedCandles(h4Data.candles, "4H");
     const h1Candles = getClosedCandles(h1Data.candles, "1H");
-    const m5Candles = getClosedCandles(m5Data.candles, "5m");
+    const m15Candles = getClosedCandles(m15Data.candles, "15m");
 
-    if (d1Candles.length < 20 || h4Candles.length < 20 || h1Candles.length < 20 || m5Candles.length < 50) {
+    if (d1Candles.length < 20 || h4Candles.length < 20 || h1Candles.length < 20 || m15Candles.length < 50) {
       return NextResponse.json({ error: "Insufficient data across timeframes" }, { status: 409 });
     }
 
@@ -63,18 +60,16 @@ export async function POST(request: Request) {
     const h1Structure = detectMarketStructure(h1Candles);
     const h4Overlays = computeOverlays(pair, h4Candles);
     const h1Overlays = computeOverlays(pair, h1Candles);
-    const m5Overlays = computeOverlays(pair, m5Candles);
+    const m15Overlays = computeOverlays(pair, m15Candles);
 
     const h4Zones: any[] = (h4Overlays as any).sdZones ?? [];
     let bestH4Zone = null;
     if (h4Zones.length > 0) {
-      const currentPrice = m5Candles[m5Candles.length - 1].close;
-      const preferred = d1Structure.trend === "bullish" ? "demand" : d1Structure.trend === "bearish" ? "supply" : null;
-      const pool = preferred ? h4Zones.filter((z) => z.type === preferred) : h4Zones;
-      const chosenPool = pool.length > 0 ? pool : h4Zones;
-      bestH4Zone = chosenPool
-        .map((z) => ({ ...z, distance: Math.abs(currentPrice - (z.top + z.bottom) / 2) }))
-        .sort((a, b) => a.distance - b.distance)[0];
+      const price = m15Candles[m15Candles.length - 1].close;
+      const pref = d1Structure.trend === "bullish" ? "demand" : d1Structure.trend === "bearish" ? "supply" : null;
+      const pool = pref ? h4Zones.filter((z) => z.type === pref) : h4Zones;
+      const chosen = pool.length > 0 ? pool : h4Zones;
+      bestH4Zone = chosen.map((z) => ({ ...z, distance: Math.abs(price - (z.top + z.bottom) / 2) })).sort((a, b) => a.distance - b.distance)[0];
     }
 
     const h1Zones: any[] = (h1Overlays as any).sdZones ?? [];
@@ -84,31 +79,25 @@ export async function POST(request: Request) {
       h4Zone: bestH4Zone,
       h1Liquidity: (h1Overlays as any).liquidityZones ?? [],
       h1Poc: (h1Overlays as any).volumeProfile?.poc ?? null,
-      m5Structure: (m5Overlays as any).structure ?? detectMarketStructure(m5Candles),
-      m5Sweeps: detectLiquiditySweeps(m5Candles),
-      m5Fvgs: (m5Overlays as any).fvgs ?? [],
+      m5Structure: (m15Overlays as any).structure ?? detectMarketStructure(m15Candles),
+      m5Sweeps: detectLiquiditySweeps(m15Candles),
+      m5Fvgs: (m15Overlays as any).fvgs ?? [],
       h1Structure,
       h1Zones,
     };
 
-    const currentPrice = m5Candles[m5Candles.length - 1].close;
+    const currentPrice = m15Candles[m15Candles.length - 1].close;
     const verifiedPrice = await getVerifiedPrice(pair, {
-      price: currentPrice,
-      source: m5Data.source,
-      timeframe,
-      time: m5Candles[m5Candles.length - 1].time,
+      price: currentPrice, source: m15Data.source, timeframe: entryTimeframe,
+      time: m15Candles[m15Candles.length - 1].time,
     });
 
     let result;
     try {
       result = buildInstitutionalSignal({
-        pair,
-        timeframe: timeframe as AnalysisTimeframe,
-        candles: m5Candles,
-        overlays: m5Overlays,
-        verifiedPrice,
-        currentPrice,
-        mtf,
+        pair, timeframe: entryTimeframe as AnalysisTimeframe,
+        candles: m15Candles, overlays: m15Overlays,
+        verifiedPrice, currentPrice, mtf,
       });
     } catch (builderError: any) {
       console.error("Signal builder threw:", builderError);
@@ -117,15 +106,15 @@ export async function POST(request: Request) {
 
     let finalSetup = result.setup;
 
-    // ABSOLUTE FALLBACK: never return neutral. Build a safe ATR-based limit.
+    // ABSOLUTE FALLBACK — guarantee a limit
     if (!finalSetup) {
-      const atr = calcATR(m5Candles, 14);
+      const atr = calcATR(m15Candles, 14);
       const dir: "long" | "short" =
         h1Structure.trend === "bullish" ? "long" :
         h1Structure.trend === "bearish" ? "short" :
         d1Structure.trend === "bullish" ? "long" :
         d1Structure.trend === "bearish" ? "short" :
-        m5Candles[m5Candles.length - 1].close >= m5Candles[m5Candles.length - 1].open ? "long" : "short";
+        m15Candles[m15Candles.length - 1].close >= m15Candles[m15Candles.length - 1].open ? "long" : "short";
       const sign = dir === "long" ? -1 : 1;
       const entry = Number((currentPrice + sign * atr * 0.5).toFixed(5));
       const sl = dir === "long" ? entry - atr : entry + atr;
@@ -134,7 +123,7 @@ export async function POST(request: Request) {
       const tp3 = dir === "long" ? entry + atr * 4 : entry - atr * 4;
       const tp4 = dir === "long" ? entry + atr * 6 : entry - atr * 6;
       finalSetup = {
-        pair, timeframe: "5m" as AnalysisTimeframe, timestamp: m5Candles[m5Candles.length - 1].time,
+        pair, timeframe: "15m" as AnalysisTimeframe, timestamp: m15Candles[m15Candles.length - 1].time,
         direction: dir, orderType: "limit",
         signalLabel: dir === "long" ? "BUY LIMIT" : "SELL LIMIT",
         entry, stopLoss: sl, takeProfit1: tp1, takeProfit2: tp2, takeProfit3: tp3, takeProfit4: tp4,
@@ -144,18 +133,17 @@ export async function POST(request: Request) {
         zone: { type: dir === "long" ? "demand" : "supply", top: entry + atr * 0.5, bottom: entry - atr * 0.5, strength: 40, distanceToPrice: Math.abs(currentPrice - entry), formedAt: Date.now() - 60_000, source: "order-block" as const, invalidation: "close-beyond-zone" as const },
         entryCandle: { type: "institutional" as const, direction: dir === "long" ? "bullish" as const : "bearish" as const, probability: 40, reason: "ATR fallback" },
         confluences: { roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false, orderBlockNear: false, fvgNear: false, structureAligned: false, premiumDiscountAligned: false, liquiditySweepAligned: false, volumeProfileAligned: false, session: "OFF-HOURS", sessionFavorable: false },
-        volumeProfile: null, fvgSignal: null, confidence: "MEDIUM" as const, score: 40, setupId: `fallback-${Date.now()}`,
-        riskTimeframe: "5m" as AnalysisTimeframe, riskBasis: "ATR fallback",
+        volumeProfile: null, fvgSignal: null, confidence: "MEDIUM" as const, score: 40,
+        setupId: `fallback-${Date.now()}`,
+        riskTimeframe: "15m" as AnalysisTimeframe, riskBasis: "ATR fallback",
         notes: [`Direction: ${dir.toUpperCase()}`, `ATR fallback entry: ${entry}`, `Reason: ${result.reason}`],
         fibonacci: null,
         confirmation: { status: "partial" as const, scoreAdjustment: 0 as const, supporting: 1, opposing: 0 as const, unavailable: 0, checks: [], notes: [] },
-        institutional: null as any,
-        priceVerification: verifiedPrice,
+        institutional: null as any, priceVerification: verifiedPrice,
       };
     }
 
-    // Sanity: SL must be on the correct side
-    const atr = calcATR(m5Candles, 14);
+    const atr = calcATR(m15Candles, 14);
     if (finalSetup.direction === "long") {
       if (finalSetup.stopLoss >= finalSetup.entry) finalSetup.stopLoss = finalSetup.entry - atr;
       if (finalSetup.takeProfit1 <= finalSetup.entry) finalSetup.takeProfit1 = finalSetup.entry + atr * 2;
@@ -168,8 +156,8 @@ export async function POST(request: Request) {
       status: "signal",
       analysis:
         `MTF Signal: ${finalSetup.signalLabel}\n` +
-        `Direction: ${finalSetup.direction.toUpperCase()}\n` +
-        `Entry: ${finalSetup.entry}\n` +
+        `Direction: ${finalSetup.direction.toUpperCase()} (H1)\n` +
+        `Entry: ${finalSetup.entry} (M15)\n` +
         `SL: ${finalSetup.stopLoss}\n` +
         `SL Source: ${finalSetup.institutional?.slSource ?? "atr"}\n` +
         `Entry Source: ${finalSetup.institutional?.entrySource ?? "fallback"}`,
@@ -199,7 +187,7 @@ export async function POST(request: Request) {
       await AnalysisEvent.create({
         userEmail: String((session as any)?.email ?? "unknown"),
         userName: String((session as any)?.name ?? ""),
-        pair, timeframe,
+        pair, timeframe: entryTimeframe,
         direction: finalSetup.direction,
         tierAtTime: userTier,
       });
