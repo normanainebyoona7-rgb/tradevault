@@ -106,6 +106,8 @@ interface ChartSetup {
   takeProfit4Price?: number | null;
   fibonacci?: FibonacciAnchors | null;
   fvgSignal?: FvgSignal | null;
+  institutional?: { slSource?: string; entrySource?: string; atrBuffer?: number; liquidityLevel?: number } | null;
+  notes?: string[];
 }
 
 interface AnalysisResult {
@@ -161,6 +163,7 @@ export function LiveChart({
   const rsiContainerRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const fibSvgRef = useRef<SVGSVGElement>(null);
+  const setupSvgRef = useRef<SVGSVGElement>(null);
   const analysisControllerRef = useRef<AbortController | null>(null);
   const analysisSequenceRef = useRef(0);
   const lastOverlayAtRef = useRef(0);
@@ -296,9 +299,130 @@ export function LiveChart({
     [access.fib]
   );
 
+  /**
+   * Draw the trade overlay: shaded zone box + horizontal price lines for entry, SL, and all visible TPs.
+   * The price lines span the full chart width so they stay visible while scrolling.
+   */
+  const drawTradeLevels = useCallback(() => {
+    const host = overlayRef.current;
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    const candles = candlesRef.current;
+    if (!host || !chart || !series || !candlesReadyRef.current || candles.length === 0) return;
+
+    // Remove existing trade-level DOM nodes (they have data-trade-level attribute)
+    host.querySelectorAll('[data-trade-level="1"]').forEach((el) => el.remove());
+    host.querySelectorAll('[data-trade-zone="1"]').forEach((el) => el.remove());
+
+    if (!showOverlaysRef.current || !layersRef.current.setup) return;
+    const setups = activeSetupRef.current;
+    if (setups.length === 0) return;
+
+    const timeScale = chart.timeScale();
+    const chartWidth = timeScale.width();
+    const theme = palette();
+
+    for (const setup of setups) {
+      if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
+      const isLong = setup.direction === "long";
+      const entryColor = isLong ? "#059669" : "#e11d48";
+      const slColor = "#e11d48";
+      const tpColor = "#2563eb";
+      const tp4Color = "#0ea5e9";
+
+      // --- Shaded zone box (from setup.zone.formedAt to right edge) ---
+      const startTime = Number(setup.zone.formedAt);
+      const xStart = timeScale.timeToCoordinate(startTime as UTCTimestamp);
+      const yTop = series.priceToCoordinate(setup.zone.top);
+      const yBottom = series.priceToCoordinate(setup.zone.bottom);
+      if (xStart != null && yTop != null && yBottom != null) {
+        const zone = document.createElement("div");
+        zone.setAttribute("data-trade-zone", "1");
+        zone.style.position = "absolute";
+        zone.style.left = `${Math.max(0, xStart)}px`;
+        zone.style.width = `${Math.max(0, chartWidth - Math.max(0, xStart))}px`;
+        zone.style.top = `${Math.min(yTop, yBottom)}px`;
+        zone.style.height = `${Math.max(2, Math.abs(yBottom - yTop))}px`;
+        zone.style.background = isLong ? "rgba(16,185,129,0.14)" : "rgba(244,63,94,0.12)";
+        zone.style.border = `1px dashed ${isLong ? "rgba(5,150,105,0.9)" : "rgba(225,29,72,0.9)"}`;
+        zone.style.borderRadius = "2px";
+        zone.style.pointerEvents = "none";
+        host.appendChild(zone);
+
+        const tag = document.createElement("div");
+        tag.textContent = isLong ? "BUY ZONE" : "SELL ZONE";
+        tag.style.position = "absolute";
+        tag.style.left = "6px";
+        tag.style.top = "2px";
+        tag.style.fontSize = "9px";
+        tag.style.fontWeight = "800";
+        tag.style.letterSpacing = "0.06em";
+        tag.style.color = isLong ? "#059669" : "#e11d48";
+        tag.style.textShadow = theme.dark ? "0 1px 2px #000" : "0 1px 2px #fff";
+        zone.appendChild(tag);
+      }
+
+      // --- Horizontal line drawer ---
+      const drawLine = (price: number | null | undefined, label: string, color: string, dashed = true) => {
+        if (price == null || !Number.isFinite(price)) return;
+        const y = series.priceToCoordinate(price);
+        if (y == null) return;
+
+        // Full-width line
+        const line = document.createElement("div");
+        line.setAttribute("data-trade-level", "1");
+        line.style.position = "absolute";
+        line.style.left = "0";
+        line.style.width = `${chartWidth}px`;
+        line.style.top = `${y}px`;
+        line.style.height = "0";
+        line.style.borderTop = `1px ${dashed ? "dashed" : "solid"} ${color}`;
+        line.style.pointerEvents = "none";
+        line.style.opacity = "0.85";
+        host.appendChild(line);
+
+        // Label on right side
+        const tag = document.createElement("span");
+        tag.setAttribute("data-trade-level", "1");
+        tag.textContent = `${label} ${formatPrice(setup.pair, price)}`;
+        tag.style.position = "absolute";
+        tag.style.right = "6px";
+        tag.style.top = `${y - 9}px`;
+        tag.style.padding = "1px 6px";
+        tag.style.borderRadius = "4px";
+        tag.style.background = theme.dark ? "#0b1512e6" : "#ffffffe6";
+        tag.style.border = `1px solid ${color}`;
+        tag.style.color = color;
+        tag.style.fontSize = "9px";
+        tag.style.fontWeight = "800";
+        tag.style.whiteSpace = "nowrap";
+        tag.style.pointerEvents = "none";
+        tag.style.zIndex = "3";
+        host.appendChild(tag);
+      };
+
+      // Entry
+      drawLine(setup.entryPrice, isLong ? "BUY ENTRY" : "SELL ENTRY", entryColor, false);
+      // SL
+      drawLine(setup.stopLossPrice, "SL", slColor, true);
+      // TPs (only those allowed by the viewer's tier)
+      if (Number.isFinite(setup.takeProfit1Price)) drawLine(setup.takeProfit1Price, "TP1", tpColor, true);
+      if (access.tp2 && Number.isFinite(setup.takeProfit2Price as number)) drawLine(setup.takeProfit2Price, "TP2", tpColor, true);
+      if (access.tp3 && Number.isFinite(setup.takeProfit3Price as number)) drawLine(setup.takeProfit3Price, "TP3", tpColor, true);
+      if (access.tp4 && Number.isFinite(setup.takeProfit4Price as number)) drawLine(setup.takeProfit4Price, "TP4", tp4Color, true);
+
+      // Fib extension
+      drawFibExtension(setup, series, candles);
+    }
+  }, [access.tp2, access.tp3, access.tp4, drawFibExtension]);
+
   const drawBoxes = useCallback(() => {
     const host = overlayRef.current;
     if (!host) return;
+    // Clear only structural overlays, not trade-level ones
+    host.querySelectorAll('[data-trade-zone="1"], [data-trade-level="1"]').forEach((el) => {
+      // We'll re-add after clear
+    });
     host.innerHTML = "";
 
     if (!showOverlaysRef.current) {
@@ -393,25 +517,11 @@ export function LiveChart({
       }
     }
 
+    // FVG retest overlay per active setup
     if (flags.setup) {
       for (const setup of activeSetupRef.current) {
         if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
-        const isLong = setup.direction === "long";
         const setupIndex = candles.findIndex((candle) => candle.time >= Number(setup.zone.formedAt));
-        addBox(
-          setupIndex < 0 ? Math.max(0, candles.length - 8) : setupIndex,
-          setup.zone.top,
-          setup.zone.bottom,
-          {
-            fill: isLong ? "rgba(16,185,129,0.16)" : "rgba(244,63,94,0.14)",
-            border: isLong ? "rgba(5,150,105,0.95)" : "rgba(225,29,72,0.95)",
-            labelColor: isLong ? "#059669" : "#e11d48",
-            label: isLong ? "AI BUY ZONE" : "AI SELL ZONE",
-            startTime: Number(setup.zone.formedAt),
-          }
-        );
-
-        // FVG retest zone — dashed rectangle for admin/VVIP
         if (access.fib && setup.fvgSignal) {
           const fvg = setup.fvgSignal;
           addBox(
@@ -429,54 +539,22 @@ export function LiveChart({
           );
         }
 
-        const levels: [number | null | undefined, string, string][] = [
-          [setup.entryPrice, isLong ? "AI BUY ENTRY" : "AI SELL ENTRY", isLong ? "#059669" : "#e11d48"],
-          [setup.stopLossPrice, isLong ? "AI BUY SL" : "AI SELL SL", "#e11d48"],
-          [setup.takeProfit1Price, isLong ? "AI BUY TP1" : "AI SELL TP1", "#2563eb"],
-        ];
-        if (access.tp2) levels.push([setup.takeProfit2Price, isLong ? "AI BUY TP2" : "AI SELL TP2", "#2563eb"]);
-        if (access.tp3) levels.push([setup.takeProfit3Price, isLong ? "AI BUY TP3" : "AI SELL TP3", "#2563eb"]);
-        if (access.tp4) levels.push([setup.takeProfit4Price, isLong ? "AI BUY TP4" : "AI SELL TP4", "#0ea5e9"]);
-
-        for (const [level, label, color] of levels) {
-          if (level == null || !Number.isFinite(level)) continue;
-          const y = series.priceToCoordinate(level);
-          if (y === null) continue;
-          const line = document.createElement("span");
-          line.textContent = `${label} ${formatPrice(setup.pair, level)}`;
-          line.style.position = "absolute";
-          line.style.right = "8px";
-          line.style.top = `${y}px`;
-          line.style.transform = "translateY(-50%)";
-          line.style.padding = "2px 5px";
-          line.style.borderRadius = "4px";
-          line.style.background = theme.dark ? "#0b1512e6" : "#ffffffe6";
-          line.style.border = `1px solid ${color}`;
-          line.style.color = color;
-          line.style.fontSize = "9px";
-          line.style.fontWeight = "800";
-          line.style.whiteSpace = "nowrap";
-          line.style.pointerEvents = "none";
-          host.appendChild(line);
-        }
-
-        drawFibExtension(setup, series, candles);
-
         if (access.fib) {
           const badge = document.createElement("div");
-          badge.textContent = isLong ? "▲ LONG" : "▼ SHORT";
+          badge.textContent = setup.direction === "long" ? "▲ LONG" : "▼ SHORT";
           badge.style.position = "absolute";
           badge.style.right = "8px";
           badge.style.top = "8px";
           badge.style.padding = "3px 8px";
           badge.style.borderRadius = "999px";
-          badge.style.background = isLong ? "rgba(16,185,129,0.18)" : "rgba(244,63,94,0.18)";
-          badge.style.border = `1px solid ${isLong ? "#10b981" : "#f43f5e"}`;
-          badge.style.color = isLong ? "#059669" : "#e11d48";
+          badge.style.background = setup.direction === "long" ? "rgba(16,185,129,0.18)" : "rgba(244,63,94,0.18)";
+          badge.style.border = `1px solid ${setup.direction === "long" ? "#10b981" : "#f43f5e"}`;
+          badge.style.color = setup.direction === "long" ? "#059669" : "#e11d48";
           badge.style.fontSize = "10px";
           badge.style.fontWeight = "800";
           badge.style.letterSpacing = "0.06em";
           badge.style.pointerEvents = "none";
+          badge.style.zIndex = "4";
           host.appendChild(badge);
         }
       }
@@ -543,7 +621,10 @@ export function LiveChart({
         }
       }
     }
-  }, [timeframe, access.tp2, access.tp3, access.tp4, access.fib, drawFibExtension]);
+
+    // Now draw the trade levels on top (after zones)
+    drawTradeLevels();
+  }, [timeframe, access.fib, access.tp2, access.tp3, access.tp4, drawTradeLevels]);
 
   const clearPriceLines = useCallback(() => {
     for (const entry of priceLinesRef.current) {
@@ -563,6 +644,7 @@ export function LiveChart({
     try { candleSeries?.setMarkers([]); } catch {}
     if (overlayRef.current) overlayRef.current.innerHTML = "";
     if (fibSvgRef.current) fibSvgRef.current.innerHTML = "";
+    if (setupSvgRef.current) setupSvgRef.current.innerHTML = "";
   }, [clearPriceLines]);
 
   const renderOverlays = useCallback(
@@ -1046,7 +1128,37 @@ export function LiveChart({
         }
         return;
       }
-      if (!data || data.status !== "signal") { setAnalyzeError("The analysis service returned an invalid response."); return; }
+      if (!data) {
+        setAnalyzeError("The analysis service returned an invalid response.");
+        return;
+      }
+      if (data.status === "neutral") {
+        setAnalyzeError(null);
+        activeSetupRef.current = [];
+        drawBoxes();
+        setAnalysis({
+          status: "neutral",
+          message: data.message,
+          analysis: data.analysis,
+          signal: null,
+          signals: [],
+          signalCount: 0,
+          smc: data.smc,
+          pair,
+          timeframe: tf,
+          shot,
+          executionId: undefined,
+          executionStatus: undefined,
+          executionQueued: false,
+          duplicate: false,
+          executions: [],
+        });
+        return;
+      }
+      if (data.status !== "signal") {
+        setAnalyzeError(data.message || "The analysis service returned an invalid response.");
+        return;
+      }
       showResult(data);
     } catch (e: any) {
       if (sequence !== analysisSequenceRef.current) return;
@@ -1241,17 +1353,20 @@ export function LiveChart({
                   ? `${signals.length} institutional limits analyzed · ${signals.map((signal) => signal.signalLabel).join(" + ")}`
                   : s?.orderTypeDescription || analysis.message || "No setup"}
               </p>
-              {s?.executionTimeframe && (
+              {s?.institutional?.entrySource && (
                 <p className="mt-1 text-[11px] font-semibold text-muted-foreground">
-                  {s.executionTimeframe} SMC + volume profile · {s.institutional?.pocEntry ? "POC" : "order-block"} limit · {s.analysisTimeframe || analysis.timeframe} chart
+                  Entry via <span className="uppercase text-primary">{s.institutional.entrySource}</span>
+                  {s.institutional.slSource && (
+                    <> · SL from <span className="uppercase text-rose-500">{s.institutional.slSource}</span></>
+                  )}
+                  {s.institutional.atrBuffer != null && Number.isFinite(s.institutional.atrBuffer) && (
+                    <> · ATR buffer {formatPrice(analysis.pair, s.institutional.atrBuffer)}</>
+                  )}
                 </p>
-              )}
-              {s?.institutional?.selection === "best-valid" && (
-                <p className="mt-1 text-[11px] font-semibold text-amber-600 dark:text-amber-400">Best-valid order-block fallback · partial confluence</p>
               )}
             </div>
             <div className={`rounded-full px-3 py-1 text-xs font-bold ${isLong ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" : isShort ? "bg-rose-500/15 text-rose-600 dark:text-rose-400" : "bg-muted text-muted-foreground"}`}>
-              {signals.length > 1 ? `${signals.length} LIMIT SETUPS` : s?.signalLabel || "SIGNAL"}
+              {signals.length > 1 ? `${signals.length} LIMIT SETUPS` : s?.signalLabel || (analysis.status === "neutral" ? "NO TRADE" : "SIGNAL")}
             </div>
             <button
               onClick={() => { activeSetupRef.current = []; setAnalysis(null); drawBoxes(); }}
@@ -1261,6 +1376,22 @@ export function LiveChart({
               <X className="h-4 w-4" />
             </button>
           </div>
+
+          {analysis.status === "neutral" && (
+            <div className="mb-3 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-sm">
+              <div className="mb-1 flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-amber-700 dark:text-amber-400">
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+                No trade
+              </div>
+              <p className="text-foreground">{analysis.message || "No valid institutional setup at this time."}</p>
+              {analysis.analysis && (
+                <details className="mt-2">
+                  <summary className="cursor-pointer text-xs font-semibold text-primary">Details</summary>
+                  <pre className="mt-1 whitespace-pre-wrap rounded-lg border border-border bg-card p-2 text-xs text-foreground">{analysis.analysis}</pre>
+                </details>
+              )}
+            </div>
+          )}
 
           {analysis.status === "signal" && signals.map((signal) => {
             const rows: Array<{ label: string; value: any; tone: string; suffix?: string }> = [
@@ -1304,6 +1435,13 @@ export function LiveChart({
                     {fvgTags && <span className="text-[10px] opacity-80">· {fvgTags}</span>}
                     <span className="ml-auto tabular-nums">{fvg.score}/100</span>
                   </div>
+                )}
+                {signal.notes && signal.notes.length > 0 && (
+                  <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
+                    {signal.notes.map((note: string, i: number) => (
+                      <li key={i} className="truncate" title={note}>· {note}</li>
+                    ))}
+                  </ul>
                 )}
               </div>
             );

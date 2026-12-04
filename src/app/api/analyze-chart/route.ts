@@ -73,7 +73,6 @@ export async function POST(request: Request) {
     const h1Overlays = computeOverlays(pair, h1Candles);
     const m5Overlays = computeOverlays(pair, m5Candles);
 
-    // Pick best H4 Supply/Demand zone aligned with D1 bias
     let bestH4Zone = null;
     const h4Zones: any[] = (h4Overlays as any).sdZones ?? (h4Overlays as any).zones ?? [];
     if (h4Zones.length > 0) {
@@ -82,19 +81,15 @@ export async function POST(request: Request) {
         d1Structure.trend === "bullish" ? "demand" :
         d1Structure.trend === "bearish" ? "supply" :
         null;
-
       const candidates = preferredType
         ? h4Zones.filter((z: any) => z.type === preferredType)
         : h4Zones;
-
       const chosenPool = candidates.length > 0 ? candidates : h4Zones;
-
       bestH4Zone = chosenPool
         .map((z: any) => ({ ...z, distance: Math.abs(currentPrice - (z.top + z.bottom) / 2) }))
         .sort((a: any, b: any) => a.distance - b.distance)[0];
     }
 
-    // ✅ Read h1 zones from whichever field name the overlays module uses
     const h1Zones: any[] =
       (h1Overlays as any).sdZones ??
       (h1Overlays as any).zones ??
@@ -121,7 +116,6 @@ export async function POST(request: Request) {
       time: m5Candles[m5Candles.length - 1].time,
     });
 
-    // ✅ Wrap builder call — if it throws, still return valid JSON to the UI
     let result;
     try {
       result = buildInstitutionalSignal({
@@ -160,7 +154,6 @@ export async function POST(request: Request) {
 
     const finalSetup = result.setup;
 
-    // Belt-and-suspenders: SL must be on the correct side of entry
     const atr = calcATR(m5Candles, 14);
     if (finalSetup.direction === "long") {
       if (finalSetup.stopLoss >= finalSetup.entry) finalSetup.stopLoss = finalSetup.entry - atr;
