@@ -7,6 +7,7 @@ import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
 import { detectMarketStructure, detectLiquiditySweeps } from "@/lib/market-structure";
 import { gateSignal, resolveTier } from "@/lib/subscription";
+import { isAdminEmail } from "@/lib/admin";
 import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
 import AnalysisEvent from "@/lib/models/analysis-event";
@@ -207,6 +208,18 @@ export async function POST(request: Request) {
         tierAtTime: userTier,
       });
     } catch {}
+
+    // ✅ FIX: Admin sessions bypass the tier gate so the admin panel always
+    // receives all four TPs, regardless of the admin user's stored DB tier.
+    // Regular users still go through gateSignal for their subscription gating.
+    const email = String((session as any)?.email ?? "");
+    const sessionIsAdmin =
+      (session as any)?.isAdmin === true ||
+      (email && isAdminEmail(email));
+
+    if (sessionIsAdmin) {
+      return NextResponse.json(payload);
+    }
 
     return NextResponse.json(gateSignal(payload, userTier));
   } catch (error: any) {
