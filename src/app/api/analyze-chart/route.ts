@@ -47,7 +47,7 @@ export async function POST(request: Request) {
       getCandlesWithSource(pair, "1D", 100),
       getCandlesWithSource(pair, "4H", 100),
       getCandlesWithSource(pair, "1H", 150),
-      getCandlesWithSource(pair, "5m", 200)
+      getCandlesWithSource(pair, "5m", 200),
     ]);
 
     const d1Candles = getClosedCandles(d1Data.candles, "1D");
@@ -59,40 +59,36 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Insufficient data across timeframes" }, { status: 409 });
     }
 
+    // Structure & overlays per timeframe
     const d1Structure = detectMarketStructure(d1Candles);
+    const h1Structure = detectMarketStructure(h1Candles);   // ✅ FIX: was missing
     const h4Overlays = computeOverlays(pair, h4Candles);
     const h1Overlays = computeOverlays(pair, h1Candles);
     const m5Overlays = computeOverlays(pair, m5Candles);
 
-       // Pick the best H4 Supply/Demand zone (closest + aligned with D1 bias)
+    // Pick best H4 Supply/Demand zone aligned with D1 bias
     let bestH4Zone = null;
     if (h4Overlays.sdZones?.length > 0) {
       const currentPrice = m5Candles[m5Candles.length - 1].close;
-      const preferredType = d1Structure.trend === "bullish" ? "demand" : 
-                            d1Structure.trend === "bearish" ? "supply" : null;
-
-      const candidates = preferredType 
+      const preferredType = d1Structure.trend === "bullish" ? "demand"
+                          : d1Structure.trend === "bearish" ? "supply"
+                          : null;
+      const candidates = preferredType
         ? h4Overlays.sdZones.filter((z: any) => z.type === preferredType)
         : h4Overlays.sdZones;
 
       if (candidates.length > 0) {
         bestH4Zone = candidates
-          .map((z: any) => ({
-            ...z,
-            distance: Math.abs(currentPrice - (z.top + z.bottom) / 2)
-          }))
+          .map((z: any) => ({ ...z, distance: Math.abs(currentPrice - (z.top + z.bottom) / 2) }))
           .sort((a: any, b: any) => a.distance - b.distance)[0];
       } else {
-        // fallback to closest zone of any type
         bestH4Zone = h4Overlays.sdZones
-          .map((z: any) => ({
-            ...z,
-            distance: Math.abs(currentPrice - (z.top + z.bottom) / 2)
-          }))
+          .map((z: any) => ({ ...z, distance: Math.abs(currentPrice - (z.top + z.bottom) / 2) }))
           .sort((a: any, b: any) => a.distance - b.distance)[0];
       }
     }
 
+    // ✅ FIX: build a COMPLETE MTFContext — includes h1Structure and h1Zones
     const mtf: MTFContext = {
       d1Trend: d1Structure.trend,
       h4Zone: bestH4Zone,
@@ -100,15 +96,17 @@ export async function POST(request: Request) {
       h1Poc: h1Overlays.volumeProfile?.poc || null,
       m5Structure: m5Overlays.structure,
       m5Sweeps: detectLiquiditySweeps(m5Candles),
-      m5Fvgs: m5Overlays.fvgs
+      m5Fvgs: m5Overlays.fvgs,
+      h1Structure,                                    // ✅ ADDED
+      h1Zones: h1Overlays.sdZones,                    // ✅ ADDED
     };
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
-    const verifiedPrice = await getVerifiedPrice(pair, { 
-      price: currentPrice, 
-      source: m5Data.source, 
-      timeframe, 
-      time: m5Candles[m5Candles.length - 1].time 
+    const verifiedPrice = await getVerifiedPrice(pair, {
+      price: currentPrice,
+      source: m5Data.source,
+      timeframe,
+      time: m5Candles[m5Candles.length - 1].time,
     });
 
     const result = buildInstitutionalSignal({
@@ -118,88 +116,60 @@ export async function POST(request: Request) {
       overlays: m5Overlays,
       verifiedPrice,
       currentPrice,
-      mtf
+      mtf,
     });
 
     let finalSetup = result.setup;
-    
+
+    // If signal builder returned nothing, respond neutral — do NOT fabricate a stop order
     if (!finalSetup) {
       const d1Bias = mtf.d1Trend;
-      
-      if (d1Bias === "neutral") {
-        return NextResponse.json({ 
-          status: "neutral", 
-          message: "D1 trend is neutral. Waiting for clear direction.", 
+      return NextResponse.json(
+        {
+          status: "neutral",
+          message: result.reason || "No valid institutional setup at this time.",
           mtf,
           signal: {
-            direction: "long", orderType: "limit", orderTypeDescription: "Wait", signalLabel: "WAIT",
-            entryPrice: currentPrice, stopLossPrice: currentPrice * 0.99, takeProfit1Price: currentPrice * 1.01,
-            takeProfit2Price: currentPrice * 1.02, takeProfit3Price: currentPrice * 1.03, takeProfit4Price: currentPrice * 1.04,
-            riskPips: 0, confidence: "MEDIUM", confidenceScore: 50, notes: ["D1 trend neutral. Wait."],
-            institutional: null, fvgSignal: null, fibonacci: null,
-          }
-        }, { status: 200 });
-      }
-
-      finalSetup = {
-        pair, timeframe: "5m" as AnalysisTimeframe, timestamp: m5Candles[m5Candles.length - 1].time,
-        direction: d1Bias === "bullish" ? "long" : "short", orderType: "stop", 
-        signalLabel: d1Bias === "bullish" ? "BUY STOP" : "SELL STOP",
-        entry: currentPrice, 
-        stopLoss: d1Bias === "bullish" ? currentPrice - (currentPrice * 0.005) : currentPrice + (currentPrice * 0.005),
-        takeProfit1: d1Bias === "bullish" ? currentPrice + (currentPrice * 0.01) : currentPrice - (currentPrice * 0.01),
-        takeProfit2: d1Bias === "bullish" ? currentPrice + (currentPrice * 0.015) : currentPrice - (currentPrice * 0.015),
-        takeProfit3: d1Bias === "bullish" ? currentPrice + (currentPrice * 0.02) : currentPrice - (currentPrice * 0.02),
-        takeProfit4: d1Bias === "bullish" ? currentPrice + (currentPrice * 0.03) : currentPrice - (currentPrice * 0.03),
-        riskPips: 0, rewardPips: [1, 1.5, 2, 3], riskReward: ["1:1", "1:1.5", "1:2", "1:3"],
-        zone: { type: d1Bias === "bullish" ? "demand" : "supply", top: currentPrice, bottom: currentPrice, strength: 50, distanceToPrice: 0, formedAt: 0, source: "order-block", invalidation: "close-beyond-zone" },
-        entryCandle: { type: "institutional", direction: d1Bias === "bullish" ? "bullish" : "bearish", probability: 50, reason: "Stop entry at HTF bias" },
-        confluences: { roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false, orderBlockNear: false, fvgNear: false, structureAligned: true, premiumDiscountAligned: false, liquiditySweepAligned: true, volumeProfileAligned: true, session: "LONDON", sessionFavorable: true },
-        volumeProfile: m5Overlays.volumeProfile, fvgSignal: null, confidence: "MEDIUM", score: 60,
-        setupId: `stop-${Date.now()}`, riskTimeframe: "5m" as AnalysisTimeframe, riskBasis: "ATR Stop",
-        notes: [`HTF Bias: ${d1Bias}`, "M5 setup not ready. Placing Stop Order near market."],
-        fibonacci: null, confirmation: { status: "partial", scoreAdjustment: 0, supporting: 1, opposing: 0, unavailable: 1, checks: [], notes: [] },
-        institutional: null as any, priceVerification: verifiedPrice
-      };
+            direction: "long",
+            orderType: "limit",
+            orderTypeDescription: "Wait",
+            signalLabel: "WAIT",
+            entryPrice: currentPrice,
+            stopLossPrice: currentPrice,
+            takeProfit1Price: currentPrice,
+            takeProfit2Price: currentPrice,
+            takeProfit3Price: currentPrice,
+            takeProfit4Price: currentPrice,
+            riskPips: 0,
+            confidence: "MEDIUM",
+            confidenceScore: 50,
+            notes: [result.reason || "No valid setup.", `D1 Bias: ${d1Bias.toUpperCase()}`],
+            institutional: null,
+            fvgSignal: null,
+            fibonacci: null,
+          },
+        },
+        { status: 200 }
+      );
     }
 
-    // 🚨 STRICT PRICE VALIDATION (THE REAL FIX) 🚨
-    const isLong = finalSetup.direction === "long";
-    const isShort = finalSetup.direction === "short";
-    const orderType = finalSetup.orderType;
-    const atr = calcATR(m5Candles, 14);
-    const safetyBuffer = Math.max(atr * 0.2, currentPrice * 0.0002);
+    // ✅ REMOVED the "STRICT PRICE VALIDATION" block — it was overwriting the ATR-buffered SL
+    //    produced by buildInstitutionalSignal. Signal.ts already guarantees valid entry/SL/TP
+    //    relative to currentPrice, so no post-hoc overwrite is needed.
 
-    // 1. BUY LIMIT: Must be below current price
-    if (isLong && orderType === "limit" && finalSetup.entry >= currentPrice) {
-        finalSetup.entry = currentPrice - safetyBuffer;
-    }
-    // 2. SELL LIMIT: Must be above current price
-    if (isShort && orderType === "limit" && finalSetup.entry <= currentPrice) {
-        finalSetup.entry = currentPrice + safetyBuffer;
-    }
-    // 3. BUY STOP: Must be above current price
-    if (isLong && orderType === "stop" && finalSetup.entry <= currentPrice) {
-        finalSetup.entry = currentPrice + safetyBuffer;
-    }
-    // 4. SELL STOP: Must be below current price
-    if (isShort && orderType === "stop" && finalSetup.entry >= currentPrice) {
-        finalSetup.entry = currentPrice - safetyBuffer;
-    }
-    // 5. MARKET: No price constraint (executes at current price)
-
-    // Final sanity: If entry flipped, recalculate SL/TP to maintain direction
-    if (isLong) {
-        if (finalSetup.stopLoss >= finalSetup.entry) finalSetup.stopLoss = finalSetup.entry - (Math.abs(finalSetup.takeProfit1 - finalSetup.entry) || atr);
-        if (finalSetup.takeProfit1 <= finalSetup.entry) finalSetup.takeProfit1 = finalSetup.entry + (Math.abs(finalSetup.entry - finalSetup.stopLoss) || atr * 2);
+    // Safety net: guarantee SL is on the correct side of entry (signal.ts already does this,
+    // but belt-and-suspenders in case a synthetic fallback slipped through).
+    if (finalSetup.direction === "long") {
+      if (finalSetup.stopLoss >= finalSetup.entry) finalSetup.stopLoss = finalSetup.entry - calcATR(m5Candles, 14);
+      if (finalSetup.takeProfit1 <= finalSetup.entry) finalSetup.takeProfit1 = finalSetup.entry + calcATR(m5Candles, 14) * 2;
     } else {
-        if (finalSetup.stopLoss <= finalSetup.entry) finalSetup.stopLoss = finalSetup.entry + (Math.abs(finalSetup.entry - finalSetup.takeProfit1) || atr);
-        if (finalSetup.takeProfit1 >= finalSetup.entry) finalSetup.takeProfit1 = finalSetup.entry - (Math.abs(finalSetup.stopLoss - finalSetup.entry) || atr * 2);
+      if (finalSetup.stopLoss <= finalSetup.entry) finalSetup.stopLoss = finalSetup.entry + calcATR(m5Candles, 14);
+      if (finalSetup.takeProfit1 >= finalSetup.entry) finalSetup.takeProfit1 = finalSetup.entry - calcATR(m5Candles, 14) * 2;
     }
 
     const payload = {
       status: "signal",
-      analysis: `MTF Signal: ${finalSetup.signalLabel}\nD1: ${mtf.d1Trend.toUpperCase()}\nEntry: ${finalSetup.entry}\nSL: ${finalSetup.stopLoss}`,
+      analysis: `MTF Signal: ${finalSetup.signalLabel}\nD1: ${mtf.d1Trend.toUpperCase()}\nEntry: ${finalSetup.entry}\nSL: ${finalSetup.stopLoss}\nSL Source: ${finalSetup.institutional?.slSource ?? "n/a"}`,
       mtf,
       signal: {
         direction: finalSetup.direction,
@@ -219,14 +189,16 @@ export async function POST(request: Request) {
         institutional: finalSetup.institutional,
         fvgSignal: finalSetup.fvgSignal,
         fibonacci: finalSetup.fibonacci,
-      }
+      },
     };
 
     try {
       await AnalysisEvent.create({
         userEmail: String((session as any)?.email ?? "unknown"),
         userName: String((session as any)?.name ?? ""),
-        pair, timeframe, direction: finalSetup.direction, tierAtTime: userTier,
+        pair, timeframe,
+        direction: finalSetup.direction,
+        tierAtTime: userTier,
       });
     } catch {}
 
