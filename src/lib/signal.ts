@@ -175,8 +175,8 @@ export interface MTFContext {
   m5Structure: MarketStructure;
   m5Sweeps: LiquiditySweep[];
   m5Fvgs: SMCFVG[];
-  h1Structure: MarketStructure;
-  h1Zones: SupplyDemandZone[];
+  h1Structure?: MarketStructure; // ✅ optional so old callers don't break
+  h1Zones?: SupplyDemandZone[];  // ✅ optional so old callers don't break
 }
 
 export interface InstitutionalSignalInput {
@@ -237,9 +237,8 @@ function calcATR(candles: Candle[], period = 14): number {
 }
 
 /**
- * ATR-based buffer that scales automatically for any pair (FX, JPY pairs, gold, indices, crypto).
- * Uses ATR (price units) as primary measure, with a pip floor of 2 pips for micro-vol pairs,
- * and a 1.0 ATR cap. No hardcoded pip counts — works identically on all instruments.
+ * Pair-agnostic ATR buffer. 0.5 ATR primary; min 2 pips floor; max 1.0 ATR cap.
+ * Works identically on FX, JPY, gold, indices, crypto — no hardcoded pips.
  */
 function atrBuffer(candles: Candle[], pair: string, atrMultiplier = 0.5, minPips = 2): number {
   const atr = calcATR(candles, 14);
@@ -298,11 +297,6 @@ function fibExtensionTp4(anchors: FibonacciAnchors | null, fallback: number): nu
   return anchors.direction === "long" ? anchors.retracement + anchors.range * ratio : anchors.retracement - anchors.range * ratio;
 }
 
-/**
- * Detects institutional order blocks and marks whether each is still unmitigated.
- * Mitigated = price has traded back into the base candle range since displacement.
- * Only fresh (unmitigated) blocks are considered tradeable.
- */
 function detectInstitutionalOrderBlocks(candles: Candle[], strict: boolean): InstitutionalOrderBlock[] {
   if (candles.length < 30) return [];
   const avgRange = averageRange(candles, 30);
@@ -341,13 +335,10 @@ function detectInstitutionalOrderBlocks(candles: Candle[], strict: boolean): Ins
     if (!strict && sweep && i - sweep.index > 20) continue;
     const priorStructure = detectMarketStructure(priorCandles);
     const eventType: StructureEvent["type"] = bullish ? priorStructure.trend === "bullish" ? "BOS" : "CHoCH" : priorStructure.trend === "bearish" ? "BOS" : "CHoCH";
-
-    // UNMITIGATED CHECK
     const later = candles.slice(i + 1);
     const mitigated = bullish
       ? later.some((candle) => candle.low <= top)
       : later.some((candle) => candle.high >= bottom);
-
     blocks.push({
       type: bullish ? "bullish" : "bearish",
       top, bottom,
@@ -373,17 +364,15 @@ function volumeProfileAligned(direction: SignalDirection, zone: Pick<SupplyDeman
 }
 
 /**
- * Entry placement for unmitigated order blocks.
- * - Long: 15% below the top of the bullish OB (POC can pull it up to 40% max, never the far edge).
- * - Short: 15% above the bottom of the bearish OB (POC can pull down to 40% max).
- * Distance gates: min 0.1 ATR, max 5 ATR (tightened from 8 to keep entries near price).
+ * Entry placement for unmitigated OBs:
+ * - Long: 15% below top (POC can pull up to 40% max into the block).
+ * - Short: 15% above bottom (POC can pull up to 40% max).
+ * Distance gates: min 0.1 ATR, max 5 ATR.
  */
 function resolveEntry(direction: SignalDirection, block: InstitutionalOrderBlock, profile: VolumeProfile | null, atr: number, currentPrice: number, pair: string): { entry: number; pocEntry: boolean } | null {
   const height = block.top - block.bottom;
   const zoneEntry = direction === "long" ? block.top - height * 0.15 : block.bottom + height * 0.15;
   const pocInside = profile != null && profile.poc >= block.bottom && profile.poc <= block.top;
-
-  // FIX 1: POC can only pull entry 40% into the OB, never the far edge.
   const pocBounded = pocInside
     ? (direction === "long"
         ? Math.max(profile!.poc, block.top - height * 0.40)
@@ -393,7 +382,6 @@ function resolveEntry(direction: SignalDirection, block: InstitutionalOrderBlock
 
   const distance = Math.abs(currentPrice - entry);
   if (distance < Math.max(atr * 0.1, pipSize(pair) * 3)) return null;
-  // FIX 3: tighten max OB distance from 8 ATR to 5 ATR
   if (distance > atr * 5) return null;
   if (direction === "long" && entry >= currentPrice) return null;
   if (direction === "short" && entry <= currentPrice) return null;
@@ -408,11 +396,6 @@ function applyEntryBuffer(direction: SignalDirection, entry: number, currentPric
   const buffered = entry - buffer; return buffered <= currentPrice ? currentPrice + Math.max(atr * 0.05, buffer * 0.1) : buffered;
 }
 
-/**
- * SL behind structure with meaningful ATR buffer that auto-scales across pairs.
- * Priority: nearest liquidity > OB edge > FVG edge > pure ATR.
- * Safety floor: minimum 1.0 ATR from entry.
- */
 function buildStructuralStop(pair: string, direction: SignalDirection, entry: number, block: InstitutionalOrderBlock, candles: Candle[], overlays: Overlays): StructuralStop | null {
   const atr = calcATR(candles, 14);
   if (atr <= 0) return null;
@@ -528,18 +511,35 @@ function buildStructuralTps(pair: string, direction: SignalDirection, entry: num
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const notes: string[] = [];
-  if (!Number.isFinite(input.currentPrice) || input.currentPrice <= 0) return { setup: null, setups: [], reason: "Invalid price", notes };
+  if (!Number.isFinite(input.currentPrice) || input.currentPrice <= 0) {
+    return { setup: null, setups: [], reason: "Invalid price", notes };
+  }
 
   const { mtf } = input;
   const atr = calcATR(input.candles, 14);
 
-  if (mtf.h1Structure.trend === "neutral") return { setup: null, setups: [], reason: "H1 trend is neutral. Waiting for clear direction.", notes };
+  // ✅ DEFENSIVE: if MTF was not fully populated, fall back to computing structure from M5 candles
+  const h1StructureSafe: MarketStructure =
+    mtf.h1Structure ?? detectMarketStructure(input.candles);
+  const h1ZonesSafe: SupplyDemandZone[] =
+    mtf.h1Zones ?? (input.overlays as any).sdZones ?? [];
 
-  const isH1Bullish = mtf.h1Structure.trend === "bullish";
+  if (h1StructureSafe.trend === "neutral") {
+    return { setup: null, setups: [], reason: "H1 trend is neutral. Waiting for clear direction.", notes };
+  }
+
+  const isH1Bullish = h1StructureSafe.trend === "bullish";
   const targetDirection: SignalDirection = isH1Bullish ? "long" : "short";
-  const activeH1Zone = mtf.h1Zones.find(z => targetDirection === "long" ? z.type === "demand" : z.type === "supply");
+  const activeH1Zone = h1ZonesSafe.find(z => targetDirection === "long" ? z.type === "demand" : z.type === "supply");
 
-  if (!activeH1Zone) return { setup: null, setups: [], reason: `No valid H1 ${targetDirection === "long" ? "Demand" : "Supply"} zone found.`, notes };
+  if (!activeH1Zone) {
+    return {
+      setup: null,
+      setups: [],
+      reason: `No valid H1 ${targetDirection === "long" ? "Demand" : "Supply"} zone found.`,
+      notes,
+    };
+  }
 
   const strictBlocks = detectInstitutionalOrderBlocks(input.candles, true);
   const fallbackBlocks = detectInstitutionalOrderBlocks(input.candles, false);
@@ -549,7 +549,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     for (const block of blocks) {
       const direction: SignalDirection = block.type === "bullish" ? "long" : "short";
       if (direction !== targetDirection) continue;
-      if (block.mitigated) continue;  // only unmitigated
+      if (block.mitigated) continue;
       const resolved = resolveEntry(direction, block, input.overlays.volumeProfile, atr, input.currentPrice, input.pair);
       if (!resolved) continue;
       const bufferedEntry = applyEntryBuffer(direction, resolved.entry, input.currentPrice, atr);
@@ -557,7 +557,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       if (!stop) continue;
       const fvgRetest = findFvgRetest(direction, input.candles, input.overlays.fvgs, block, input.currentPrice);
       if (requireConfluence) { if (!fvgRetest || fvgRetest.score < 40) continue; }
-      collected.push({ block, direction, entry: bufferedEntry, stop, supplyDemand: null, premiumDiscountAligned: false, volumeProfileAligned: true, structureAligned: true, pocEntry: resolved.pocEntry, fvgRetest, score: selection === "institutional" ? 80 : 60, selection });
+      collected.push({
+        block, direction, entry: bufferedEntry, stop,
+        supplyDemand: null, premiumDiscountAligned: false,
+        volumeProfileAligned: true, structureAligned: true,
+        pocEntry: resolved.pocEntry, fvgRetest,
+        score: selection === "institutional" ? 80 : 60, selection,
+      });
     }
     return collected;
   };
@@ -567,17 +573,26 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   let selected = strictCandidates[0] || fallbackCandidates[0];
 
   if (!selected) {
-    // FIX 2: distance-cap the H1 zone fallback at 4 ATR — reject stale zones.
+    // H1 zone fallback with distance cap
     const zoneEntry = targetDirection === "long"
       ? activeH1Zone.top - (atr * 0.1)
       : activeH1Zone.bottom + (atr * 0.1);
 
-    if (targetDirection === "long" && zoneEntry >= input.currentPrice) return { setup: null, setups: [], reason: "H1 Demand zone is above current price.", notes };
-    if (targetDirection === "short" && zoneEntry <= input.currentPrice) return { setup: null, setups: [], reason: "H1 Supply zone is below current price.", notes };
+    if (targetDirection === "long" && zoneEntry >= input.currentPrice) {
+      return { setup: null, setups: [], reason: "H1 Demand zone is above current price.", notes };
+    }
+    if (targetDirection === "short" && zoneEntry <= input.currentPrice) {
+      return { setup: null, setups: [], reason: "H1 Supply zone is below current price.", notes };
+    }
 
     const zoneDistance = Math.abs(input.currentPrice - zoneEntry);
-    if (zoneDistance > atr * 4)
-      return { setup: null, setups: [], reason: `H1 zone too far (${zoneDistance.toFixed(5)} > ${(atr * 4).toFixed(5)} = 4×ATR). Waiting for price to approach.`, notes };
+    if (zoneDistance > atr * 4) {
+      return {
+        setup: null, setups: [],
+        reason: `H1 zone too far (${zoneDistance.toFixed(5)} > ${(atr * 4).toFixed(5)} = 4×ATR). Waiting for price to approach.`,
+        notes,
+      };
+    }
 
     const buffer = atrBuffer(input.candles, input.pair, 0.5, 2);
     const sl = targetDirection === "long" ? activeH1Zone.bottom - buffer : activeH1Zone.top + buffer;
@@ -594,18 +609,46 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     const finalStopLoss = stop ? stop.stopLoss : sl;
     const structuralTps = buildStructuralTps(input.pair, targetDirection, zoneEntry, finalStopLoss, syntheticBlock, input.overlays);
 
-    return { setup: {
-        pair: input.pair, timeframe: input.timeframe, timestamp: input.candles.at(-1)!.time, direction: targetDirection, orderType: "limit", signalLabel: targetDirection === "long" ? "BUY LIMIT" : "SELL LIMIT",
-        entry: zoneEntry, stopLoss: finalStopLoss, takeProfit1: structuralTps.tps[0], takeProfit2: structuralTps.tps[1], takeProfit3: structuralTps.tps[2], takeProfit4: structuralTps.tps[0] + (structuralTps.tps[0] - zoneEntry),
-        riskPips: Math.round(Math.abs(zoneEntry - finalStopLoss) / pipSize(input.pair)), rewardPips: [1, 1.5, 2, 3], riskReward: ["1:1", "1:1.5", "1:2", "1:3"],
+    return {
+      setup: {
+        pair: input.pair, timeframe: input.timeframe, timestamp: input.candles.at(-1)!.time,
+        direction: targetDirection, orderType: "limit",
+        signalLabel: targetDirection === "long" ? "BUY LIMIT" : "SELL LIMIT",
+        entry: zoneEntry, stopLoss: finalStopLoss,
+        takeProfit1: structuralTps.tps[0], takeProfit2: structuralTps.tps[1],
+        takeProfit3: structuralTps.tps[2],
+        takeProfit4: structuralTps.tps[0] + (structuralTps.tps[0] - zoneEntry),
+        riskPips: Math.round(Math.abs(zoneEntry - finalStopLoss) / pipSize(input.pair)),
+        rewardPips: [1, 1.5, 2, 3], riskReward: ["1:1", "1:1.5", "1:2", "1:3"],
         zone: { type: activeH1Zone.type, top: activeH1Zone.top, bottom: activeH1Zone.bottom, strength: 80, distanceToPrice: Math.abs(zoneEntry - input.currentPrice), formedAt: 0, source: "order-block", invalidation: "close-beyond-zone" },
         entryCandle: { type: "institutional", direction: targetDirection === "long" ? "bullish" : "bearish", probability: 80, reason: "H1 Institutional Zone Edge" },
         confluences: { roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false, orderBlockNear: true, fvgNear: false, structureAligned: true, premiumDiscountAligned: false, liquiditySweepAligned: false, volumeProfileAligned: true, session: getSession().name, sessionFavorable: true },
-        volumeProfile: input.overlays.volumeProfile, fvgSignal: null, confidence: "MEDIUM", score: 75, setupId: `h1-limit-${Date.now()}`, riskTimeframe: input.timeframe, riskBasis: "H1 Zone Edge",
-        notes: [`H1 Bias: ${targetDirection.toUpperCase()}`, `Placing limit inside H1 zone: ${zoneEntry}`, `ATR buffer on SL: ${buffer}`, `Zone distance: ${zoneDistance.toFixed(5)} (≤ 4×ATR)`], fibonacci: null, confirmation: { status: "strong", scoreAdjustment: 0, supporting: 2, opposing: 0, unavailable: 0, checks: [], notes: [] },
-        institutional: { analysisTimeframe: "1H", setupTimeframe: "1H", entryTimeframe: "5m", liquidityTimeframe: "1H", selection: "best-valid", missedGates: [], structure: mtf.h1Structure, premiumDiscount: null, supplyDemand: activeH1Zone, orderBlock: syntheticBlock, volumeProfile: input.overlays.volumeProfile, pocEntry: false, liquidityLevel: finalStopLoss, atrBuffer: buffer, fib: null, fvgRetest: null, slSource: "orderblock", tpSources: structuralTps.sources, gates: { institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false, liquiditySweep: false, freshUnmitigated: true, structureAligned: true, premiumDiscount: true, volumeProfile: true, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true } },
-        priceVerification: input.verifiedPrice
-      }, setups: [], reason: "H1 limit order placed at zone edge.", notes: [] };
+        volumeProfile: input.overlays.volumeProfile, fvgSignal: null,
+        confidence: "MEDIUM", score: 75, setupId: `h1-limit-${Date.now()}`,
+        riskTimeframe: input.timeframe, riskBasis: "H1 Zone Edge",
+        notes: [
+          `H1 Bias: ${targetDirection.toUpperCase()}`,
+          `Placing limit inside H1 zone: ${zoneEntry}`,
+          `ATR buffer on SL: ${buffer}`,
+          `Zone distance: ${zoneDistance.toFixed(5)} (≤ 4×ATR)`,
+        ],
+        fibonacci: null,
+        confirmation: { status: "strong", scoreAdjustment: 0, supporting: 2, opposing: 0, unavailable: 0, checks: [], notes: [] },
+        institutional: {
+          analysisTimeframe: "1H", setupTimeframe: "1H", entryTimeframe: "5m", liquidityTimeframe: "1H",
+          selection: "best-valid", missedGates: [], structure: h1StructureSafe,
+          premiumDiscount: null, supplyDemand: activeH1Zone, orderBlock: syntheticBlock,
+          volumeProfile: input.overlays.volumeProfile, pocEntry: false,
+          liquidityLevel: finalStopLoss, atrBuffer: buffer, fib: null, fvgRetest: null,
+          slSource: "orderblock", tpSources: structuralTps.sources,
+          gates: { institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false, liquiditySweep: false, freshUnmitigated: true, structureAligned: true, premiumDiscount: true, volumeProfile: true, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true },
+        },
+        priceVerification: input.verifiedPrice,
+      },
+      setups: [],
+      reason: "H1 limit order placed at zone edge.",
+      notes: [],
+    };
   }
 
   const direction = selected.direction;
@@ -618,16 +661,41 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const unit = pipSize(input.pair);
   const riskPips = Math.round(Math.abs(entry - stopLoss) / unit);
 
-  return { setup: {
-    pair: input.pair, timeframe: input.timeframe, timestamp: input.candles.at(-1)!.time, direction, orderType: "limit", signalLabel: direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
-    entry, stopLoss, takeProfit1: tp1, takeProfit2: tp2, takeProfit3: tp3, takeProfit4: tp4, riskPips, rewardPips: [1,1.5,2,3], riskReward: ["1:1", "1:1.5", "1:2", "1:3"],
-    zone: { type: direction === "long" ? "demand" : "supply", top: selected.block.top, bottom: selected.block.bottom, strength: selected.score, distanceToPrice: Math.abs(input.currentPrice - entry), formedAt: selected.block.formedAt, source: "order-block", invalidation: "close-beyond-zone" },
-    entryCandle: { type: "institutional", direction: direction === "long" ? "bullish" : "bearish", probability: selected.score, reason: "Unmitigated Institutional OB Entry" },
-    confluences: { roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false, orderBlockNear: true, fvgNear: true, structureAligned: true, premiumDiscountAligned: true, liquiditySweepAligned: true, volumeProfileAligned: true, session: getSession().name, sessionFavorable: true },
-    volumeProfile: input.overlays.volumeProfile, fvgSignal: selected.fvgRetest, confidence: "HIGH", score: selected.score, setupId: `mtf-${Date.now()}`, riskTimeframe: input.timeframe, riskBasis: "Structural SL (ATR buffered)",
-    notes: [`H1 Bias: ${targetDirection.toUpperCase()}`, `Unmitigated OB entry: ${entry}`, `SL from ${selected.stop.source} at ${selected.stop.level} (buffer ${selected.stop.buffer})`, `Entry distance: ${Math.abs(input.currentPrice - entry).toFixed(5)} (≤ 5×ATR)`], fibonacci: fib,
-    confirmation: { status: "strong", scoreAdjustment: 0, supporting: 2, opposing: 0, unavailable: 0, checks: [], notes: [] },
-    institutional: { analysisTimeframe: "1H", setupTimeframe: "1H", entryTimeframe: "5m", liquidityTimeframe: "1H", selection: "institutional", missedGates: [], structure: mtf.h1Structure, premiumDiscount: null, supplyDemand: activeH1Zone, orderBlock: selected.block, volumeProfile: input.overlays.volumeProfile, pocEntry: selected.pocEntry, liquidityLevel: selected.stop.level, atrBuffer: selected.stop.buffer, fib, fvgRetest: selected.fvgRetest, slSource: selected.stop.source, tpSources: structuralTps.sources, gates: { institutionalOrderBlock: true, displacement: true, fvgOverlap: true, fvgRetest: true, liquiditySweep: true, freshUnmitigated: true, structureAligned: true, premiumDiscount: true, volumeProfile: true, pocAligned: true, selectedTfLiquidityStop: true, limitStillReachable: true } },
-    priceVerification: input.verifiedPrice
-  }, setups: [], reason: "Valid unmitigated OB entry found.", notes: [] };
+  return {
+    setup: {
+      pair: input.pair, timeframe: input.timeframe, timestamp: input.candles.at(-1)!.time,
+      direction, orderType: "limit",
+      signalLabel: direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
+      entry, stopLoss, takeProfit1: tp1, takeProfit2: tp2, takeProfit3: tp3, takeProfit4: tp4,
+      riskPips, rewardPips: [1, 1.5, 2, 3], riskReward: ["1:1", "1:1.5", "1:2", "1:3"],
+      zone: { type: direction === "long" ? "demand" : "supply", top: selected.block.top, bottom: selected.block.bottom, strength: selected.score, distanceToPrice: Math.abs(input.currentPrice - entry), formedAt: selected.block.formedAt, source: "order-block", invalidation: "close-beyond-zone" },
+      entryCandle: { type: "institutional", direction: direction === "long" ? "bullish" : "bearish", probability: selected.score, reason: "Unmitigated Institutional OB Entry" },
+      confluences: { roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false, orderBlockNear: true, fvgNear: true, structureAligned: true, premiumDiscountAligned: true, liquiditySweepAligned: true, volumeProfileAligned: true, session: getSession().name, sessionFavorable: true },
+      volumeProfile: input.overlays.volumeProfile, fvgSignal: selected.fvgRetest,
+      confidence: "HIGH", score: selected.score, setupId: `mtf-${Date.now()}`,
+      riskTimeframe: input.timeframe, riskBasis: "Structural SL (ATR buffered)",
+      notes: [
+        `H1 Bias: ${targetDirection.toUpperCase()}`,
+        `Unmitigated OB entry: ${entry}`,
+        `SL from ${selected.stop.source} at ${selected.stop.level} (buffer ${selected.stop.buffer})`,
+        `Entry distance: ${Math.abs(input.currentPrice - entry).toFixed(5)} (≤ 5×ATR)`,
+      ],
+      fibonacci: fib,
+      confirmation: { status: "strong", scoreAdjustment: 0, supporting: 2, opposing: 0, unavailable: 0, checks: [], notes: [] },
+      institutional: {
+        analysisTimeframe: "1H", setupTimeframe: "1H", entryTimeframe: "5m", liquidityTimeframe: "1H",
+        selection: "institutional", missedGates: [], structure: h1StructureSafe,
+        premiumDiscount: null, supplyDemand: activeH1Zone, orderBlock: selected.block,
+        volumeProfile: input.overlays.volumeProfile, pocEntry: selected.pocEntry,
+        liquidityLevel: selected.stop.level, atrBuffer: selected.stop.buffer,
+        fib, fvgRetest: selected.fvgRetest,
+        slSource: selected.stop.source, tpSources: structuralTps.sources,
+        gates: { institutionalOrderBlock: true, displacement: true, fvgOverlap: true, fvgRetest: true, liquiditySweep: true, freshUnmitigated: true, structureAligned: true, premiumDiscount: true, volumeProfile: true, pocAligned: true, selectedTfLiquidityStop: true, limitStillReachable: true },
+      },
+      priceVerification: input.verifiedPrice,
+    },
+    setups: [],
+    reason: "Valid unmitigated OB entry found.",
+    notes: [],
+  };
 }
