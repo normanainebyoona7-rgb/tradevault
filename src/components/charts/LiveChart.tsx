@@ -106,7 +106,13 @@ interface ChartSetup {
   takeProfit4Price?: number | null;
   fibonacci?: FibonacciAnchors | null;
   fvgSignal?: FvgSignal | null;
-  institutional?: { slSource?: string; entrySource?: string; atrBuffer?: number; liquidityLevel?: number } | null;
+  institutional?: {
+    slSource?: string;
+    entrySource?: string;
+    directionSource?: string;
+    atrBuffer?: number;
+    liquidityLevel?: number;
+  } | null;
   notes?: string[];
 }
 
@@ -126,12 +132,6 @@ interface AnalysisResult {
   executionQueued?: boolean;
   duplicate?: boolean;
   executions?: any[];
-}
-
-function tpsForRole(role: ViewerRole): { tp2: boolean; tp3: boolean; tp4: boolean; fib: boolean } {
-  if (role === "admin" || role === "vvip") return { tp2: true, tp3: true, tp4: true, fib: true };
-  if (role === "vip") return { tp2: true, tp3: false, tp4: false, fib: false };
-  return { tp2: false, tp3: false, tp4: false, fib: false };
 }
 
 function fvgBadgeClass(score: number): string {
@@ -163,7 +163,6 @@ export function LiveChart({
   const rsiContainerRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const fibSvgRef = useRef<SVGSVGElement>(null);
-  const setupSvgRef = useRef<SVGSVGElement>(null);
   const analysisControllerRef = useRef<AbortController | null>(null);
   const analysisSequenceRef = useRef(0);
   const lastOverlayAtRef = useRef(0);
@@ -209,8 +208,6 @@ export function LiveChart({
   const [actionError, setActionError] = useState<string | null>(null);
   const activeSetupRef = useRef<ChartSetup[]>([]);
 
-  const access = tpsForRole(viewerRole);
-
   const feedFresh =
     online && networkOnline && tickStatus === "live" && lastTickAt != null &&
     Date.now() - lastTickAt.getTime() < 20_000;
@@ -237,7 +234,7 @@ export function LiveChart({
       const chart = chartRef.current;
       if (!svg || !host || !chart) return;
       svg.innerHTML = "";
-      if (!access.fib || !setup.fibonacci) return;
+      if (!setup.fibonacci) return;
 
       const fib = setup.fibonacci;
       const timeScale = chart.timeScale();
@@ -296,12 +293,12 @@ export function LiveChart({
         svg.appendChild(t);
       }
     },
-    [access.fib]
+    []
   );
 
   /**
-   * Draw the trade overlay: shaded zone box + horizontal price lines for entry, SL, and all visible TPs.
-   * The price lines span the full chart width so they stay visible while scrolling.
+   * Draw entry / SL / TP1 / TP2 / TP3 / TP4 as full-width horizontal lines on the chart.
+   * Always draws all four TPs (no role gating).
    */
   const drawTradeLevels = useCallback(() => {
     const host = overlayRef.current;
@@ -310,7 +307,6 @@ export function LiveChart({
     const candles = candlesRef.current;
     if (!host || !chart || !series || !candlesReadyRef.current || candles.length === 0) return;
 
-    // Remove existing trade-level DOM nodes (they have data-trade-level attribute)
     host.querySelectorAll('[data-trade-level="1"]').forEach((el) => el.remove());
     host.querySelectorAll('[data-trade-zone="1"]').forEach((el) => el.remove());
 
@@ -330,7 +326,7 @@ export function LiveChart({
       const tpColor = "#2563eb";
       const tp4Color = "#0ea5e9";
 
-      // --- Shaded zone box (from setup.zone.formedAt to right edge) ---
+      // Shaded zone box
       const startTime = Number(setup.zone.formedAt);
       const xStart = timeScale.timeToCoordinate(startTime as UTCTimestamp);
       const yTop = series.priceToCoordinate(setup.zone.top);
@@ -362,13 +358,11 @@ export function LiveChart({
         zone.appendChild(tag);
       }
 
-      // --- Horizontal line drawer ---
       const drawLine = (price: number | null | undefined, label: string, color: string, dashed = true) => {
         if (price == null || !Number.isFinite(price)) return;
         const y = series.priceToCoordinate(price);
         if (y == null) return;
 
-        // Full-width line
         const line = document.createElement("div");
         line.setAttribute("data-trade-level", "1");
         line.style.position = "absolute";
@@ -381,7 +375,6 @@ export function LiveChart({
         line.style.opacity = "0.85";
         host.appendChild(line);
 
-        // Label on right side
         const tag = document.createElement("span");
         tag.setAttribute("data-trade-level", "1");
         tag.textContent = `${label} ${formatPrice(setup.pair, price)}`;
@@ -401,28 +394,42 @@ export function LiveChart({
         host.appendChild(tag);
       };
 
-      // Entry
+      // Entry + SL
       drawLine(setup.entryPrice, isLong ? "BUY ENTRY" : "SELL ENTRY", entryColor, false);
-      // SL
       drawLine(setup.stopLossPrice, "SL", slColor, true);
-      // TPs (only those allowed by the viewer's tier)
-      if (Number.isFinite(setup.takeProfit1Price)) drawLine(setup.takeProfit1Price, "TP1", tpColor, true);
-      if (access.tp2 && Number.isFinite(setup.takeProfit2Price as number)) drawLine(setup.takeProfit2Price, "TP2", tpColor, true);
-      if (access.tp3 && Number.isFinite(setup.takeProfit3Price as number)) drawLine(setup.takeProfit3Price, "TP3", tpColor, true);
-      if (access.tp4 && Number.isFinite(setup.takeProfit4Price as number)) drawLine(setup.takeProfit4Price, "TP4", tp4Color, true);
 
-      // Fib extension
+      // ALL FOUR TPs — always drawn
+      drawLine(setup.takeProfit1Price, "TP1 1.5R", tpColor, true);
+      drawLine(setup.takeProfit2Price as number, "TP2 2.5R", tpColor, true);
+      drawLine(setup.takeProfit3Price as number, "TP3 3.0R", tpColor, true);
+      drawLine(setup.takeProfit4Price as number, "TP4 4.0R", tp4Color, true);
+
+      // Fib overlay
       drawFibExtension(setup, series, candles);
+
+      // Direction badge
+      const badge = document.createElement("div");
+      badge.textContent = isLong ? "▲ LONG" : "▼ SHORT";
+      badge.style.position = "absolute";
+      badge.style.right = "8px";
+      badge.style.top = "8px";
+      badge.style.padding = "3px 8px";
+      badge.style.borderRadius = "999px";
+      badge.style.background = isLong ? "rgba(16,185,129,0.18)" : "rgba(244,63,94,0.18)";
+      badge.style.border = `1px solid ${isLong ? "#10b981" : "#f43f5e"}`;
+      badge.style.color = isLong ? "#059669" : "#e11d48";
+      badge.style.fontSize = "10px";
+      badge.style.fontWeight = "800";
+      badge.style.letterSpacing = "0.06em";
+      badge.style.pointerEvents = "none";
+      badge.style.zIndex = "4";
+      host.appendChild(badge);
     }
-  }, [access.tp2, access.tp3, access.tp4, drawFibExtension]);
+  }, [drawFibExtension]);
 
   const drawBoxes = useCallback(() => {
     const host = overlayRef.current;
     if (!host) return;
-    // Clear only structural overlays, not trade-level ones
-    host.querySelectorAll('[data-trade-zone="1"], [data-trade-level="1"]').forEach((el) => {
-      // We'll re-add after clear
-    });
     host.innerHTML = "";
 
     if (!showOverlaysRef.current) {
@@ -517,12 +524,11 @@ export function LiveChart({
       }
     }
 
-    // FVG retest overlay per active setup
     if (flags.setup) {
       for (const setup of activeSetupRef.current) {
         if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
         const setupIndex = candles.findIndex((candle) => candle.time >= Number(setup.zone.formedAt));
-        if (access.fib && setup.fvgSignal) {
+        if (setup.fvgSignal) {
           const fvg = setup.fvgSignal;
           addBox(
             setupIndex < 0 ? Math.max(0, candles.length - 8) : setupIndex,
@@ -537,25 +543,6 @@ export function LiveChart({
               startTime: Number(setup.zone.formedAt),
             }
           );
-        }
-
-        if (access.fib) {
-          const badge = document.createElement("div");
-          badge.textContent = setup.direction === "long" ? "▲ LONG" : "▼ SHORT";
-          badge.style.position = "absolute";
-          badge.style.right = "8px";
-          badge.style.top = "8px";
-          badge.style.padding = "3px 8px";
-          badge.style.borderRadius = "999px";
-          badge.style.background = setup.direction === "long" ? "rgba(16,185,129,0.18)" : "rgba(244,63,94,0.18)";
-          badge.style.border = `1px solid ${setup.direction === "long" ? "#10b981" : "#f43f5e"}`;
-          badge.style.color = setup.direction === "long" ? "#059669" : "#e11d48";
-          badge.style.fontSize = "10px";
-          badge.style.fontWeight = "800";
-          badge.style.letterSpacing = "0.06em";
-          badge.style.pointerEvents = "none";
-          badge.style.zIndex = "4";
-          host.appendChild(badge);
         }
       }
     }
@@ -622,9 +609,8 @@ export function LiveChart({
       }
     }
 
-    // Now draw the trade levels on top (after zones)
     drawTradeLevels();
-  }, [timeframe, access.fib, access.tp2, access.tp3, access.tp4, drawTradeLevels]);
+  }, [timeframe, drawTradeLevels]);
 
   const clearPriceLines = useCallback(() => {
     for (const entry of priceLinesRef.current) {
@@ -644,7 +630,6 @@ export function LiveChart({
     try { candleSeries?.setMarkers([]); } catch {}
     if (overlayRef.current) overlayRef.current.innerHTML = "";
     if (fibSvgRef.current) fibSvgRef.current.innerHTML = "";
-    if (setupSvgRef.current) setupSvgRef.current.innerHTML = "";
   }, [clearPriceLines]);
 
   const renderOverlays = useCallback(
@@ -1201,10 +1186,6 @@ export function LiveChart({
   const isLong = s?.direction === "long";
   const isShort = s?.direction === "short";
 
-  const showTp2 = access.tp2;
-  const showTp3 = access.tp3;
-  const showTp4 = access.tp4;
-
   return (
     <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-card">
       <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface/60 px-3 py-3">
@@ -1397,12 +1378,12 @@ export function LiveChart({
             const rows: Array<{ label: string; value: any; tone: string; suffix?: string }> = [
               { label: "Entry", value: signal.entryPrice, tone: "text-foreground" },
               { label: "Stop loss", value: signal.stopLossPrice, tone: "text-rose-600 dark:text-rose-400" },
-              { label: "TP1", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" },
+              { label: "TP1 · 1.5R", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" },
+              { label: "TP2 · 2.5R", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" },
+              { label: "TP3 · 3.0R", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" },
+              { label: "TP4 · 4.0R", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" },
+              { label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" },
             ];
-            if (showTp2 && signal.takeProfit2Price != null) rows.push({ label: "TP2", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" });
-            if (showTp3 && signal.takeProfit3Price != null) rows.push({ label: "TP3", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" });
-            if (showTp4 && signal.takeProfit4Price != null) rows.push({ label: "TP4 (2.618 fib)", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" });
-            rows.push({ label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" });
 
             const fvg = signal.fvgSignal as FvgSignal | null | undefined;
             const fvgTags = fvg
@@ -1416,7 +1397,7 @@ export function LiveChart({
                     {signal.signalLabel}
                   </span>
                   <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                    {signal.institutional?.selection === "best-valid" ? "Best-valid · partial confluence" : "Institutional validation"}
+                    Fixed R-multiples · 1.5R / 2.5R / 3R / 4R
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
