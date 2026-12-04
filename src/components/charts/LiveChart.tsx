@@ -140,6 +140,13 @@ function fvgBadgeClass(score: number): string {
   return "border-border bg-muted text-muted-foreground";
 }
 
+function fmtPrice(value: any): string {
+  if (value == null || value === "") return "—";
+  const n = typeof value === "string" ? parseFloat(value) : Number(value);
+  if (!Number.isFinite(n)) return "—";
+  return n.toFixed(5);
+}
+
 export function LiveChart({
   onPairChange,
   onTimeframeChange,
@@ -296,10 +303,6 @@ export function LiveChart({
     []
   );
 
-  /**
-   * Draw entry / SL / TP1 / TP2 / TP3 / TP4 as full-width horizontal lines on the chart.
-   * Always draws all four TPs (no role gating).
-   */
   const drawTradeLevels = useCallback(() => {
     const host = overlayRef.current;
     const chart = chartRef.current;
@@ -326,7 +329,6 @@ export function LiveChart({
       const tpColor = "#2563eb";
       const tp4Color = "#0ea5e9";
 
-      // Shaded zone box
       const startTime = Number(setup.zone.formedAt);
       const xStart = timeScale.timeToCoordinate(startTime as UTCTimestamp);
       const yTop = series.priceToCoordinate(setup.zone.top);
@@ -358,7 +360,7 @@ export function LiveChart({
         zone.appendChild(tag);
       }
 
-      const drawLine = (price: number | null | undefined, label: string, color: string, dashed = true) => {
+      const drawLine = (price: number | null | undefined, label: string, color: string, dashed = true, width = 1) => {
         if (price == null || !Number.isFinite(price)) return;
         const y = series.priceToCoordinate(price);
         if (y == null) return;
@@ -370,7 +372,7 @@ export function LiveChart({
         line.style.width = `${chartWidth}px`;
         line.style.top = `${y}px`;
         line.style.height = "0";
-        line.style.borderTop = `1px ${dashed ? "dashed" : "solid"} ${color}`;
+        line.style.borderTop = `${width}px ${dashed ? "dashed" : "solid"} ${color}`;
         line.style.pointerEvents = "none";
         line.style.opacity = "0.85";
         host.appendChild(line);
@@ -394,20 +396,15 @@ export function LiveChart({
         host.appendChild(tag);
       };
 
-      // Entry + SL
       drawLine(setup.entryPrice, isLong ? "BUY ENTRY" : "SELL ENTRY", entryColor, false);
       drawLine(setup.stopLossPrice, "SL", slColor, true);
-
-      // ALL FOUR TPs — always drawn
       drawLine(setup.takeProfit1Price, "TP1 1.5R", tpColor, true);
       drawLine(setup.takeProfit2Price as number, "TP2 2.5R", tpColor, true);
       drawLine(setup.takeProfit3Price as number, "TP3 3.0R", tpColor, true);
-      drawLine(setup.takeProfit4Price as number, "TP4 4.0R", tp4Color, true);
+      drawLine(setup.takeProfit4Price as number, "TP4 4.0R · FINAL", tp4Color, false, 2);
 
-      // Fib overlay
       drawFibExtension(setup, series, candles);
 
-      // Direction badge
       const badge = document.createElement("div");
       badge.textContent = isLong ? "▲ LONG" : "▼ SHORT";
       badge.style.position = "absolute";
@@ -1381,7 +1378,7 @@ export function LiveChart({
               { label: "TP1 · 1.5R", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" },
               { label: "TP2 · 2.5R", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" },
               { label: "TP3 · 3.0R", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" },
-              { label: "TP4 · 4.0R", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" },
+              { label: "TP4 · 4.0R · FINAL", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" },
               { label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" },
             ];
 
@@ -1402,10 +1399,15 @@ export function LiveChart({
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                   {rows.map((item) => (
-                    <div key={item.label} className="rounded-lg border border-border bg-background px-3 py-2">
+                    <div
+                      key={item.label}
+                      className={`rounded-lg border bg-background px-3 py-2 ${
+                        item.label.startsWith("TP4") ? "border-sky-500/40" : "border-border"
+                      }`}
+                    >
                       <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{item.label}</div>
                       <div className={`text-sm font-bold tabular-nums ${item.tone}`}>
-                        {item.suffix ? `${item.value ?? 0}${item.suffix}` : formatPrice(analysis.pair, item.value)}
+                        {item.suffix ? `${item.value ?? 0}${item.suffix}` : fmtPrice(item.value)}
                       </div>
                     </div>
                   ))}

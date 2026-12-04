@@ -78,6 +78,13 @@ function tierBadgeClass(tier?: string) {
   return BADGE_NEUTRAL;
 }
 
+function fmtPrice(value: any): string {
+  if (value == null || value === "") return "—";
+  const n = typeof value === "string" ? parseFloat(value) : Number(value);
+  if (!Number.isFinite(n)) return "—";
+  return n.toFixed(5);
+}
+
 function Section({
   icon: Icon,
   title,
@@ -1001,29 +1008,19 @@ export default function AdminPage() {
 
                   <Section icon={Wallet} title="Levels">
                     <div className={`grid gap-2 text-xs ${isMobile ? "grid-cols-2" : "grid-cols-3"}`}>
-                      <p>Entry: <strong className="text-primary">{signal.entryPrice?.toFixed(5)}</strong></p>
-                      <p>SL: <strong className="text-rose-600 dark:text-rose-400">{signal.stopLossPrice?.toFixed(5)}</strong></p>
+                      <p>Entry: <strong className="text-primary">{fmtPrice(signal.entryPrice)}</strong></p>
+                      <p>SL: <strong className="text-rose-600 dark:text-rose-400">{fmtPrice(signal.stopLossPrice)}</strong></p>
                       <p>Risk: <strong>{signal.riskPips} pips</strong></p>
-                      <p>TP1: <strong className="text-emerald-600 dark:text-emerald-400">{signal.takeProfit1Price?.toFixed(5)}</strong></p>
-                      <p>R:R1: <strong>1:{signal.riskReward1}</strong></p>
-                      {signal.takeProfit2Price != null && (
-                        <>
-                          <p>TP2: <strong className="text-emerald-600 dark:text-emerald-400">{signal.takeProfit2Price?.toFixed(5)}</strong></p>
-                          <p>R:R2: <strong>1:{signal.riskReward2}</strong></p>
-                        </>
-                      )}
-                      {signal.takeProfit3Price != null && (
-                        <>
-                          <p>TP3: <strong className="text-emerald-600 dark:text-emerald-400">{signal.takeProfit3Price?.toFixed(5)}</strong></p>
-                          <p>R:R3: <strong>1:{signal.riskReward3}</strong></p>
-                        </>
-                      )}
-                      {signal.takeProfit4Price != null && (
-                        <>
-                          <p>TP4 (2.618 fib): <strong className="text-sky-600 dark:text-sky-400">{signal.takeProfit4Price?.toFixed(5)}</strong></p>
-                          <p>R:R4: <strong>1:{signal.riskReward4}</strong></p>
-                        </>
-                      )}
+                      <p>TP1 · 1.5R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit1Price)}</strong></p>
+                      <p>R:R1: <strong className="text-emerald-600 dark:text-emerald-400">1:1.5</strong></p>
+                      <p>TP2 · 2.5R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit2Price)}</strong></p>
+                      <p>R:R2: <strong className="text-emerald-600 dark:text-emerald-400">1:2.5</strong></p>
+                      <p>TP3 · 3.0R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit3Price)}</strong></p>
+                      <p>R:R3: <strong className="text-emerald-600 dark:text-emerald-400">1:3</strong></p>
+                      <p className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1">
+                        TP4 · 4.0R · FINAL: <strong className="text-sky-600 dark:text-sky-400">{fmtPrice(signal.takeProfit4Price)}</strong>
+                      </p>
+                      <p>R:R4: <strong className="text-sky-600 dark:text-sky-400">1:4</strong></p>
                     </div>
                   </Section>
 
