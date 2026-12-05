@@ -30,7 +30,7 @@ export type EntrySource =
   | "m5-liquidity"
   | "atr-fallback";
 export type SignalRole = "primary-limit" | "paired-market";
-export type PairedMarketSource = "swing-20" | "swing-further" | "atr-fallback";
+export type PairedMarketSource = "half-tp";
 
 export interface SignalZone {
   type: "supply" | "demand";
@@ -435,76 +435,45 @@ function buildFixedRMultiples(pair: string, direction: SignalDirection, entry: n
 /**
  * Build the paired market trade that rides price toward the limit entry.
  *
- * If primary is SELL LIMIT at supply: paired is MARKET BUY now, TP = limit.entry, SL below recent M5 swing low.
- * If primary is BUY LIMIT at demand:  paired is MARKET SELL now, TP = limit.entry, SL above recent M5 swing high.
- *
- * SL reference: lowest low / highest high of the last 20 M5 candles.
- * Fallback: further-back swing (last 40 candles), then ATR fallback (1×ATR).
+ * ── RULE ──────────────────────────────────────────────────────────────
+ * TP1 = primary limit entry (exactly where the limit is placed)
+ * SL  = entry ± 0.5 × (TP1 − entry)  → SL is HALF the TP1 distance away
+ * TP2/TP3/TP4 are R-multiples of the trade's OWN risk (entry − SL)
+ * → TP1 at 2R, TP4 at 4R; no swing low/high referenced.
+ * ──────────────────────────────────────────────────────────────────────
  */
 function buildPairedMarket(
   pair: string,
   primary: TradingSignal,
   m5Candles: Candle[]
-): { signal: TradingSignal; source: PairedMarketSource } {
+): { signal: TradingSignal } {
   const pip = pipSize(pair);
-  const m5Atr = calcATR(m5Candles, 14);
   const currentPrice = m5Candles[m5Candles.length - 1].close;
   const buffer = atrBuffer(m5Candles, pair, 0.5, 2);
 
-  // Primary SELL LIMIT → paired MARKET BUY (expecting bounce to supply before reversal)
-  // Primary BUY LIMIT  → paired MARKET SELL (expecting drop to demand before reversal)
+  // Primary SELL LIMIT → paired MARKET BUY
+  // Primary BUY LIMIT  → paired MARKET SELL
   const isMarketBuy = primary.direction === "short";
   const direction: SignalDirection = isMarketBuy ? "long" : "short";
-  const orderType: OrderType = "market";
   const signalLabel: SignalLabel = isMarketBuy ? "MARKET BUY" : "MARKET SELL";
 
-  // TP = the limit's entry price (exactly — option 4A)
-  const takeProfit1 = primary.entry;
+  // TP1 = primary limit entry (exactly where the limit is analyzed)
+  const takeProfit1 = roundTo(pair, primary.entry);
 
-  // SL reference: last 20 M5 candle low/high; then last 40; then 1×ATR
-  let stopLoss = 0;
-  let pairedMarketSource: PairedMarketSource = "swing-20";
+  // SL = HALF the TP1 distance, on the opposite side of entry
+  const tpDistance = Math.abs(takeProfit1 - currentPrice);
+  const halfDistance = tpDistance * 0.5;
+  let stopLoss = isMarketBuy
+    ? roundTo(pair, currentPrice - halfDistance)
+    : roundTo(pair, currentPrice + halfDistance);
 
-  const last20 = m5Candles.slice(-20);
-  const last40 = m5Candles.slice(-40);
-
-  if (isMarketBuy) {
-    // Market buy — SL below recent swing low
-    const low20 = last20.length ? Math.min(...last20.map((c) => c.low)) : 0;
-    const low40 = last40.length ? Math.min(...last40.map((c) => c.low)) : 0;
-    if (low20 > 0 && low20 < currentPrice) {
-      stopLoss = roundTo(pair, low20 - buffer);
-      pairedMarketSource = "swing-20";
-    } else if (low40 > 0 && low40 < currentPrice) {
-      stopLoss = roundTo(pair, low40 - buffer);
-      pairedMarketSource = "swing-further";
-    } else {
-      stopLoss = roundTo(pair, currentPrice - m5Atr);
-      pairedMarketSource = "atr-fallback";
-    }
-  } else {
-    // Market sell — SL above recent swing high
-    const high20 = last20.length ? Math.max(...last20.map((c) => c.high)) : 0;
-    const high40 = last40.length ? Math.max(...last40.map((c) => c.high)) : 0;
-    if (high20 > 0 && high20 > currentPrice) {
-      stopLoss = roundTo(pair, high20 + buffer);
-      pairedMarketSource = "swing-20";
-    } else if (high40 > 0 && high40 > currentPrice) {
-      stopLoss = roundTo(pair, high40 + buffer);
-      pairedMarketSource = "swing-further";
-    } else {
-      stopLoss = roundTo(pair, currentPrice + m5Atr);
-      pairedMarketSource = "atr-fallback";
-    }
-  }
-
-  // Defensive: SL must be on the correct side of currentPrice
+  // Edge case: if primary.entry is on the wrong side of currentPrice (shouldn't happen,
+  // but defensive), fall back to 1× M5 ATR
+  const m5Atr = calcATR(m5Candles, 14);
   if (isMarketBuy && stopLoss >= currentPrice) stopLoss = roundTo(pair, currentPrice - m5Atr);
   if (!isMarketBuy && stopLoss <= currentPrice) stopLoss = roundTo(pair, currentPrice + m5Atr);
 
-  // For the market order we still compute TP2/3/4 as fixed multiples from the TP1 anchor,
-  // but the only meaningful TP is TP1 (the limit entry). Fill remaining with R-multiples
-  // for display compatibility.
+  // TPs 2/3/4 are multiples of THIS trade's own risk (entry − SL)
   const risk = Math.abs(currentPrice - stopLoss);
   const sign = isMarketBuy ? 1 : -1;
   const takeProfit2 = roundTo(pair, currentPrice + sign * risk * 2.5);
@@ -520,7 +489,7 @@ function buildPairedMarket(
     timeframe: "5m",
     timestamp: now,
     direction,
-    orderType,
+    orderType: "market",
     signalLabel,
     entry: roundTo(pair, currentPrice),
     stopLoss,
@@ -529,8 +498,8 @@ function buildPairedMarket(
     takeProfit3,
     takeProfit4,
     riskPips,
-    rewardPips: [1.5, 2.5, 3, 4],
-    riskReward: ["1:1.5", "1:2.5", "1:3", "1:4"],
+    rewardPips: [2.0, 2.5, 3.0, 4.0],
+    riskReward: ["1:2", "1:2.5", "1:3", "1:4"],
     zone: {
       type: isMarketBuy ? "demand" : "supply",
       top: currentPrice + m5Atr * 0.3,
@@ -565,12 +534,13 @@ function buildPairedMarket(
     score: primary.score - 10,
     setupId: pairedId,
     riskTimeframe: "5m",
-    riskBasis: `Paired market SL (${pairedMarketSource})`,
+    riskBasis: "Paired market SL (half-TP)",
     notes: [
       `Paired ${signalLabel} with primary ${primary.signalLabel}`,
       `Entry: ${roundTo(pair, currentPrice)} (market now)`,
-      `TP: ${takeProfit1} (primary limit entry)`,
-      `SL: ${stopLoss} (${pairedMarketSource})`,
+      `TP1: ${takeProfit1} (primary limit entry — R:R 1:2)`,
+      `SL: ${stopLoss} (half of TP1 distance)`,
+      `TP2 2.5R: ${takeProfit2} · TP3 3.0R: ${takeProfit3} · TP4 4.0R: ${takeProfit4}`,
     ],
     fibonacci: null,
     confirmation: {
@@ -600,7 +570,7 @@ function buildPairedMarket(
       directionSource: "M5-last",
       signalRole: "paired-market",
       pairedWith: primary.setupId,
-      pairedMarketSource,
+      pairedMarketSource: "half-tp",
       gates: {
         institutionalOrderBlock: false,
         displacement: false,
@@ -619,7 +589,7 @@ function buildPairedMarket(
     priceVerification: undefined,
   };
 
-  return { signal, source: pairedMarketSource };
+  return { signal };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -764,7 +734,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     priceVerification: input.verifiedPrice,
   };
 
-  // Paired market trade
   const { signal: pairedMarket } = buildPairedMarket(input.pair, primary, m5Candles);
 
   return {
