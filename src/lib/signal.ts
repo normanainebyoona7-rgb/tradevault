@@ -435,45 +435,47 @@ function buildFixedRMultiples(pair: string, direction: SignalDirection, entry: n
 /**
  * Build the paired market trade that rides price toward the limit entry.
  *
- * ── RULE ──────────────────────────────────────────────────────────────
- * TP1 = primary limit entry (exactly where the limit is placed)
- * SL  = entry ± 0.5 × (TP1 − entry)  → SL is HALF the TP1 distance away
- * TP2/TP3/TP4 are R-multiples of the trade's OWN risk (entry − SL)
- * → TP1 at 2R, TP4 at 4R; no swing low/high referenced.
- * ──────────────────────────────────────────────────────────────────────
+ *   TP1 = primary limit entry (exactly where the limit is placed)
+ *   SL  = entry ± 0.5 × (TP1 − entry)   → SL is HALF the TP1 distance away
+ *   TP2/3/4 are R-multiples of THIS trade's own risk (entry − SL)
+ *
+ *   → TP1 at 2R, TP2 at 2.5R, TP3 at 3R, TP4 at 4R
+ *   → No swing reference. Pure half-TP rule.
  */
 function buildPairedMarket(
   pair: string,
   primary: TradingSignal,
   m5Candles: Candle[]
-): { signal: TradingSignal } {
+): TradingSignal {
   const pip = pipSize(pair);
   const currentPrice = m5Candles[m5Candles.length - 1].close;
   const buffer = atrBuffer(m5Candles, pair, 0.5, 2);
+  const m5Atr = calcATR(m5Candles, 14);
 
-  // Primary SELL LIMIT → paired MARKET BUY
-  // Primary BUY LIMIT  → paired MARKET SELL
   const isMarketBuy = primary.direction === "short";
   const direction: SignalDirection = isMarketBuy ? "long" : "short";
   const signalLabel: SignalLabel = isMarketBuy ? "MARKET BUY" : "MARKET SELL";
 
-  // TP1 = primary limit entry (exactly where the limit is analyzed)
+  // TP1 = primary limit entry (where the limit is analyzed)
   const takeProfit1 = roundTo(pair, primary.entry);
 
-  // SL = HALF the TP1 distance, on the opposite side of entry
+  // SL = half of the TP1 distance, on the opposite side of entry
   const tpDistance = Math.abs(takeProfit1 - currentPrice);
   const halfDistance = tpDistance * 0.5;
   let stopLoss = isMarketBuy
     ? roundTo(pair, currentPrice - halfDistance)
     : roundTo(pair, currentPrice + halfDistance);
 
-  // Edge case: if primary.entry is on the wrong side of currentPrice (shouldn't happen,
-  // but defensive), fall back to 1× M5 ATR
-  const m5Atr = calcATR(m5Candles, 14);
+  // Defensive: if halfDistance is 0 or produces an inverted SL, fall back to 1×M5 ATR
+  if (!Number.isFinite(halfDistance) || halfDistance <= 0) {
+    stopLoss = isMarketBuy
+      ? roundTo(pair, currentPrice - m5Atr)
+      : roundTo(pair, currentPrice + m5Atr);
+  }
   if (isMarketBuy && stopLoss >= currentPrice) stopLoss = roundTo(pair, currentPrice - m5Atr);
   if (!isMarketBuy && stopLoss <= currentPrice) stopLoss = roundTo(pair, currentPrice + m5Atr);
 
-  // TPs 2/3/4 are multiples of THIS trade's own risk (entry − SL)
+  // TPs 2/3/4 are R-multiples of THIS trade's own risk (entry − SL)
   const risk = Math.abs(currentPrice - stopLoss);
   const sign = isMarketBuy ? 1 : -1;
   const takeProfit2 = roundTo(pair, currentPrice + sign * risk * 2.5);
@@ -534,12 +536,12 @@ function buildPairedMarket(
     score: primary.score - 10,
     setupId: pairedId,
     riskTimeframe: "5m",
-    riskBasis: "Paired market SL (half-TP)",
+    riskBasis: "Paired market SL (half-TP, R:R 1:2 on TP1)",
     notes: [
       `Paired ${signalLabel} with primary ${primary.signalLabel}`,
       `Entry: ${roundTo(pair, currentPrice)} (market now)`,
       `TP1: ${takeProfit1} (primary limit entry — R:R 1:2)`,
-      `SL: ${stopLoss} (half of TP1 distance)`,
+      `SL: ${stopLoss} (half of TP1 distance = ${halfDistance.toFixed(5)})`,
       `TP2 2.5R: ${takeProfit2} · TP3 3.0R: ${takeProfit3} · TP4 4.0R: ${takeProfit4}`,
     ],
     fibonacci: null,
@@ -589,7 +591,7 @@ function buildPairedMarket(
     priceVerification: undefined,
   };
 
-  return { signal };
+  return signal;
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -734,7 +736,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     priceVerification: input.verifiedPrice,
   };
 
-  const { signal: pairedMarket } = buildPairedMarket(input.pair, primary, m5Candles);
+  const pairedMarket = buildPairedMarket(input.pair, primary, m5Candles);
 
   return {
     setup: primary,
