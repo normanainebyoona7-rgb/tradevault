@@ -111,7 +111,6 @@ export async function POST(request: Request) {
 
     let finalSetup = result.setup;
 
-    // ABSOLUTE FALLBACK — always produce a limit
     if (!finalSetup) {
       const atr = calcATR(m5Candles, 14);
       const dir: "long" | "short" =
@@ -156,7 +155,6 @@ export async function POST(request: Request) {
     } else {
       if (finalSetup.stopLoss <= finalSetup.entry) finalSetup.stopLoss = finalSetup.entry + atr;
     }
-    // Re-enforce fixed R multiples so nothing downstream mutates them
     const risk = Math.abs(finalSetup.entry - finalSetup.stopLoss);
     const tpSign = finalSetup.direction === "long" ? 1 : -1;
     finalSetup.takeProfit1 = Number((finalSetup.entry + tpSign * risk * 1.5).toFixed(5));
@@ -164,39 +162,45 @@ export async function POST(request: Request) {
     finalSetup.takeProfit3 = Number((finalSetup.entry + tpSign * risk * 3.0).toFixed(5));
     finalSetup.takeProfit4 = Number((finalSetup.entry + tpSign * risk * 4.0).toFixed(5));
 
+    // ✅ Assemble both signals
+    const allSetups = result.setups && result.setups.length > 0 ? result.setups : [finalSetup];
+    const primary = allSetups.find((s: any) => s.institutional?.signalRole === "primary-limit") || finalSetup;
+    const paired = allSetups.find((s: any) => s.institutional?.signalRole === "paired-market") || null;
+
+    const mapSignal = (s: any) => ({
+      direction: s.direction,
+      orderType: s.orderType,
+      orderTypeDescription: s.orderType === "market" ? "Enter Immediately" : "Place Pending Order",
+      signalLabel: s.signalLabel,
+      entryPrice: s.entry,
+      stopLossPrice: s.stopLoss,
+      takeProfit1Price: s.takeProfit1,
+      takeProfit2Price: s.takeProfit2,
+      takeProfit3Price: s.takeProfit3,
+      takeProfit4Price: s.takeProfit4,
+      riskPips: s.riskPips,
+      confidence: s.confidence,
+      confidenceScore: s.score,
+      notes: s.notes,
+      institutional: s.institutional,
+      fvgSignal: s.fvgSignal,
+      fibonacci: s.fibonacci,
+      setupId: s.setupId,
+    });
+
     const payload = {
       status: "signal",
       analysis:
         `H1 setup · M5 entry\n` +
-        `Direction: ${finalSetup.direction.toUpperCase()}\n` +
-        `Entry: ${finalSetup.entry}\n` +
-        `SL: ${finalSetup.stopLoss}\n` +
-        `SL Source: ${finalSetup.institutional?.slSource ?? "atr"}\n` +
-        `Entry Source: ${finalSetup.institutional?.entrySource ?? "fallback"}\n` +
-        `TP1 1.5R: ${finalSetup.takeProfit1}\n` +
-        `TP2 2.5R: ${finalSetup.takeProfit2}\n` +
-        `TP3 3.0R: ${finalSetup.takeProfit3}\n` +
-        `TP4 4.0R: ${finalSetup.takeProfit4}`,
+        `Primary: ${primary.signalLabel} @ ${primary.entry}\n` +
+        (paired ? `Paired: ${paired.signalLabel} @ current (TP = ${paired.takeProfit1})\n` : "") +
+        `TP1 1.5R: ${primary.takeProfit1}\n` +
+        `TP2 2.5R: ${primary.takeProfit2}\n` +
+        `TP3 3.0R: ${primary.takeProfit3}\n` +
+        `TP4 4.0R: ${primary.takeProfit4}`,
       mtf,
-      signal: {
-        direction: finalSetup.direction,
-        orderType: finalSetup.orderType,
-        orderTypeDescription: "Place Pending Order",
-        signalLabel: finalSetup.signalLabel,
-        entryPrice: finalSetup.entry,
-        stopLossPrice: finalSetup.stopLoss,
-        takeProfit1Price: finalSetup.takeProfit1,
-        takeProfit2Price: finalSetup.takeProfit2,
-        takeProfit3Price: finalSetup.takeProfit3,
-        takeProfit4Price: finalSetup.takeProfit4,
-        riskPips: finalSetup.riskPips,
-        confidence: finalSetup.confidence,
-        confidenceScore: finalSetup.score,
-        notes: finalSetup.notes,
-        institutional: finalSetup.institutional,
-        fvgSignal: finalSetup.fvgSignal,
-        fibonacci: finalSetup.fibonacci,
-      },
+      signal: mapSignal(primary),
+      signals: allSetups.map(mapSignal),
     };
 
     try {
@@ -204,14 +208,11 @@ export async function POST(request: Request) {
         userEmail: String((session as any)?.email ?? "unknown"),
         userName: String((session as any)?.name ?? ""),
         pair, timeframe: "5m",
-        direction: finalSetup.direction,
+        direction: primary.direction,
         tierAtTime: userTier,
       });
     } catch {}
 
-    // ✅ FIX: Admin sessions bypass the tier gate so the admin panel always
-    // receives all four TPs, regardless of the admin user's stored DB tier.
-    // Regular users still go through gateSignal for their subscription gating.
     const email = String((session as any)?.email ?? "");
     const sessionIsAdmin =
       (session as any)?.isAdmin === true ||

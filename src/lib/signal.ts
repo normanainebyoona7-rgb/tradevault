@@ -29,6 +29,8 @@ export type EntrySource =
   | "m5-poc-in-h1-zone"
   | "m5-liquidity"
   | "atr-fallback";
+export type SignalRole = "primary-limit" | "paired-market";
+export type PairedMarketSource = "swing-20" | "swing-further" | "atr-fallback";
 
 export interface SignalZone {
   type: "supply" | "demand";
@@ -75,6 +77,9 @@ export interface InstitutionalMetadata {
   tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio")[];
   entrySource: EntrySource;
   directionSource: "H1" | "D1" | "M5-last";
+  signalRole: SignalRole;
+  pairedWith?: string;
+  pairedMarketSource?: PairedMarketSource;
   gates: {
     institutionalOrderBlock: boolean; displacement: boolean; fvgOverlap: boolean; fvgRetest: boolean;
     liquiditySweep: boolean; freshUnmitigated: boolean; structureAligned: boolean; premiumDiscount: boolean;
@@ -119,7 +124,10 @@ export interface InstitutionalSignalInput {
   h1Overlays?: Overlays;
 }
 export interface InstitutionalSignalResult {
-  setup: TradingSignal | null; setups: TradingSignal[]; reason: string; notes: string[];
+  setup: TradingSignal | null;
+  setups: TradingSignal[];
+  reason: string;
+  notes: string[];
 }
 
 interface StructuralStop {
@@ -278,7 +286,6 @@ function selectEntry(
     return true;
   };
 
-  // 1. M5 sweep inside H1 unmitigated OB
   for (const block of h1FreshAligned) {
     const offset = Math.max(m5Atr * 0.08, pip * 2);
     const inside = m5Liquidity
@@ -298,7 +305,6 @@ function selectEntry(
     }
   }
 
-  // 2. M5 POC inside H1 unmitigated OB
   for (const block of h1FreshAligned) {
     if (!m5Profile || m5Profile.poc < block.bottom || m5Profile.poc > block.top) continue;
     const height = block.top - block.bottom;
@@ -311,7 +317,6 @@ function selectEntry(
     }
   }
 
-  // 3. M5 OB edge inside H1 unmitigated OB
   const m5ObBlocks = detectInstitutionalOrderBlocks(m5Candles, true).filter((b) => direction === "long" ? b.type === "bullish" : b.type === "bearish");
   for (const h1Block of h1FreshAligned) {
     for (const m5Block of m5ObBlocks) {
@@ -325,7 +330,6 @@ function selectEntry(
     }
   }
 
-  // 4. H1 OB edge
   for (const block of h1FreshAligned) {
     const height = block.top - block.bottom;
     const edge = direction === "long" ? block.top - height * 0.15 : block.bottom + height * 0.15;
@@ -335,7 +339,6 @@ function selectEntry(
     }
   }
 
-  // 5. M5 POC inside H1 zone
   for (const zone of h1Zones) {
     if (direction === "long" && zone.type !== "demand") continue;
     if (direction === "short" && zone.type !== "supply") continue;
@@ -345,7 +348,6 @@ function selectEntry(
     }
   }
 
-  // 6. M5 liquidity beyond price
   const oppLiq = m5Liquidity
     .filter((l) => direction === "long" ? l.type === "sell_side" && l.price < currentPrice : l.type === "buy_side" && l.price > currentPrice)
     .map((l) => ({ price: l.price, distance: Math.abs(currentPrice - l.price) }))
@@ -359,7 +361,6 @@ function selectEntry(
     }
   }
 
-  // 7. ATR fallback — mathematically guaranteed
   const fallback = roundTo(pair, currentPrice + (direction === "long" ? -m5Atr * 0.5 : m5Atr * 0.5));
   return { block: null, direction, entry: fallback, entrySource: "atr-fallback", directionSource, pocEntry: false, score: 40, selection: "best-valid", fvgRetest: null };
 }
@@ -419,27 +420,206 @@ function buildStructuralStop(
   return { stopLoss: roundTo(pair, fallback), level: fallback, buffer: h1Buffer, atr: h1Atr, source: "atr" };
 }
 
-/**
- * Fixed R-multiple TPs:
- *   TP1 = 1.5R, TP2 = 2.5R, TP3 = 3.0R, TP4 = 4.0R
- * R = |entry - stopLoss|
- */
-function buildFixedRMultiples(
-  pair: string,
-  direction: SignalDirection,
-  entry: number,
-  stopLoss: number
-): { tps: [number, number, number, number]; sources: ("ratio" | "liquidity" | "fvg" | "orderblock")[] } {
+function buildFixedRMultiples(pair: string, direction: SignalDirection, entry: number, stopLoss: number): [number, number, number, number] {
   const risk = Math.abs(entry - stopLoss);
-  if (risk <= 0) {
-    return { tps: [entry, entry, entry, entry], sources: ["ratio", "ratio", "ratio", "ratio"] };
-  }
+  if (risk <= 0) return [entry, entry, entry, entry];
   const sign = direction === "long" ? 1 : -1;
-  const tp1 = roundTo(pair, entry + sign * risk * 1.5);
-  const tp2 = roundTo(pair, entry + sign * risk * 2.5);
-  const tp3 = roundTo(pair, entry + sign * risk * 3.0);
-  const tp4 = roundTo(pair, entry + sign * risk * 4.0);
-  return { tps: [tp1, tp2, tp3, tp4], sources: ["ratio", "ratio", "ratio", "ratio"] };
+  return [
+    roundTo(pair, entry + sign * risk * 1.5),
+    roundTo(pair, entry + sign * risk * 2.5),
+    roundTo(pair, entry + sign * risk * 3.0),
+    roundTo(pair, entry + sign * risk * 4.0),
+  ];
+}
+
+/**
+ * Build the paired market trade that rides price toward the limit entry.
+ *
+ * If primary is SELL LIMIT at supply: paired is MARKET BUY now, TP = limit.entry, SL below recent M5 swing low.
+ * If primary is BUY LIMIT at demand:  paired is MARKET SELL now, TP = limit.entry, SL above recent M5 swing high.
+ *
+ * SL reference: lowest low / highest high of the last 20 M5 candles.
+ * Fallback: further-back swing (last 40 candles), then ATR fallback (1×ATR).
+ */
+function buildPairedMarket(
+  pair: string,
+  primary: TradingSignal,
+  m5Candles: Candle[]
+): { signal: TradingSignal; source: PairedMarketSource } {
+  const pip = pipSize(pair);
+  const m5Atr = calcATR(m5Candles, 14);
+  const currentPrice = m5Candles[m5Candles.length - 1].close;
+  const buffer = atrBuffer(m5Candles, pair, 0.5, 2);
+
+  // Primary SELL LIMIT → paired MARKET BUY (expecting bounce to supply before reversal)
+  // Primary BUY LIMIT  → paired MARKET SELL (expecting drop to demand before reversal)
+  const isMarketBuy = primary.direction === "short";
+  const direction: SignalDirection = isMarketBuy ? "long" : "short";
+  const orderType: OrderType = "market";
+  const signalLabel: SignalLabel = isMarketBuy ? "MARKET BUY" : "MARKET SELL";
+
+  // TP = the limit's entry price (exactly — option 4A)
+  const takeProfit1 = primary.entry;
+
+  // SL reference: last 20 M5 candle low/high; then last 40; then 1×ATR
+  let stopLoss = 0;
+  let pairedMarketSource: PairedMarketSource = "swing-20";
+
+  const last20 = m5Candles.slice(-20);
+  const last40 = m5Candles.slice(-40);
+
+  if (isMarketBuy) {
+    // Market buy — SL below recent swing low
+    const low20 = last20.length ? Math.min(...last20.map((c) => c.low)) : 0;
+    const low40 = last40.length ? Math.min(...last40.map((c) => c.low)) : 0;
+    if (low20 > 0 && low20 < currentPrice) {
+      stopLoss = roundTo(pair, low20 - buffer);
+      pairedMarketSource = "swing-20";
+    } else if (low40 > 0 && low40 < currentPrice) {
+      stopLoss = roundTo(pair, low40 - buffer);
+      pairedMarketSource = "swing-further";
+    } else {
+      stopLoss = roundTo(pair, currentPrice - m5Atr);
+      pairedMarketSource = "atr-fallback";
+    }
+  } else {
+    // Market sell — SL above recent swing high
+    const high20 = last20.length ? Math.max(...last20.map((c) => c.high)) : 0;
+    const high40 = last40.length ? Math.max(...last40.map((c) => c.high)) : 0;
+    if (high20 > 0 && high20 > currentPrice) {
+      stopLoss = roundTo(pair, high20 + buffer);
+      pairedMarketSource = "swing-20";
+    } else if (high40 > 0 && high40 > currentPrice) {
+      stopLoss = roundTo(pair, high40 + buffer);
+      pairedMarketSource = "swing-further";
+    } else {
+      stopLoss = roundTo(pair, currentPrice + m5Atr);
+      pairedMarketSource = "atr-fallback";
+    }
+  }
+
+  // Defensive: SL must be on the correct side of currentPrice
+  if (isMarketBuy && stopLoss >= currentPrice) stopLoss = roundTo(pair, currentPrice - m5Atr);
+  if (!isMarketBuy && stopLoss <= currentPrice) stopLoss = roundTo(pair, currentPrice + m5Atr);
+
+  // For the market order we still compute TP2/3/4 as fixed multiples from the TP1 anchor,
+  // but the only meaningful TP is TP1 (the limit entry). Fill remaining with R-multiples
+  // for display compatibility.
+  const risk = Math.abs(currentPrice - stopLoss);
+  const sign = isMarketBuy ? 1 : -1;
+  const takeProfit2 = roundTo(pair, currentPrice + sign * risk * 2.5);
+  const takeProfit3 = roundTo(pair, currentPrice + sign * risk * 3.0);
+  const takeProfit4 = roundTo(pair, currentPrice + sign * risk * 4.0);
+  const riskPips = Math.round(risk / pip);
+
+  const now = m5Candles[m5Candles.length - 1].time;
+  const pairedId = `paired-${Date.now()}`;
+
+  const signal: TradingSignal = {
+    pair,
+    timeframe: "5m",
+    timestamp: now,
+    direction,
+    orderType,
+    signalLabel,
+    entry: roundTo(pair, currentPrice),
+    stopLoss,
+    takeProfit1,
+    takeProfit2,
+    takeProfit3,
+    takeProfit4,
+    riskPips,
+    rewardPips: [1.5, 2.5, 3, 4],
+    riskReward: ["1:1.5", "1:2.5", "1:3", "1:4"],
+    zone: {
+      type: isMarketBuy ? "demand" : "supply",
+      top: currentPrice + m5Atr * 0.3,
+      bottom: currentPrice - m5Atr * 0.3,
+      strength: primary.score,
+      distanceToPrice: 0,
+      formedAt: now - 60_000,
+      source: "order-block",
+      invalidation: "close-beyond-zone",
+    },
+    entryCandle: {
+      type: "institutional",
+      direction: isMarketBuy ? "bullish" : "bearish",
+      probability: primary.score,
+      reason: `Paired market ${direction} — ride toward limit at ${primary.entry}`,
+    },
+    confluences: {
+      roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false,
+      vwapAligned: false,
+      orderBlockNear: false,
+      fvgNear: false,
+      structureAligned: true,
+      premiumDiscountAligned: false,
+      liquiditySweepAligned: false,
+      volumeProfileAligned: false,
+      session: getSession().name,
+      sessionFavorable: true,
+    },
+    volumeProfile: null,
+    fvgSignal: null,
+    confidence: "MEDIUM",
+    score: primary.score - 10,
+    setupId: pairedId,
+    riskTimeframe: "5m",
+    riskBasis: `Paired market SL (${pairedMarketSource})`,
+    notes: [
+      `Paired ${signalLabel} with primary ${primary.signalLabel}`,
+      `Entry: ${roundTo(pair, currentPrice)} (market now)`,
+      `TP: ${takeProfit1} (primary limit entry)`,
+      `SL: ${stopLoss} (${pairedMarketSource})`,
+    ],
+    fibonacci: null,
+    confirmation: {
+      status: "partial", scoreAdjustment: 0, supporting: 1, opposing: 0,
+      unavailable: 0, checks: [], notes: [],
+    },
+    institutional: {
+      analysisTimeframe: "5m",
+      setupTimeframe: "5m",
+      entryTimeframe: "5m",
+      liquidityTimeframe: "5m",
+      selection: "best-valid",
+      missedGates: [],
+      structure: { trend: isMarketBuy ? "bullish" : "bearish", events: [] } as any,
+      premiumDiscount: null,
+      supplyDemand: null,
+      orderBlock: null,
+      volumeProfile: null,
+      pocEntry: false,
+      liquidityLevel: stopLoss,
+      atrBuffer: buffer,
+      fib: null,
+      fvgRetest: null,
+      slSource: "atr",
+      tpSources: ["ratio", "ratio", "ratio", "ratio"],
+      entrySource: "atr-fallback",
+      directionSource: "M5-last",
+      signalRole: "paired-market",
+      pairedWith: primary.setupId,
+      pairedMarketSource,
+      gates: {
+        institutionalOrderBlock: false,
+        displacement: false,
+        fvgOverlap: false,
+        fvgRetest: false,
+        liquiditySweep: false,
+        freshUnmitigated: false,
+        structureAligned: true,
+        premiumDiscount: false,
+        volumeProfile: false,
+        pocAligned: false,
+        selectedTfLiquidityStop: false,
+        limitStillReachable: true,
+      },
+    },
+    priceVerification: undefined,
+  };
+
+  return { signal, source: pairedMarketSource };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -471,7 +651,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const h1Atr = calcATR(h1Candles, 14);
   const entry = roundTo(input.pair, selected.entry);
   const stop = buildStructuralStop(input.pair, direction, entry, block, h1Candles, m5Candles, m5Overlays);
-  const { tps } = buildFixedRMultiples(input.pair, direction, entry, stop.stopLoss);
+  const [tp1, tp2, tp3, tp4] = buildFixedRMultiples(input.pair, direction, entry, stop.stopLoss);
   const fib = buildFibAnchors(input.pair, direction, entry, h1Candles);
   const riskPips = Math.round(Math.abs(entry - stop.stopLoss) / pipSize(input.pair));
 
@@ -489,7 +669,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (pocEntry) notes.push("Entry anchored at volume-profile POC");
   if (fvgRetest) notes.push(`FVG retest score: ${fvgRetest.score}/100`);
 
-  const signal: TradingSignal = {
+  const primary: TradingSignal = {
     pair: input.pair,
     timeframe: "5m",
     timestamp: m5Candles.at(-1)!.time,
@@ -498,10 +678,10 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     signalLabel: direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
     entry,
     stopLoss: stop.stopLoss,
-    takeProfit1: tps[0],
-    takeProfit2: tps[1],
-    takeProfit3: tps[2],
-    takeProfit4: tps[3],
+    takeProfit1: tp1,
+    takeProfit2: tp2,
+    takeProfit3: tp3,
+    takeProfit4: tp4,
     riskPips,
     rewardPips: [1.5, 2.5, 3.0, 4.0],
     riskReward: ["1:1.5", "1:2.5", "1:3", "1:4"],
@@ -565,6 +745,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       tpSources: ["ratio", "ratio", "ratio", "ratio"],
       entrySource,
       directionSource,
+      signalRole: "primary-limit",
       gates: {
         institutionalOrderBlock: !!block,
         displacement: !!block,
@@ -583,5 +764,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     priceVerification: input.verifiedPrice,
   };
 
-  return { setup: signal, setups: [], reason: `Guaranteed ${signal.signalLabel} via ${entrySource} (direction from ${directionSource})`, notes: [] };
+  // Paired market trade
+  const { signal: pairedMarket } = buildPairedMarket(input.pair, primary, m5Candles);
+
+  return {
+    setup: primary,
+    setups: [primary, pairedMarket],
+    reason: `${primary.signalLabel} + paired ${pairedMarket.signalLabel} (ride toward ${primary.entry})`,
+    notes: [],
+  };
 }
