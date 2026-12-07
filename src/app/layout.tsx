@@ -29,7 +29,7 @@ export const metadata: Metadata = {
     ],
     shortcut: "/brand-mark.svg",
     apple: [
-      { url: "/apple-icon-180.png", sizes: "180x180" },
+      { url: "/apple-icon-v2-180.png", sizes: "180x180" },
     ],
   },
 };
