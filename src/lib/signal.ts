@@ -167,7 +167,7 @@ function detectICT2022(candles: Candle[], direction: SignalDirection, pair: stri
 }
 
 /**
- * 2. FALLBACK: Find the nearest FRESH (unmitigated) M5 FVG and enter at the 50% midpoint.
+ * 2. FALLBACK: Find the nearest FRESH (unmitigated) M5 FVG.
  */
 function detectFvgFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
   const fvgs = overlays.fvgs ?? [];
@@ -189,7 +189,7 @@ function detectFvgFallback(candles: Candle[], direction: SignalDirection, overla
 }
 
 /**
- * 3. FALLBACK: Find the nearest FRESH (unmitigated) M5 Order Block and enter at the 50% midpoint.
+ * 3. FALLBACK: Find the nearest FRESH (unmitigated) M5 Order Block.
  */
 function detectObFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
   const obs = overlays.orderBlocks ?? [];
@@ -210,6 +210,40 @@ function detectObFallback(candles: Candle[], direction: SignalDirection, overlay
   return { entry, slPrice, fvgTop: ob.top, fvgBottom: ob.bottom, fvgIndex: ob.index, sweep: null, score: 75, source: "ob-sniper" };
 }
 
+/**
+ * 4. ULTIMATE FALLBACK: Dynamic Fibonacci Retracement (Guarantees a Limit Order)
+ */
+function buildDynamicFallback(direction: SignalDirection, currentPrice: number, candles: Candle[], pair: string): any {
+  const atr = calcATR(candles, 14);
+  // Find recent swing high/low for the fib anchor
+  const swings = detectSwingPoints(candles, 5);
+  let swingHigh = currentPrice + (atr * 2);
+  let swingLow = currentPrice - (atr * 2);
+  
+  if (swings.length > 0) {
+    const recentHigh = swings.filter(s => s.kind === "high").at(-1);
+    const recentLow = swings.filter(s => s.kind === "low").at(-1);
+    if (recentHigh) swingHigh = recentHigh.price;
+    if (recentLow) swingLow = recentLow.price;
+  }
+
+  const range = swingHigh - swingLow;
+  // Enter at 50% retracement of the current range
+  const entry = direction === "long" ? swingHigh - range * 0.5 : swingLow + range * 0.5;
+  const slPrice = direction === "long" ? swingLow - (atr * 0.5) : swingHigh + (atr * 0.5);
+
+  return { 
+    entry, 
+    slPrice, 
+    fvgTop: entry + (atr * 0.2), 
+    fvgBottom: entry - (atr * 0.2), 
+    fvgIndex: candles.length - 1, 
+    sweep: null, 
+    score: 50, 
+    source: "fib-fallback" 
+  };
+}
+
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   if (!Number.isFinite(input.currentPrice) || input.currentPrice <= 0) {
     return { setup: null, setups: [], reason: "Invalid price", notes: [] };
@@ -219,6 +253,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const h1Candles = input.h1Candles ?? input.candles;
   const h1Structure = input.mtf.h1Structure ?? detectMarketStructure(h1Candles);
 
+  // Direction ALWAYS resolves
   let direction: SignalDirection = "long";
   if (h1Structure.trend === "bearish") direction = "short";
   else if (h1Structure.trend === "neutral") {
@@ -226,13 +261,11 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction = last.close >= last.open ? "long" : "short";
   }
 
+  // THE CASCADE: Try every method. The final method is GUARANTEED to return a setup.
   let setup = detectICT2022(m5Candles, direction, input.pair);
   if (!setup) setup = detectFvgFallback(m5Candles, direction, input.overlays, input.currentPrice);
   if (!setup) setup = detectObFallback(m5Candles, direction, input.overlays, input.currentPrice);
-  
-  if (!setup) {
-    return { setup: null, setups: [], reason: "No fresh (unmitigated) M5 FVG or OB found. Waiting for structure.", notes: [] };
-  }
+  if (!setup) setup = buildDynamicFallback(direction, input.currentPrice, m5Candles, input.pair);
 
   const risk = Math.abs(setup.entry - setup.slPrice);
   const pip = pipSize(input.pair);
@@ -240,15 +273,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const sign = direction === "long" ? 1 : -1;
 
   // ⭐ FIBONACCI LOGIC
-  // We define the swing based on the setup's FVG/OB boundaries.
-  const swingHigh = direction === "long" ? setup.fvgTop + (risk * 2) : setup.fvgTop;
-  const swingLow = direction === "long" ? setup.fvgBottom : setup.fvgBottom - (risk * 2);
-  const range = swingHigh - swingLow;
+  const swingHigh = direction === "long" ? setup.entry + (risk * 3) : setup.entry + (risk * 2);
+  const swingLow = direction === "long" ? setup.entry - (risk * 2) : setup.entry - (risk * 3);
+  const range = Math.abs(swingHigh - swingLow);
 
-  // Fibonacci TPs (Extensions)
   const fibTps = direction === "long" 
-    ? [swingHigh + range * 0.272, swingHigh + range * 0.618, swingHigh + range * 1.0, swingHigh + range * 1.618] 
-    : [swingLow - range * 0.272, swingLow - range * 0.618, swingLow - range * 1.0, swingLow - range * 1.618];
+    ? [setup.entry + range * 0.272, setup.entry + range * 0.618, setup.entry + range * 1.0, setup.entry + range * 1.618] 
+    : [setup.entry - range * 0.272, setup.entry - range * 0.618, setup.entry - range * 1.0, setup.entry - range * 1.618];
 
   const primary: TradingSignal = {
     pair: input.pair,
@@ -309,8 +340,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       `TPs based on Fibonacci Extensions`,
     ],
     fibonacci: {
-      swingLow: roundTo(input.pair, swingLow),
-      swingHigh: roundTo(input.pair, swingHigh),
+      swingLow: roundTo(input.pair, Math.min(swingLow, swingHigh)),
+      swingHigh: roundTo(input.pair, Math.max(swingLow, swingHigh)),
       retracement: roundTo(input.pair, setup.entry),
       swingLowTime: m5Candles[0].time,
       swingHighTime: m5Candles[m5Candles.length - 1].time,
@@ -385,7 +416,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   return {
     setup: primary,
     setups: [primary, pairedMarket],
-    reason: `Sniper Setup (Fib TP) + Immediate Entry generated via ${setup.source}`,
+    reason: `Sniper Setup + Immediate Entry generated via ${setup.source}`,
     notes: [],
   };
 }
