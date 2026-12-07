@@ -90,7 +90,6 @@ export async function POST(request: Request) {
     }
 
     const primary = result.setup;
-    // ✅ FORCE ONLY ONE SIGNAL
     const allSetups = [primary];
 
     const mapSignal = (s: any) => ({

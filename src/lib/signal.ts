@@ -124,18 +124,6 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-/**
- * Strict Validation: A BUY LIMIT must be BELOW current price. A SELL LIMIT must be ABOVE current price.
- */
-function isValidLimitSide(direction: SignalDirection, entry: number, currentPrice: number, atr: number): boolean {
-  const buffer = atr * 0.1; // Minimum distance from current price
-  if (direction === "long") {
-    return entry < (currentPrice - buffer);
-  } else {
-    return entry > (currentPrice + buffer);
-  }
-}
-
 function detectICT2022(candles: Candle[], direction: SignalDirection, pair: string): any {
   if (candles.length < 30) return null;
   const sweeps = detectLiquiditySweeps(candles, 20);
@@ -225,11 +213,7 @@ function buildDynamicFallback(direction: SignalDirection, currentPrice: number, 
   }
 
   const range = swingHigh - swingLow;
-  // Force the entry to be on the CORRECT side of the market based on direction
   let entry = direction === "long" ? swingHigh - range * 0.5 : swingLow + range * 0.5;
-  if (direction === "long" && entry >= currentPrice) entry = currentPrice - (atr * 0.5);
-  if (direction === "short" && entry <= currentPrice) entry = currentPrice + (atr * 0.5);
-  
   const slPrice = direction === "long" ? entry - atr : entry + atr;
 
   return { entry, slPrice, fvgTop: entry + (atr * 0.2), fvgBottom: entry - (atr * 0.2), fvgIndex: candles.length - 1, sweep: null, score: 50, source: "fib-fallback" };
@@ -252,36 +236,35 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction = last.close >= last.open ? "long" : "short";
   }
 
-  // THE CASCADE: Try every method. Validate the side of the market for each.
   let setup = detectICT2022(m5Candles, direction, input.pair);
-  
-  // If ICT setup is on the wrong side, reject it.
-  if (setup && !isValidLimitSide(direction, setup.entry, input.currentPrice, atr)) setup = null;
-
-  if (!setup) {
-    setup = detectFvgFallback(m5Candles, direction, input.overlays, input.currentPrice);
-    if (setup && !isValidLimitSide(direction, setup.entry, input.currentPrice, atr)) setup = null;
-  }
-
-  if (!setup) {
-    setup = detectObFallback(m5Candles, direction, input.overlays, input.currentPrice);
-    if (setup && !isValidLimitSide(direction, setup.entry, input.currentPrice, atr)) setup = null;
-  }
-
-  // Guaranteed fallback forces the entry to the correct side.
+  if (!setup) setup = detectFvgFallback(m5Candles, direction, input.overlays, input.currentPrice);
+  if (!setup) setup = detectObFallback(m5Candles, direction, input.overlays, input.currentPrice);
   if (!setup) setup = buildDynamicFallback(direction, input.currentPrice, m5Candles, input.pair);
 
-  const risk = Math.abs(setup.entry - setup.slPrice);
+  // ⭐ STRICT MARKET SIDE RE-CHECK (Fixes fast-moving BTC)
+  // If the price has moved past our entry during calculation, force it to the correct side.
+  let finalEntry = setup.entry;
+  if (direction === "long" && finalEntry >= input.currentPrice) {
+    finalEntry = input.currentPrice - (atr * 0.5);
+  } else if (direction === "short" && finalEntry <= input.currentPrice) {
+    finalEntry = input.currentPrice + (atr * 0.5);
+  }
+
+  // Recalculate SL if entry was adjusted
+  const entryDiff = Math.abs(finalEntry - setup.entry);
+  const slPrice = direction === "long" ? setup.slPrice - entryDiff : setup.slPrice + entryDiff;
+
+  const risk = Math.abs(finalEntry - slPrice);
   const pip = pipSize(input.pair);
   const riskPips = Math.round(risk / pip);
 
-  const swingHigh = direction === "long" ? setup.entry + (risk * 3) : setup.entry + (risk * 2);
-  const swingLow = direction === "long" ? setup.entry - (risk * 2) : setup.entry - (risk * 3);
+  const swingHigh = direction === "long" ? finalEntry + (risk * 3) : finalEntry + (risk * 2);
+  const swingLow = direction === "long" ? finalEntry - (risk * 2) : finalEntry - (risk * 3);
   const range = Math.abs(swingHigh - swingLow);
 
   const fibTps = direction === "long" 
-    ? [setup.entry + range * 0.272, setup.entry + range * 0.618, setup.entry + range * 1.0, setup.entry + range * 1.618] 
-    : [setup.entry - range * 0.272, setup.entry - range * 0.618, setup.entry - range * 1.0, setup.entry - range * 1.618];
+    ? [finalEntry + range * 0.272, finalEntry + range * 0.618, finalEntry + range * 1.0, finalEntry + range * 1.618] 
+    : [finalEntry - range * 0.272, finalEntry - range * 0.618, finalEntry - range * 1.0, finalEntry - range * 1.618];
 
   const primary: TradingSignal = {
     pair: input.pair,
@@ -290,8 +273,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction,
     orderType: "limit",
     signalLabel: direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
-    entry: roundTo(input.pair, setup.entry),
-    stopLoss: roundTo(input.pair, setup.slPrice),
+    entry: roundTo(input.pair, finalEntry),
+    stopLoss: roundTo(input.pair, slPrice),
     takeProfit1: roundTo(input.pair, fibTps[0]),
     takeProfit2: roundTo(input.pair, fibTps[1]),
     takeProfit3: roundTo(input.pair, fibTps[2]),
@@ -301,10 +284,10 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     riskReward: ["1:0.2", "1:0.6", "1:1", "1:1.6"],
     zone: {
       type: direction === "long" ? "demand" : "supply",
-      top: setup.fvgTop,
-      bottom: setup.fvgBottom,
+      top: Math.max(setup.fvgTop, setup.fvgBottom, finalEntry),
+      bottom: Math.min(setup.fvgTop, setup.fvgBottom, finalEntry),
       strength: setup.score,
-      distanceToPrice: Math.abs(input.currentPrice - setup.entry),
+      distanceToPrice: Math.abs(input.currentPrice - finalEntry),
       formedAt: m5Candles[setup.fvgIndex]?.time ?? Date.now(),
       source: "order-block",
       invalidation: "close-beyond-zone",
@@ -337,13 +320,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     notes: [
       `Direction: ${direction.toUpperCase()}`,
       `Source: ${setup.source.toUpperCase()}`,
-      `Entry: ${setup.entry}`,
-      `SL: ${setup.slPrice}`,
+      `Entry: ${finalEntry}`,
+      `SL: ${slPrice}`,
     ],
     fibonacci: {
       swingLow: roundTo(input.pair, Math.min(swingLow, swingHigh)),
       swingHigh: roundTo(input.pair, Math.max(swingLow, swingHigh)),
-      retracement: roundTo(input.pair, setup.entry),
+      retracement: roundTo(input.pair, finalEntry),
       swingLowTime: m5Candles[0].time,
       swingHighTime: m5Candles[m5Candles.length - 1].time,
       range: roundTo(input.pair, range),
@@ -354,7 +337,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       analysisTimeframe: "1H", setupTimeframe: "5m", entryTimeframe: "5m", liquidityTimeframe: "5m",
       selection: "institutional", missedGates: [], structure: h1Structure, premiumDiscount: null, supplyDemand: null,
       orderBlock: null, volumeProfile: input.overlays.volumeProfile, pocEntry: false,
-      liquidityLevel: setup.slPrice, atrBuffer: 0, fib: null, fvgRetest: null,
+      liquidityLevel: slPrice, atrBuffer: 0, fib: null, fvgRetest: null,
       slSource: "liquidity", tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
       entrySource: setup.source, directionSource: "H1",
       gates: { institutionalOrderBlock: false, displacement: true, fvgOverlap: true, fvgRetest: true, liquiditySweep: setup.source === "ict-sniper", freshUnmitigated: true, structureAligned: true, premiumDiscount: false, volumeProfile: false, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true },
