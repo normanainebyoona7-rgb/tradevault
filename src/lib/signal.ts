@@ -241,8 +241,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (!setup) setup = detectObFallback(m5Candles, direction, input.overlays, input.currentPrice);
   if (!setup) setup = buildDynamicFallback(direction, input.currentPrice, m5Candles, input.pair);
 
-  // ⭐ STRICT MARKET SIDE RE-CHECK (Fixes fast-moving BTC)
-  // If the price has moved past our entry during calculation, force it to the correct side.
   let finalEntry = setup.entry;
   if (direction === "long" && finalEntry >= input.currentPrice) {
     finalEntry = input.currentPrice - (atr * 0.5);
@@ -250,9 +248,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     finalEntry = input.currentPrice + (atr * 0.5);
   }
 
-  // Recalculate SL if entry was adjusted
   const entryDiff = Math.abs(finalEntry - setup.entry);
-  const slPrice = direction === "long" ? setup.slPrice - entryDiff : setup.slPrice + entryDiff;
+  const rawSlPrice = direction === "long" ? setup.slPrice - entryDiff : setup.slPrice + entryDiff;
+  
+  // ⭐ REASONABLE BUFFER: 0.5 ATR behind the liquidity/swing
+  const slBuffer = atr * 0.5;
+  const slPrice = direction === "long" ? rawSlPrice - slBuffer : rawSlPrice + slBuffer;
 
   const risk = Math.abs(finalEntry - slPrice);
   const pip = pipSize(input.pair);
@@ -321,7 +322,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       `Direction: ${direction.toUpperCase()}`,
       `Source: ${setup.source.toUpperCase()}`,
       `Entry: ${finalEntry}`,
-      `SL: ${slPrice}`,
+      `SL: ${slPrice} (buffered)`,
     ],
     fibonacci: {
       swingLow: roundTo(input.pair, Math.min(swingLow, swingHigh)),
@@ -337,7 +338,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       analysisTimeframe: "1H", setupTimeframe: "5m", entryTimeframe: "5m", liquidityTimeframe: "5m",
       selection: "institutional", missedGates: [], structure: h1Structure, premiumDiscount: null, supplyDemand: null,
       orderBlock: null, volumeProfile: input.overlays.volumeProfile, pocEntry: false,
-      liquidityLevel: slPrice, atrBuffer: 0, fib: null, fvgRetest: null,
+      liquidityLevel: slPrice, atrBuffer: slBuffer, fib: null, fvgRetest: null,
       slSource: "liquidity", tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
       entrySource: setup.source, directionSource: "H1",
       gates: { institutionalOrderBlock: false, displacement: true, fvgOverlap: true, fvgRetest: true, liquiditySweep: setup.source === "ict-sniper", freshUnmitigated: true, structureAligned: true, premiumDiscount: false, volumeProfile: false, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true },
