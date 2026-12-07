@@ -115,6 +115,7 @@ export default function LandingPage() {
   const [freeSignals, setFreeSignals] = useState<any[]>([]);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
+  const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
     fetch("/api/signals")
@@ -141,21 +142,22 @@ export default function LandingPage() {
   }, []);
 
   useEffect(() => {
-    // Capture the browser's native install prompt
+    const userAgent = window.navigator.userAgent.toLowerCase();
+    const isIosDevice = /iphone|ipad|ipod/.test(userAgent);
+    setIsIOS(isIosDevice);
+
+    if (window.matchMedia("(display-mode: standalone)").matches) {
+      setIsInstalled(true);
+    }
+
     const handler = (e: Event) => {
       e.preventDefault();
       setInstallPrompt(e as BeforeInstallPromptEvent);
     };
     window.addEventListener("beforeinstallprompt", handler);
 
-    // Hide button if already installed
     const installedHandler = () => setIsInstalled(true);
     window.addEventListener("appinstalled", installedHandler);
-
-    // Also check if running in standalone mode (already installed)
-    if (window.matchMedia("(display-mode: standalone)").matches) {
-      setIsInstalled(true);
-    }
 
     return () => {
       window.removeEventListener("beforeinstallprompt", handler);
@@ -164,7 +166,16 @@ export default function LandingPage() {
   }, []);
 
   const handleInstall = async () => {
-    if (!installPrompt) return;
+    if (isIOS) {
+      alert("To install TradeVault: Tap the Share button at the bottom of Safari, then scroll down and tap 'Add to Home Screen'.");
+      return;
+    }
+    
+    if (!installPrompt) {
+      alert("To install: Open your browser menu (three dots) and tap 'Install app' or 'Add to Home screen'.");
+      return;
+    }
+
     await installPrompt.prompt();
     const result = await installPrompt.userChoice;
     if (result.outcome === "accepted") {
@@ -173,7 +184,7 @@ export default function LandingPage() {
     setInstallPrompt(null);
   };
 
-  const showInstallButton = !isInstalled && installPrompt !== null;
+  const showInstallButton = !isInstalled && (installPrompt !== null || isIOS);
 
   return (
     <div className="min-h-screen bg-background text-foreground">
