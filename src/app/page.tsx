@@ -142,20 +142,24 @@ export default function LandingPage() {
   }, []);
 
   useEffect(() => {
+    // 1. Detect iOS
     const userAgent = window.navigator.userAgent.toLowerCase();
     const isIosDevice = /iphone|ipad|ipod/.test(userAgent);
     setIsIOS(isIosDevice);
 
+    // 2. Check if already running as an installed app
     if (window.matchMedia("(display-mode: standalone)").matches) {
       setIsInstalled(true);
     }
 
+    // 3. Capture the native browser prompt
     const handler = (e: Event) => {
       e.preventDefault();
       setInstallPrompt(e as BeforeInstallPromptEvent);
     };
     window.addEventListener("beforeinstallprompt", handler);
 
+    // 4. Hide button when installation succeeds
     const installedHandler = () => setIsInstalled(true);
     window.addEventListener("appinstalled", installedHandler);
 
@@ -172,7 +176,7 @@ export default function LandingPage() {
     }
     
     if (!installPrompt) {
-      alert("To install: Open your browser menu (three dots) and tap 'Install app' or 'Add to Home screen'.");
+      alert("To install: Open your browser menu (the three dots in the top right) and tap 'Install app' or 'Add to Home screen'.");
       return;
     }
 
@@ -184,8 +188,8 @@ export default function LandingPage() {
     setInstallPrompt(null);
   };
 
-  // This ensures the button shows on iOS and Android even before the prompt fires
-  const showInstallButton = !isInstalled && (installPrompt !== null || isIOS || /android/i.test(navigator.userAgent));
+  // Force button to show on all devices (except when already installed)
+  const showInstallButton = !isInstalled;
 
   return (
     <div className="min-h-screen bg-background text-foreground">
