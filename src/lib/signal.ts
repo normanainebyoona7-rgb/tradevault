@@ -56,7 +56,7 @@ export interface InstitutionalMetadata {
   orderBlock: InstitutionalOrderBlock | null; volumeProfile: VolumeProfile | null; pocEntry: boolean;
   liquidityLevel: number; atrBuffer: number; fib: FibonacciAnchors | null; fvgRetest: FvgRetest | null;
   slSource: "liquidity" | "orderblock" | "fvg" | "atr";
-  tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio")[];
+  tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio" | "fibonacci")[];
   entrySource: string;
   directionSource: "H1" | "D1" | "M5-last";
   gates: {
@@ -163,13 +163,7 @@ function detectICT2022(candles: Candle[], direction: SignalDirection, pair: stri
   const sweepPrice = (sweep as any).price || (sweep as any).level || (sweep as any).sweepPrice || 0;
   const slPrice = direction === "long" ? sweepPrice - buffer : sweepPrice + buffer;
 
-  const oppLiquidity = candles.slice(mssIndex).map(c => direction === "long" ? c.high : c.low);
-  const rawTp = direction === "long" ? Math.max(...oppLiquidity) : Math.min(...oppLiquidity);
-  const risk = Math.abs(entry - slPrice);
-  const minTp = direction === "long" ? entry + risk * 2 : entry - risk * 2;
-  const takeProfit1 = direction === "long" ? Math.max(rawTp, minTp) : Math.min(rawTp, minTp);
-
-  return { entry, slPrice, takeProfit1, fvgTop, fvgBottom, fvgIndex, sweep, score: 95, source: "ict-sniper" };
+  return { entry, slPrice, fvgTop, fvgBottom, fvgIndex, sweep, score: 95, source: "ict-sniper" };
 }
 
 /**
@@ -177,16 +171,12 @@ function detectICT2022(candles: Candle[], direction: SignalDirection, pair: stri
  */
 function detectFvgFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
   const fvgs = overlays.fvgs ?? [];
-  
   const validFvgs = fvgs.filter(f => {
     const isDir = direction === "long" ? f.type === "bullish" : f.type === "bearish";
     const isBelow = direction === "long" ? f.top < currentPrice : f.bottom > currentPrice;
-    
-    // ⭐ MITIGATION CHECK: Did the price already touch this FVG?
     const alreadyTouched = candles.slice(f.index + 1).some(c => {
       return direction === "long" ? c.low <= f.top : c.high >= f.bottom;
     });
-
     return isDir && isBelow && !alreadyTouched;
   }).sort((a, b) => Math.abs(currentPrice - ((a.top + a.bottom)/2)) - Math.abs(currentPrice - ((b.top + b.bottom)/2)));
 
@@ -194,10 +184,8 @@ function detectFvgFallback(candles: Candle[], direction: SignalDirection, overla
   const fvg = validFvgs[0];
   const entry = (fvg.top + fvg.bottom) / 2;
   const slPrice = direction === "long" ? fvg.bottom - calcATR(candles) * 0.5 : fvg.top + calcATR(candles) * 0.5;
-  const risk = Math.abs(entry - slPrice);
-  const takeProfit1 = direction === "long" ? entry + risk * 2 : entry - risk * 2;
   
-  return { entry, slPrice, takeProfit1, fvgTop: fvg.top, fvgBottom: fvg.bottom, fvgIndex: fvg.index, sweep: null, score: 85, source: "fvg-sniper" };
+  return { entry, slPrice, fvgTop: fvg.top, fvgBottom: fvg.bottom, fvgIndex: fvg.index, sweep: null, score: 85, source: "fvg-sniper" };
 }
 
 /**
@@ -205,16 +193,12 @@ function detectFvgFallback(candles: Candle[], direction: SignalDirection, overla
  */
 function detectObFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
   const obs = overlays.orderBlocks ?? [];
-  
   const validObs = obs.filter(o => {
     const isDir = direction === "long" ? o.type === "bullish" : o.type === "bearish";
     const isBelow = direction === "long" ? o.top < currentPrice : o.bottom > currentPrice;
-    
-    // ⭐ MITIGATION CHECK: Did the price already touch this OB?
     const alreadyTouched = candles.slice(o.index + 1).some(c => {
       return direction === "long" ? c.low <= o.top : c.high >= o.bottom;
     });
-
     return isDir && isBelow && !alreadyTouched;
   }).sort((a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top));
 
@@ -222,10 +206,8 @@ function detectObFallback(candles: Candle[], direction: SignalDirection, overlay
   const ob = validObs[0];
   const entry = (ob.top + ob.bottom) / 2;
   const slPrice = direction === "long" ? ob.bottom - calcATR(candles) * 0.5 : ob.top + calcATR(candles) * 0.5;
-  const risk = Math.abs(entry - slPrice);
-  const takeProfit1 = direction === "long" ? entry + risk * 2 : entry - risk * 2;
-
-  return { entry, slPrice, takeProfit1, fvgTop: ob.top, fvgBottom: ob.bottom, fvgIndex: ob.index, sweep: null, score: 75, source: "ob-sniper" };
+  
+  return { entry, slPrice, fvgTop: ob.top, fvgBottom: ob.bottom, fvgIndex: ob.index, sweep: null, score: 75, source: "ob-sniper" };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -237,7 +219,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const h1Candles = input.h1Candles ?? input.candles;
   const h1Structure = input.mtf.h1Structure ?? detectMarketStructure(h1Candles);
 
-  // Direction always resolves (fallback to M5 last candle)
   let direction: SignalDirection = "long";
   if (h1Structure.trend === "bearish") direction = "short";
   else if (h1Structure.trend === "neutral") {
@@ -245,7 +226,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction = last.close >= last.open ? "long" : "short";
   }
 
-  // THE CASCADE: Try every sniper method until one works. None of them will return mitigated zones.
   let setup = detectICT2022(m5Candles, direction, input.pair);
   if (!setup) setup = detectFvgFallback(m5Candles, direction, input.overlays, input.currentPrice);
   if (!setup) setup = detectObFallback(m5Candles, direction, input.overlays, input.currentPrice);
@@ -259,6 +239,17 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const riskPips = Math.round(risk / pip);
   const sign = direction === "long" ? 1 : -1;
 
+  // ⭐ FIBONACCI LOGIC
+  // We define the swing based on the setup's FVG/OB boundaries.
+  const swingHigh = direction === "long" ? setup.fvgTop + (risk * 2) : setup.fvgTop;
+  const swingLow = direction === "long" ? setup.fvgBottom : setup.fvgBottom - (risk * 2);
+  const range = swingHigh - swingLow;
+
+  // Fibonacci TPs (Extensions)
+  const fibTps = direction === "long" 
+    ? [swingHigh + range * 0.272, swingHigh + range * 0.618, swingHigh + range * 1.0, swingHigh + range * 1.618] 
+    : [swingLow - range * 0.272, swingLow - range * 0.618, swingLow - range * 1.0, swingLow - range * 1.618];
+
   const primary: TradingSignal = {
     pair: input.pair,
     timeframe: "5m",
@@ -268,13 +259,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     signalLabel: direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
     entry: roundTo(input.pair, setup.entry),
     stopLoss: roundTo(input.pair, setup.slPrice),
-    takeProfit1: roundTo(input.pair, setup.takeProfit1),
-    takeProfit2: roundTo(input.pair, setup.entry + sign * risk * 2.5),
-    takeProfit3: roundTo(input.pair, setup.entry + sign * risk * 3.0),
-    takeProfit4: roundTo(input.pair, setup.entry + sign * risk * 4.0),
+    takeProfit1: roundTo(input.pair, fibTps[0]),
+    takeProfit2: roundTo(input.pair, fibTps[1]),
+    takeProfit3: roundTo(input.pair, fibTps[2]),
+    takeProfit4: roundTo(input.pair, fibTps[3]),
     riskPips,
-    rewardPips: [2.0, 2.5, 3.0, 4.0],
-    riskReward: ["1:2", "1:2.5", "1:3", "1:4"],
+    rewardPips: [0.272, 0.618, 1.0, 1.618],
+    riskReward: ["1:0.2", "1:0.6", "1:1", "1:1.6"],
     zone: {
       type: direction === "long" ? "demand" : "supply",
       top: setup.fvgTop,
@@ -315,40 +306,48 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       `Source: ${setup.source.toUpperCase()}`,
       `Entry (50% Midpoint): ${setup.entry}`,
       `SL: ${setup.slPrice}`,
+      `TPs based on Fibonacci Extensions`,
     ],
-    fibonacci: null,
+    fibonacci: {
+      swingLow: roundTo(input.pair, swingLow),
+      swingHigh: roundTo(input.pair, swingHigh),
+      retracement: roundTo(input.pair, setup.entry),
+      swingLowTime: m5Candles[0].time,
+      swingHighTime: m5Candles[m5Candles.length - 1].time,
+      range: roundTo(input.pair, range),
+      direction,
+    },
     confirmation: { status: setup.score >= 90 ? "strong" : "partial", scoreAdjustment: 0, supporting: 1, opposing: 0, unavailable: 0, checks: [], notes: [] },
     institutional: {
       analysisTimeframe: "1H", setupTimeframe: "5m", entryTimeframe: "5m", liquidityTimeframe: "5m",
       selection: "institutional", missedGates: [], structure: h1Structure, premiumDiscount: null, supplyDemand: null,
       orderBlock: null, volumeProfile: input.overlays.volumeProfile, pocEntry: false,
       liquidityLevel: setup.slPrice, atrBuffer: 0, fib: null, fvgRetest: null,
-      slSource: "liquidity", tpSources: ["liquidity", "ratio", "ratio", "ratio"],
+      slSource: "liquidity", tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
       entrySource: setup.source, directionSource: "H1",
       gates: { institutionalOrderBlock: false, displacement: true, fvgOverlap: true, fvgRetest: true, liquiditySweep: setup.source === "ict-sniper", freshUnmitigated: true, structureAligned: true, premiumDiscount: false, volumeProfile: false, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true },
     },
     priceVerification: input.verifiedPrice,
   };
 
-  // ✅ PAIRED IMMEDIATE MARKET ENTRY (Locks in the current price)
+  // ✅ PAIRED IMMEDIATE MARKET ENTRY
   const currentPrice = input.currentPrice;
   const isMarketBuy = direction === "long";
-  const pairedDirection = direction;
   const pairedSl = direction === "long" ? currentPrice - risk : currentPrice + risk;
   
   const pairedMarket: TradingSignal = {
     pair: input.pair,
     timeframe: "5m",
     timestamp: m5Candles.at(-1)!.time,
-    direction: pairedDirection,
+    direction,
     orderType: "market",
     signalLabel: isMarketBuy ? "MARKET BUY" : "MARKET SELL",
     entry: roundTo(input.pair, currentPrice),
     stopLoss: roundTo(input.pair, pairedSl),
     takeProfit1: roundTo(input.pair, setup.entry), // Target is the limit order
-    takeProfit2: roundTo(input.pair, setup.entry + sign * risk * 1.5),
-    takeProfit3: roundTo(input.pair, setup.entry + sign * risk * 2.0),
-    takeProfit4: roundTo(input.pair, setup.entry + sign * risk * 3.0),
+    takeProfit2: roundTo(input.pair, fibTps[0]),
+    takeProfit3: roundTo(input.pair, fibTps[1]),
+    takeProfit4: roundTo(input.pair, fibTps[2]),
     riskPips: Math.round(risk / pip),
     rewardPips: [1.0, 2.0, 3.0, 4.0],
     riskReward: ["1:1", "1:2", "1:3", "1:4"],
@@ -371,12 +370,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     setupId: `market-${Date.now()}`,
     riskTimeframe: "5m",
     riskBasis: "Immediate Market Entry",
-    notes: [
-      `Immediate ${isMarketBuy ? "BUY" : "SELL"} at current price`,
-      `Target: ${setup.entry} (Limit Order)`,
-      `SL: ${pairedSl}`,
-    ],
-    fibonacci: null,
+    notes: [`Immediate ${isMarketBuy ? "BUY" : "SELL"}`, `Target: ${setup.entry} (Limit Order)`],
+    fibonacci: primary.fibonacci,
     confirmation: { status: "partial", scoreAdjustment: 0, supporting: 1, opposing: 0, unavailable: 0, checks: [], notes: [] },
     institutional: {
       ...primary.institutional,
@@ -390,7 +385,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   return {
     setup: primary,
     setups: [primary, pairedMarket],
-    reason: `Sniper Limit + Immediate Market Entry generated via ${setup.source}`,
+    reason: `Sniper Setup (Fib TP) + Immediate Entry generated via ${setup.source}`,
     notes: [],
   };
 }

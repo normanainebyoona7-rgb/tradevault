@@ -97,6 +97,7 @@ interface FvgSignal {
 interface ChartSetup {
   pair: string;
   direction: "long" | "short";
+  orderType?: "limit" | "market" | "stop";
   zone: { top: number; bottom: number; formedAt: number };
   entryPrice: number;
   stopLossPrice: number;
@@ -104,8 +105,6 @@ interface ChartSetup {
   takeProfit2Price?: number | null;
   takeProfit3Price?: number | null;
   takeProfit4Price?: number | null;
-  orderType?: "limit" | "market" | "stop";
-  signalLabel?: string;
   fibonacci?: FibonacciAnchors | null;
   fvgSignal?: FvgSignal | null;
   institutional?: {
@@ -331,7 +330,7 @@ export function LiveChart({
       const entryColor = isLong ? "#059669" : "#e11d48";
       const slColor = "#e11d48";
       const tpColor = "#2563eb";
-      const tp4Color = "#0ea5e9";
+      const fibColor = "#8b5cf6";
 
       const startTime = Number(setup.zone.formedAt);
       const xStart = timeScale.timeToCoordinate(startTime as UTCTimestamp);
@@ -352,9 +351,7 @@ export function LiveChart({
         host.appendChild(zone);
 
         const tag = document.createElement("div");
-        tag.textContent = isMarket
-          ? (isLong ? "PAIRED MARKET BUY" : "PAIRED MARKET SELL")
-          : (isLong ? "BUY ZONE" : "SELL ZONE");
+        tag.textContent = isMarket ? (isLong ? "PAIRED MARKET BUY" : "PAIRED MARKET SELL") : (isLong ? "BUY ZONE" : "SELL ZONE");
         tag.style.position = "absolute";
         tag.style.left = "6px";
         tag.style.top = "2px";
@@ -402,25 +399,32 @@ export function LiveChart({
         host.appendChild(tag);
       };
 
-      const entryLabel = isMarket
-        ? (isLong ? "MARKET BUY" : "MARKET SELL")
-        : (isLong ? "BUY ENTRY" : "SELL ENTRY");
+      const entryLabel = isMarket ? (isLong ? "MARKET BUY" : "MARKET SELL") : (isLong ? "BUY ENTRY" : "SELL ENTRY");
 
       drawLine(setup.entryPrice, entryLabel, entryColor, false);
       drawLine(setup.stopLossPrice, isMarket ? "PAIRED SL" : "SL", slColor, true);
-      drawLine(setup.takeProfit1Price, isMarket ? "PAIRED TP (limit entry)" : "TP1 1.5R", tpColor, true);
-      drawLine(setup.takeProfit2Price as number, isMarket ? "TP2" : "TP2 2.5R", tpColor, true);
-      drawLine(setup.takeProfit3Price as number, isMarket ? "TP3" : "TP3 3.0R", tpColor, true);
-      drawLine(setup.takeProfit4Price as number, isMarket ? "TP4" : "TP4 4.0R · FINAL", tp4Color, isMarket ? true : false, isMarket ? 1 : 2);
+      
+      drawLine(setup.takeProfit1Price, isMarket ? "PAIRED TP1" : "TP1 (0.272 Fib)", tpColor, true);
+      drawLine(setup.takeProfit2Price as number, isMarket ? "TP2" : "TP2 (0.618 Fib)", tpColor, true);
+      drawLine(setup.takeProfit3Price as number, isMarket ? "TP3" : "TP3 (1.0 Fib)", tpColor, true);
+      drawLine(setup.takeProfit4Price as number, isMarket ? "TP4" : "TP4 (1.618 Fib)", tpColor, true);
+
+      if (setup.fibonacci && !isMarket) {
+        const { swingLow, swingHigh } = setup.fibonacci;
+        const range = swingHigh - swingLow;
+        const ret50 = isLong ? swingHigh - range * 0.5 : swingLow + range * 0.5;
+        const ret618 = isLong ? swingHigh - range * 0.618 : swingLow + range * 0.618;
+        
+        drawLine(ret50, "0.5 Fib", fibColor, true);
+        drawLine(ret618, "0.618 Fib", fibColor, true);
+      }
 
       if (!isMarket) {
         drawFibExtension(setup, series, candles);
       }
 
       const badge = document.createElement("div");
-      badge.textContent = isMarket
-        ? (isLong ? "▲ PAIRED BUY" : "▼ PAIRED SELL")
-        : (isLong ? "▲ LONG" : "▼ SHORT");
+      badge.textContent = isMarket ? (isLong ? "▲ PAIRED BUY" : "▼ PAIRED SELL") : (isLong ? "▲ LONG" : "▼ SHORT");
       badge.style.position = "absolute";
       badge.style.right = "8px";
       badge.style.top = isMarket ? "36px" : "8px";
@@ -1392,10 +1396,10 @@ export function LiveChart({
             const rows: Array<{ label: string; value: any; tone: string; suffix?: string }> = [
               { label: "Entry", value: signal.entryPrice, tone: "text-foreground" },
               { label: "Stop loss", value: signal.stopLossPrice, tone: "text-rose-600 dark:text-rose-400" },
-              { label: isPaired ? "TP (limit entry)" : "TP1 · 1.5R", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" },
-              { label: "TP2 · 2.5R", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" },
-              { label: "TP3 · 3.0R", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" },
-              { label: "TP4 · 4.0R · FINAL", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" },
+              { label: isPaired ? "TP (limit entry)" : "TP1 · 0.272 Fib", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" },
+              { label: "TP2 · 0.618 Fib", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" },
+              { label: "TP3 · 1.0 Fib", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" },
+              { label: "TP4 · 1.618 Fib", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" },
               { label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" },
             ];
 
@@ -1413,7 +1417,7 @@ export function LiveChart({
                     )}
                   </div>
                   <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                    {isPaired ? "Rides price to limit entry" : "Fixed R-multiples · 1.5R / 2.5R / 3R / 4R"}
+                    {isPaired ? "Rides price to limit entry" : "Fibonacci R-Multiples · 0.272 / 0.618 / 1.0 / 1.618"}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
