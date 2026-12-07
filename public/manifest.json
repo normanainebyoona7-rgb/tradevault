@@ -1,0 +1,35 @@
+﻿{
+  "name": "TradeVault",
+  "short_name": "TradeVault",
+  "description": "The smartest forex trading journal with AI analysis, position sizing, and advanced analytics.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1512",
+  "theme_color": "#059669",
+  "icons": [
+    {
+      "src": "/icon-v5-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-v5-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon-v5-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-v5-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
