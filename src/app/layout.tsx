@@ -14,7 +14,7 @@ export const metadata: Metadata = {
   title: "TradeVault - Forex Trade Journal & Calculator",
   description:
     "Track trades, analyze performance, and calculate position sizes with AI signals.",
-  manifest: "/manifest.json",
+  manifest: "/app-manifest.json",
   applicationName: "TradeVault",
   appleWebApp: {
     capable: true,
@@ -29,7 +29,7 @@ export const metadata: Metadata = {
     ],
     shortcut: "/brand-mark.svg",
     apple: [
-      { url: "/apple-icon-v2-180.png", sizes: "180x180" },
+      { url: "/apple-icon-v3-180.png", sizes: "180x180" },
     ],
   },
 };
