@@ -162,10 +162,18 @@ export async function POST(request: Request) {
     finalSetup.takeProfit3 = Number((finalSetup.entry + tpSign * risk * 3.0).toFixed(5));
     finalSetup.takeProfit4 = Number((finalSetup.entry + tpSign * risk * 4.0).toFixed(5));
 
-    // ✅ Assemble both signals
     const allSetups = result.setups && result.setups.length > 0 ? result.setups : [finalSetup];
     const primary = allSetups.find((s: any) => s.institutional?.signalRole === "primary-limit") || finalSetup;
     const paired = allSetups.find((s: any) => s.institutional?.signalRole === "paired-market") || null;
+
+    // Re-enforce fixed R-multiples on the paired trade after any safety adjustment
+    if (paired) {
+      const pRisk = Math.abs(paired.entry - paired.stopLoss);
+      const pSign = paired.direction === "long" ? 1 : -1;
+      paired.takeProfit2 = Number((paired.entry + pSign * pRisk * 2.5).toFixed(5));
+      paired.takeProfit3 = Number((paired.entry + pSign * pRisk * 3.0).toFixed(5));
+      paired.takeProfit4 = Number((paired.entry + pSign * pRisk * 4.0).toFixed(5));
+    }
 
     const mapSignal = (s: any) => ({
       direction: s.direction,
@@ -193,7 +201,7 @@ export async function POST(request: Request) {
       analysis:
         `H1 setup · M5 entry\n` +
         `Primary: ${primary.signalLabel} @ ${primary.entry}\n` +
-        (paired ? `Paired: ${paired.signalLabel} @ current (TP = ${paired.takeProfit1})\n` : "") +
+        (paired ? `Paired: ${paired.signalLabel} @ current (TP = ${paired.takeProfit1}, SL = ${paired.stopLoss})\n` : "") +
         `TP1 1.5R: ${primary.takeProfit1}\n` +
         `TP2 2.5R: ${primary.takeProfit2}\n` +
         `TP3 3.0R: ${primary.takeProfit3}\n` +

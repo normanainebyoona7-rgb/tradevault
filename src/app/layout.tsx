@@ -14,15 +14,32 @@ export const metadata: Metadata = {
   title: "TradeVault - Forex Trade Journal & Calculator",
   description:
     "Track trades, analyze performance, and calculate position sizes with AI signals.",
+  manifest: "/manifest.json",
+  applicationName: "TradeVault",
+  appleWebApp: {
+    capable: true,
+    title: "TradeVault",
+    statusBarStyle: "black-translucent",
+  },
   icons: {
-    icon: [{ url: "/brand-mark.svg", type: "image/svg+xml" }],
+    icon: [
+      { url: "/brand-mark.svg", type: "image/svg+xml" },
+      { url: "/manifest-icon-192.maskable.png", sizes: "192x192", type: "image/png" },
+      { url: "/manifest-icon-512.maskable.png", sizes: "512x512", type: "image/png" },
+    ],
     shortcut: "/brand-mark.svg",
-    apple: "/apple-touch-icon.png",
+    apple: [
+      { url: "/apple-icon-180.png", sizes: "180x180" },
+    ],
   },
 };
 
 export const viewport: Viewport = {
   themeColor: "#059669",
+  width: "device-width",
+  initialScale: 1,
+  maximumScale: 5,
+  userScalable: true,
 };
 
 const themeInitScript = `
@@ -36,6 +53,18 @@ const themeInitScript = `
 })();
 `;
 
+const swRegisterScript = `
+(function () {
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('/sw.js').catch(function (err) {
+        console.warn('SW registration failed:', err);
+      });
+    });
+  }
+})();
+`;
+
 export default function RootLayout({
   children,
 }: {
@@ -46,6 +75,9 @@ export default function RootLayout({
       <body className="font-sans">
         <Script id="tradevault-theme" strategy="beforeInteractive">
           {themeInitScript}
+        </Script>
+        <Script id="tradevault-sw" strategy="afterInteractive">
+          {swRegisterScript}
         </Script>
         <ThemeProvider>{children}</ThemeProvider>
       </body>

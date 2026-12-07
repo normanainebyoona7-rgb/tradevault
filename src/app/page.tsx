@@ -13,6 +13,7 @@ import {
   Calculator,
   Check,
   Crown,
+  Download,
   Globe2,
   ShieldCheck,
   Sparkles,
@@ -105,8 +106,15 @@ const stats = [
   { value: "4.9/5", label: "Average rating" },
 ];
 
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
+
 export default function LandingPage() {
   const [freeSignals, setFreeSignals] = useState<any[]>([]);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isInstalled, setIsInstalled] = useState(false);
 
   useEffect(() => {
     fetch("/api/signals")
@@ -131,6 +139,41 @@ export default function LandingPage() {
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    // Capture the browser's native install prompt
+    const handler = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener("beforeinstallprompt", handler);
+
+    // Hide button if already installed
+    const installedHandler = () => setIsInstalled(true);
+    window.addEventListener("appinstalled", installedHandler);
+
+    // Also check if running in standalone mode (already installed)
+    if (window.matchMedia("(display-mode: standalone)").matches) {
+      setIsInstalled(true);
+    }
+
+    return () => {
+      window.removeEventListener("beforeinstallprompt", handler);
+      window.removeEventListener("appinstalled", installedHandler);
+    };
+  }, []);
+
+  const handleInstall = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const result = await installPrompt.userChoice;
+    if (result.outcome === "accepted") {
+      setIsInstalled(true);
+    }
+    setInstallPrompt(null);
+  };
+
+  const showInstallButton = !isInstalled && installPrompt !== null;
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -197,6 +240,17 @@ export default function LandingPage() {
                 Start journaling free
                 <ArrowRight className="h-4 w-4" />
               </Link>
+
+              {showInstallButton && (
+                <button
+                  onClick={handleInstall}
+                  className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-primary/30 bg-primary/5 px-6 text-sm font-semibold text-primary shadow-sm transition-colors hover:bg-primary/10 sm:w-auto"
+                >
+                  <Download className="h-4 w-4" />
+                  Install TradeVault
+                </button>
+              )}
+
               <Link
                 href="/calculator"
                 className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-border bg-card px-6 text-sm font-semibold text-foreground shadow-sm transition-colors hover:bg-muted sm:w-auto"
