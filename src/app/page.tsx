@@ -184,7 +184,8 @@ export default function LandingPage() {
     setInstallPrompt(null);
   };
 
-  const showInstallButton = !isInstalled && (installPrompt !== null || isIOS);
+  // This ensures the button shows on iOS and Android even before the prompt fires
+  const showInstallButton = !isInstalled && (installPrompt !== null || isIOS || /android/i.test(navigator.userAgent));
 
   return (
     <div className="min-h-screen bg-background text-foreground">
