@@ -160,8 +160,6 @@ function detectICT2022(candles: Candle[], direction: SignalDirection, pair: stri
 
   const entry = (fvgTop + fvgBottom) / 2;
   const buffer = Math.max(pipSize(pair) * 2, calcATR(candles) * 0.1);
-  
-  // Safe extraction of sweep price
   const sweepPrice = (sweep as any).price || (sweep as any).level || (sweep as any).sweepPrice || 0;
   const slPrice = direction === "long" ? sweepPrice - buffer : sweepPrice + buffer;
 
@@ -175,19 +173,26 @@ function detectICT2022(candles: Candle[], direction: SignalDirection, pair: stri
 }
 
 /**
- * 2. FALLBACK: Find the nearest unmitigated M5 FVG and enter at the 50% midpoint.
+ * 2. FALLBACK: Find the nearest FRESH (unmitigated) M5 FVG and enter at the 50% midpoint.
  */
 function detectFvgFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
   const fvgs = overlays.fvgs ?? [];
+  
   const validFvgs = fvgs.filter(f => {
     const isDir = direction === "long" ? f.type === "bullish" : f.type === "bearish";
     const isBelow = direction === "long" ? f.top < currentPrice : f.bottom > currentPrice;
-    return isDir && isBelow;
+    
+    // ⭐ MITIGATION CHECK: Did the price already touch this FVG?
+    const alreadyTouched = candles.slice(f.index + 1).some(c => {
+      return direction === "long" ? c.low <= f.top : c.high >= f.bottom;
+    });
+
+    return isDir && isBelow && !alreadyTouched;
   }).sort((a, b) => Math.abs(currentPrice - ((a.top + a.bottom)/2)) - Math.abs(currentPrice - ((b.top + b.bottom)/2)));
 
   if (validFvgs.length === 0) return null;
   const fvg = validFvgs[0];
-  const entry = (fvg.top + fvg.bottom) / 2; // 50% CE Sniper Entry
+  const entry = (fvg.top + fvg.bottom) / 2;
   const slPrice = direction === "long" ? fvg.bottom - calcATR(candles) * 0.5 : fvg.top + calcATR(candles) * 0.5;
   const risk = Math.abs(entry - slPrice);
   const takeProfit1 = direction === "long" ? entry + risk * 2 : entry - risk * 2;
@@ -196,19 +201,26 @@ function detectFvgFallback(candles: Candle[], direction: SignalDirection, overla
 }
 
 /**
- * 3. FALLBACK: Find the nearest M5 Order Block and enter at the 50% midpoint.
+ * 3. FALLBACK: Find the nearest FRESH (unmitigated) M5 Order Block and enter at the 50% midpoint.
  */
 function detectObFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
   const obs = overlays.orderBlocks ?? [];
+  
   const validObs = obs.filter(o => {
     const isDir = direction === "long" ? o.type === "bullish" : o.type === "bearish";
     const isBelow = direction === "long" ? o.top < currentPrice : o.bottom > currentPrice;
-    return isDir && isBelow;
+    
+    // ⭐ MITIGATION CHECK: Did the price already touch this OB?
+    const alreadyTouched = candles.slice(o.index + 1).some(c => {
+      return direction === "long" ? c.low <= o.top : c.high >= o.bottom;
+    });
+
+    return isDir && isBelow && !alreadyTouched;
   }).sort((a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top));
 
   if (validObs.length === 0) return null;
   const ob = validObs[0];
-  const entry = (ob.top + ob.bottom) / 2; // 50% OB Sniper Entry
+  const entry = (ob.top + ob.bottom) / 2;
   const slPrice = direction === "long" ? ob.bottom - calcATR(candles) * 0.5 : ob.top + calcATR(candles) * 0.5;
   const risk = Math.abs(entry - slPrice);
   const takeProfit1 = direction === "long" ? entry + risk * 2 : entry - risk * 2;
@@ -233,14 +245,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction = last.close >= last.open ? "long" : "short";
   }
 
-  // THE CASCADE: Try every sniper method until one works
+  // THE CASCADE: Try every sniper method until one works. None of them will return mitigated zones.
   let setup = detectICT2022(m5Candles, direction, input.pair);
   if (!setup) setup = detectFvgFallback(m5Candles, direction, input.overlays, input.currentPrice);
   if (!setup) setup = detectObFallback(m5Candles, direction, input.overlays, input.currentPrice);
   
-  // If absolutely nothing exists, return null to tell the user to wait.
   if (!setup) {
-    return { setup: null, setups: [], reason: "No M5 FVG or OB found. Waiting for structure to form.", notes: [] };
+    return { setup: null, setups: [], reason: "No fresh (unmitigated) M5 FVG or OB found. Waiting for structure.", notes: [] };
   }
 
   const risk = Math.abs(setup.entry - setup.slPrice);
@@ -319,10 +330,67 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     priceVerification: input.verifiedPrice,
   };
 
+  // ✅ PAIRED IMMEDIATE MARKET ENTRY (Locks in the current price)
+  const currentPrice = input.currentPrice;
+  const isMarketBuy = direction === "long";
+  const pairedDirection = direction;
+  const pairedSl = direction === "long" ? currentPrice - risk : currentPrice + risk;
+  
+  const pairedMarket: TradingSignal = {
+    pair: input.pair,
+    timeframe: "5m",
+    timestamp: m5Candles.at(-1)!.time,
+    direction: pairedDirection,
+    orderType: "market",
+    signalLabel: isMarketBuy ? "MARKET BUY" : "MARKET SELL",
+    entry: roundTo(input.pair, currentPrice),
+    stopLoss: roundTo(input.pair, pairedSl),
+    takeProfit1: roundTo(input.pair, setup.entry), // Target is the limit order
+    takeProfit2: roundTo(input.pair, setup.entry + sign * risk * 1.5),
+    takeProfit3: roundTo(input.pair, setup.entry + sign * risk * 2.0),
+    takeProfit4: roundTo(input.pair, setup.entry + sign * risk * 3.0),
+    riskPips: Math.round(risk / pip),
+    rewardPips: [1.0, 2.0, 3.0, 4.0],
+    riskReward: ["1:1", "1:2", "1:3", "1:4"],
+    zone: {
+      type: isMarketBuy ? "demand" : "supply",
+      top: currentPrice + calcATR(m5Candles) * 0.2,
+      bottom: currentPrice - calcATR(m5Candles) * 0.2,
+      strength: 80,
+      distanceToPrice: 0,
+      formedAt: m5Candles.at(-1)!.time,
+      source: "order-block",
+      invalidation: "close-beyond-zone",
+    },
+    entryCandle: { type: "institutional", direction: isMarketBuy ? "bullish" : "bearish", probability: 80, reason: "Immediate Entry" },
+    confluences: { ...primary.confluences, liquiditySweepAligned: false },
+    volumeProfile: input.overlays.volumeProfile,
+    fvgSignal: null,
+    confidence: "MEDIUM",
+    score: 80,
+    setupId: `market-${Date.now()}`,
+    riskTimeframe: "5m",
+    riskBasis: "Immediate Market Entry",
+    notes: [
+      `Immediate ${isMarketBuy ? "BUY" : "SELL"} at current price`,
+      `Target: ${setup.entry} (Limit Order)`,
+      `SL: ${pairedSl}`,
+    ],
+    fibonacci: null,
+    confirmation: { status: "partial", scoreAdjustment: 0, supporting: 1, opposing: 0, unavailable: 0, checks: [], notes: [] },
+    institutional: {
+      ...primary.institutional,
+      entrySource: "immediate-market",
+      selection: "best-valid",
+      gates: { ...primary.institutional.gates, liquiditySweep: false, freshUnmitigated: false },
+    },
+    priceVerification: input.verifiedPrice,
+  };
+
   return {
     setup: primary,
-    setups: [primary],
-    reason: `Signal generated via ${setup.source}`,
+    setups: [primary, pairedMarket],
+    reason: `Sniper Limit + Immediate Market Entry generated via ${setup.source}`,
     notes: [],
   };
 }
