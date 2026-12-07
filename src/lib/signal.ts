@@ -124,6 +124,18 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
+/**
+ * Strict Validation: A BUY LIMIT must be BELOW current price. A SELL LIMIT must be ABOVE current price.
+ */
+function isValidLimitSide(direction: SignalDirection, entry: number, currentPrice: number, atr: number): boolean {
+  const buffer = atr * 0.1; // Minimum distance from current price
+  if (direction === "long") {
+    return entry < (currentPrice - buffer);
+  } else {
+    return entry > (currentPrice + buffer);
+  }
+}
+
 function detectICT2022(candles: Candle[], direction: SignalDirection, pair: string): any {
   if (candles.length < 30) return null;
   const sweeps = detectLiquiditySweeps(candles, 20);
@@ -167,11 +179,10 @@ function detectFvgFallback(candles: Candle[], direction: SignalDirection, overla
   const fvgs = overlays.fvgs ?? [];
   const validFvgs = fvgs.filter(f => {
     const isDir = direction === "long" ? f.type === "bullish" : f.type === "bearish";
-    const isBelow = direction === "long" ? f.top < currentPrice : f.bottom > currentPrice;
     const alreadyTouched = candles.slice(f.index + 1).some(c => {
       return direction === "long" ? c.low <= f.top : c.high >= f.bottom;
     });
-    return isDir && isBelow && !alreadyTouched;
+    return isDir && !alreadyTouched;
   }).sort((a, b) => Math.abs(currentPrice - ((a.top + a.bottom)/2)) - Math.abs(currentPrice - ((b.top + b.bottom)/2)));
 
   if (validFvgs.length === 0) return null;
@@ -186,11 +197,10 @@ function detectObFallback(candles: Candle[], direction: SignalDirection, overlay
   const obs = overlays.orderBlocks ?? [];
   const validObs = obs.filter(o => {
     const isDir = direction === "long" ? o.type === "bullish" : o.type === "bearish";
-    const isBelow = direction === "long" ? o.top < currentPrice : o.bottom > currentPrice;
     const alreadyTouched = candles.slice(o.index + 1).some(c => {
       return direction === "long" ? c.low <= o.top : c.high >= o.bottom;
     });
-    return isDir && isBelow && !alreadyTouched;
+    return isDir && !alreadyTouched;
   }).sort((a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top));
 
   if (validObs.length === 0) return null;
@@ -215,8 +225,12 @@ function buildDynamicFallback(direction: SignalDirection, currentPrice: number, 
   }
 
   const range = swingHigh - swingLow;
-  const entry = direction === "long" ? swingHigh - range * 0.5 : swingLow + range * 0.5;
-  const slPrice = direction === "long" ? swingLow - (atr * 0.5) : swingHigh + (atr * 0.5);
+  // Force the entry to be on the CORRECT side of the market based on direction
+  let entry = direction === "long" ? swingHigh - range * 0.5 : swingLow + range * 0.5;
+  if (direction === "long" && entry >= currentPrice) entry = currentPrice - (atr * 0.5);
+  if (direction === "short" && entry <= currentPrice) entry = currentPrice + (atr * 0.5);
+  
+  const slPrice = direction === "long" ? entry - atr : entry + atr;
 
   return { entry, slPrice, fvgTop: entry + (atr * 0.2), fvgBottom: entry - (atr * 0.2), fvgIndex: candles.length - 1, sweep: null, score: 50, source: "fib-fallback" };
 }
@@ -229,6 +243,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const m5Candles = input.candles;
   const h1Candles = input.h1Candles ?? input.candles;
   const h1Structure = input.mtf.h1Structure ?? detectMarketStructure(h1Candles);
+  const atr = calcATR(m5Candles, 14);
 
   let direction: SignalDirection = "long";
   if (h1Structure.trend === "bearish") direction = "short";
@@ -237,15 +252,28 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction = last.close >= last.open ? "long" : "short";
   }
 
+  // THE CASCADE: Try every method. Validate the side of the market for each.
   let setup = detectICT2022(m5Candles, direction, input.pair);
-  if (!setup) setup = detectFvgFallback(m5Candles, direction, input.overlays, input.currentPrice);
-  if (!setup) setup = detectObFallback(m5Candles, direction, input.overlays, input.currentPrice);
+  
+  // If ICT setup is on the wrong side, reject it.
+  if (setup && !isValidLimitSide(direction, setup.entry, input.currentPrice, atr)) setup = null;
+
+  if (!setup) {
+    setup = detectFvgFallback(m5Candles, direction, input.overlays, input.currentPrice);
+    if (setup && !isValidLimitSide(direction, setup.entry, input.currentPrice, atr)) setup = null;
+  }
+
+  if (!setup) {
+    setup = detectObFallback(m5Candles, direction, input.overlays, input.currentPrice);
+    if (setup && !isValidLimitSide(direction, setup.entry, input.currentPrice, atr)) setup = null;
+  }
+
+  // Guaranteed fallback forces the entry to the correct side.
   if (!setup) setup = buildDynamicFallback(direction, input.currentPrice, m5Candles, input.pair);
 
   const risk = Math.abs(setup.entry - setup.slPrice);
   const pip = pipSize(input.pair);
   const riskPips = Math.round(risk / pip);
-  const sign = direction === "long" ? 1 : -1;
 
   const swingHigh = direction === "long" ? setup.entry + (risk * 3) : setup.entry + (risk * 2);
   const swingLow = direction === "long" ? setup.entry - (risk * 2) : setup.entry - (risk * 3);
@@ -309,9 +337,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     notes: [
       `Direction: ${direction.toUpperCase()}`,
       `Source: ${setup.source.toUpperCase()}`,
-      `Entry (50% Midpoint): ${setup.entry}`,
+      `Entry: ${setup.entry}`,
       `SL: ${setup.slPrice}`,
-      `TPs based on Fibonacci Extensions`,
     ],
     fibonacci: {
       swingLow: roundTo(input.pair, Math.min(swingLow, swingHigh)),
@@ -335,7 +362,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     priceVerification: input.verifiedPrice,
   };
 
-  // RETURN ONLY THE ONE LIMIT ORDER. NO PAIRED MARKET ENTRY.
   return {
     setup: primary,
     setups: [primary],
