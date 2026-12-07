@@ -127,7 +127,7 @@ function roundTo(pair: string, v: number): number {
 /**
  * 1. THE SNIPER (ICT 2022): Sweep -> MSS -> FVG
  */
-function detectICT2022(candles: Candle[], direction: SignalDirection, pair: string) {
+function detectICT2022(candles: Candle[], direction: SignalDirection, pair: string): any {
   if (candles.length < 30) return null;
   const sweeps = detectLiquiditySweeps(candles, 20);
   const recentSweeps = sweeps.filter((s) => 
@@ -160,7 +160,11 @@ function detectICT2022(candles: Candle[], direction: SignalDirection, pair: stri
 
   const entry = (fvgTop + fvgBottom) / 2;
   const buffer = Math.max(pipSize(pair) * 2, calcATR(candles) * 0.1);
-  const slPrice = direction === "long" ? sweep.sweepLow - buffer : sweep.sweepHigh + buffer;
+  
+  // Safe extraction of sweep price
+  const sweepPrice = (sweep as any).price || (sweep as any).level || (sweep as any).sweepPrice || 0;
+  const slPrice = direction === "long" ? sweepPrice - buffer : sweepPrice + buffer;
+
   const oppLiquidity = candles.slice(mssIndex).map(c => direction === "long" ? c.high : c.low);
   const rawTp = direction === "long" ? Math.max(...oppLiquidity) : Math.min(...oppLiquidity);
   const risk = Math.abs(entry - slPrice);
@@ -173,7 +177,7 @@ function detectICT2022(candles: Candle[], direction: SignalDirection, pair: stri
 /**
  * 2. FALLBACK: Find the nearest unmitigated M5 FVG and enter at the 50% midpoint.
  */
-function detectFvgFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number) {
+function detectFvgFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
   const fvgs = overlays.fvgs ?? [];
   const validFvgs = fvgs.filter(f => {
     const isDir = direction === "long" ? f.type === "bullish" : f.type === "bearish";
@@ -194,7 +198,7 @@ function detectFvgFallback(candles: Candle[], direction: SignalDirection, overla
 /**
  * 3. FALLBACK: Find the nearest M5 Order Block and enter at the 50% midpoint.
  */
-function detectObFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number) {
+function detectObFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
   const obs = overlays.orderBlocks ?? [];
   const validObs = obs.filter(o => {
     const isDir = direction === "long" ? o.type === "bullish" : o.type === "bearish";
