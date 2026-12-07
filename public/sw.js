@@ -1,14 +1,29 @@
-// Minimal service worker — required for PWA installability
-self.addEventListener("install", (event) => {
+﻿const CACHE_NAME = 'tradevault-v1';
+const ASSETS = [
+  '/',
+  '/manifest.json',
+  '/brand-mark.svg',
+  '/icon-192.png',
+  '/icon-512.png'
+];
+
+self.addEventListener('install', (event) => {
   self.skipWaiting();
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => {
+      return cache.addAll(ASSETS);
+    })
+  );
 });
 
-self.addEventListener("activate", (event) => {
+self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
 
-// A fetch handler is required for the browser to consider the app installable
-self.addEventListener("fetch", (event) => {
-  // Pass-through — no caching, just satisfy the installability requirement
-  return;
+self.addEventListener('fetch', (event) => {
+  event.respondWith(
+    caches.match(event.request).then((response) => {
+      return response || fetch(event.request);
+    })
+  );
 });
