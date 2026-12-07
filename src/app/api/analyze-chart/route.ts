@@ -32,7 +32,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
-    // Fetch H1 for trend, M5 for sniper entry
     const [h1Data, m5Data] = await Promise.all([
       getCandlesWithSource(pair, "1H", 200),
       getCandlesWithSource(pair, "5m", 300),
@@ -84,14 +83,15 @@ export async function POST(request: Request) {
     if (!result.setup) {
       return NextResponse.json({
         status: "neutral",
-        message: result.reason || "No valid setup found. Waiting for structure.",
+        message: result.reason || "No setup found.",
         mtf,
         signal: null,
       });
     }
 
     const primary = result.setup;
-    const allSetups = result.setups && result.setups.length > 0 ? result.setups : [primary];
+    // ✅ FORCE ONLY ONE SIGNAL
+    const allSetups = [primary];
 
     const mapSignal = (s: any) => ({
       direction: s.direction,
@@ -119,8 +119,6 @@ export async function POST(request: Request) {
       analysis:
         `🎯 SNIPER SETUP\n` +
         `Order: ${primary.signalLabel} @ ${primary.entry}\n` +
-        `SL: ${primary.stopLoss}\n` +
-        `Source: ${primary.institutional?.entrySource ?? "structural"}\n` +
         `TP1: ${primary.takeProfit1}\n` +
         `TP2: ${primary.takeProfit2}\n` +
         `TP3: ${primary.takeProfit3}\n` +

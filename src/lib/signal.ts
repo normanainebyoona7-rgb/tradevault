@@ -124,9 +124,6 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-/**
- * 1. THE SNIPER (ICT 2022): Sweep -> MSS -> FVG
- */
 function detectICT2022(candles: Candle[], direction: SignalDirection, pair: string): any {
   if (candles.length < 30) return null;
   const sweeps = detectLiquiditySweeps(candles, 20);
@@ -166,9 +163,6 @@ function detectICT2022(candles: Candle[], direction: SignalDirection, pair: stri
   return { entry, slPrice, fvgTop, fvgBottom, fvgIndex, sweep, score: 95, source: "ict-sniper" };
 }
 
-/**
- * 2. FALLBACK: Find the nearest FRESH (unmitigated) M5 FVG.
- */
 function detectFvgFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
   const fvgs = overlays.fvgs ?? [];
   const validFvgs = fvgs.filter(f => {
@@ -188,9 +182,6 @@ function detectFvgFallback(candles: Candle[], direction: SignalDirection, overla
   return { entry, slPrice, fvgTop: fvg.top, fvgBottom: fvg.bottom, fvgIndex: fvg.index, sweep: null, score: 85, source: "fvg-sniper" };
 }
 
-/**
- * 3. FALLBACK: Find the nearest FRESH (unmitigated) M5 Order Block.
- */
 function detectObFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
   const obs = overlays.orderBlocks ?? [];
   const validObs = obs.filter(o => {
@@ -210,12 +201,8 @@ function detectObFallback(candles: Candle[], direction: SignalDirection, overlay
   return { entry, slPrice, fvgTop: ob.top, fvgBottom: ob.bottom, fvgIndex: ob.index, sweep: null, score: 75, source: "ob-sniper" };
 }
 
-/**
- * 4. ULTIMATE FALLBACK: Dynamic Fibonacci Retracement (Guarantees a Limit Order)
- */
 function buildDynamicFallback(direction: SignalDirection, currentPrice: number, candles: Candle[], pair: string): any {
   const atr = calcATR(candles, 14);
-  // Find recent swing high/low for the fib anchor
   const swings = detectSwingPoints(candles, 5);
   let swingHigh = currentPrice + (atr * 2);
   let swingLow = currentPrice - (atr * 2);
@@ -228,20 +215,10 @@ function buildDynamicFallback(direction: SignalDirection, currentPrice: number, 
   }
 
   const range = swingHigh - swingLow;
-  // Enter at 50% retracement of the current range
   const entry = direction === "long" ? swingHigh - range * 0.5 : swingLow + range * 0.5;
   const slPrice = direction === "long" ? swingLow - (atr * 0.5) : swingHigh + (atr * 0.5);
 
-  return { 
-    entry, 
-    slPrice, 
-    fvgTop: entry + (atr * 0.2), 
-    fvgBottom: entry - (atr * 0.2), 
-    fvgIndex: candles.length - 1, 
-    sweep: null, 
-    score: 50, 
-    source: "fib-fallback" 
-  };
+  return { entry, slPrice, fvgTop: entry + (atr * 0.2), fvgBottom: entry - (atr * 0.2), fvgIndex: candles.length - 1, sweep: null, score: 50, source: "fib-fallback" };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -253,7 +230,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const h1Candles = input.h1Candles ?? input.candles;
   const h1Structure = input.mtf.h1Structure ?? detectMarketStructure(h1Candles);
 
-  // Direction ALWAYS resolves
   let direction: SignalDirection = "long";
   if (h1Structure.trend === "bearish") direction = "short";
   else if (h1Structure.trend === "neutral") {
@@ -261,7 +237,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction = last.close >= last.open ? "long" : "short";
   }
 
-  // THE CASCADE: Try every method. The final method is GUARANTEED to return a setup.
   let setup = detectICT2022(m5Candles, direction, input.pair);
   if (!setup) setup = detectFvgFallback(m5Candles, direction, input.overlays, input.currentPrice);
   if (!setup) setup = detectObFallback(m5Candles, direction, input.overlays, input.currentPrice);
@@ -272,7 +247,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const riskPips = Math.round(risk / pip);
   const sign = direction === "long" ? 1 : -1;
 
-  // ⭐ FIBONACCI LOGIC
   const swingHigh = direction === "long" ? setup.entry + (risk * 3) : setup.entry + (risk * 2);
   const swingLow = direction === "long" ? setup.entry - (risk * 2) : setup.entry - (risk * 3);
   const range = Math.abs(swingHigh - swingLow);
@@ -361,62 +335,11 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     priceVerification: input.verifiedPrice,
   };
 
-  // ✅ PAIRED IMMEDIATE MARKET ENTRY
-  const currentPrice = input.currentPrice;
-  const isMarketBuy = direction === "long";
-  const pairedSl = direction === "long" ? currentPrice - risk : currentPrice + risk;
-  
-  const pairedMarket: TradingSignal = {
-    pair: input.pair,
-    timeframe: "5m",
-    timestamp: m5Candles.at(-1)!.time,
-    direction,
-    orderType: "market",
-    signalLabel: isMarketBuy ? "MARKET BUY" : "MARKET SELL",
-    entry: roundTo(input.pair, currentPrice),
-    stopLoss: roundTo(input.pair, pairedSl),
-    takeProfit1: roundTo(input.pair, setup.entry), // Target is the limit order
-    takeProfit2: roundTo(input.pair, fibTps[0]),
-    takeProfit3: roundTo(input.pair, fibTps[1]),
-    takeProfit4: roundTo(input.pair, fibTps[2]),
-    riskPips: Math.round(risk / pip),
-    rewardPips: [1.0, 2.0, 3.0, 4.0],
-    riskReward: ["1:1", "1:2", "1:3", "1:4"],
-    zone: {
-      type: isMarketBuy ? "demand" : "supply",
-      top: currentPrice + calcATR(m5Candles) * 0.2,
-      bottom: currentPrice - calcATR(m5Candles) * 0.2,
-      strength: 80,
-      distanceToPrice: 0,
-      formedAt: m5Candles.at(-1)!.time,
-      source: "order-block",
-      invalidation: "close-beyond-zone",
-    },
-    entryCandle: { type: "institutional", direction: isMarketBuy ? "bullish" : "bearish", probability: 80, reason: "Immediate Entry" },
-    confluences: { ...primary.confluences, liquiditySweepAligned: false },
-    volumeProfile: input.overlays.volumeProfile,
-    fvgSignal: null,
-    confidence: "MEDIUM",
-    score: 80,
-    setupId: `market-${Date.now()}`,
-    riskTimeframe: "5m",
-    riskBasis: "Immediate Market Entry",
-    notes: [`Immediate ${isMarketBuy ? "BUY" : "SELL"}`, `Target: ${setup.entry} (Limit Order)`],
-    fibonacci: primary.fibonacci,
-    confirmation: { status: "partial", scoreAdjustment: 0, supporting: 1, opposing: 0, unavailable: 0, checks: [], notes: [] },
-    institutional: {
-      ...primary.institutional,
-      entrySource: "immediate-market",
-      selection: "best-valid",
-      gates: { ...primary.institutional.gates, liquiditySweep: false, freshUnmitigated: false },
-    },
-    priceVerification: input.verifiedPrice,
-  };
-
+  // RETURN ONLY THE ONE LIMIT ORDER. NO PAIRED MARKET ENTRY.
   return {
     setup: primary,
-    setups: [primary, pairedMarket],
-    reason: `Sniper Setup + Immediate Entry generated via ${setup.source}`,
+    setups: [primary],
+    reason: `Sniper Setup generated via ${setup.source}`,
     notes: [],
   };
 }
