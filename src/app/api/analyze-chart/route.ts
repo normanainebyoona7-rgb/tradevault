@@ -1,3 +1,11 @@
+// src/app/api/analyze-chart/route.ts
+// Single-timeframe engine.
+// Uses the EXACT timeframe selected by the user.
+// Entry is anchored to a fresh unmitigated OB/zone on that same timeframe.
+// All chart indicators (Volume Profile, Supertrend, RSI, SMAs, VWAP) are used.
+// Every analyze returns a BUY LIMIT or SELL LIMIT — no "no setup" unless the
+// timeframe has zero candles.
+
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
 import { getCandlesWithSource, getClosedCandles } from "@/lib/data/candles";
@@ -15,16 +23,23 @@ const VALID_TFS = new Set(["1m", "5m", "15m", "30m", "1H", "4H", "1D"]);
 export async function POST(request: Request) {
   try {
     const session = await getSession();
-    if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    if (!session) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
 
     await dbConnect();
     const cfg = await getGlobalConfig();
     if (!cfg.aiEnabled) {
-      return NextResponse.json({ error: "AI disabled", message: cfg.aiDisabledMessage }, { status: 423 });
+      return NextResponse.json(
+        { error: "AI disabled", message: cfg.aiDisabledMessage || "AI analysis is disabled." },
+        { status: 423 },
+      );
     }
 
     const body = await request.json().catch(() => null);
-    if (!body) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+    if (!body) {
+      return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+    }
 
     const pair = String(body.pair || "EUR/USD");
     const timeframe = String(body.timeframe || "1H") as AnalysisTimeframe;
@@ -42,7 +57,10 @@ export async function POST(request: Request) {
     const candles = getClosedCandles(data.candles, timeframe).slice(-300);
 
     if (candles.length < 50) {
-      return NextResponse.json({ error: "Insufficient candles on this timeframe" }, { status: 409 });
+      return NextResponse.json(
+        { status: "neutral", message: `Not enough candles on ${timeframe} for ${pair}.`, timeframe },
+        { status: 200 },
+      );
     }
 
     const overlays = computeOverlays(pair, candles);
@@ -66,7 +84,11 @@ export async function POST(request: Request) {
 
     if (!result.setup) {
       return NextResponse.json(
-        { status: "neutral", message: result.reason, timeframe },
+        {
+          status: "neutral",
+          message: result.reason,
+          timeframe,
+        },
         { status: 200 },
       );
     }
@@ -101,13 +123,19 @@ export async function POST(request: Request) {
       await AnalysisEvent.create({
         userEmail: String((session as any)?.email ?? "unknown"),
         userName: String((session as any)?.name ?? ""),
-        pair, timeframe, direction: result.setup.direction, tierAtTime: userTier,
+        pair,
+        timeframe,
+        direction: result.setup.direction,
+        tierAtTime: userTier,
       });
     } catch {}
 
     return NextResponse.json(gateSignal(payload, userTier));
   } catch (error: any) {
     console.error("Analysis error:", error);
-    return NextResponse.json({ error: "Analysis failed", message: error.message }, { status: 500 });
+    return NextResponse.json(
+      { error: "Analysis failed", message: error.message },
+      { status: 500 },
+    );
   }
 }

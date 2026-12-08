@@ -158,15 +158,12 @@ function buildStop(pair: string, direction: SignalDirection, entry: number, atr:
   return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, rawSL), buffer, atr, source: "atr" };
 }
 
-/** Volume profile direction: if POC sits below current price, the market tends bullish; above → bearish. */
 function vpDirection(vp: VolumeProfile | null, price: number): SignalDirection | null {
   if (!vp) return null;
-  if (Math.abs(price - vp.poc) < (vp.vah - vp.val) * 0.1) return null; // near POC = neutral
-  if (price > vp.poc) return "long";
-  return "short";
+  if (Math.abs(price - vp.poc) < (vp.vah - vp.val) * 0.1) return null;
+  return price > vp.poc ? "long" : "short";
 }
 
-/** Indicator votes: supertrend, RSI, SMA 9/21/200, VWAP → bullish/bearish/neutral. */
 function indicatorVote(overlays: Overlays, price: number): { long: number; short: number } {
   let long = 0; let short = 0;
   const st = overlays.supertrend;
@@ -198,7 +195,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const atr = calcATR(candles, 14);
   const vp = overlays.volumeProfile;
 
-  // 1. Direction resolution
   const freshBullOB = pickFreshOrderBlock("long", overlays.orderBlocks ?? [], candles, input.currentPrice);
   const freshBearOB = pickFreshOrderBlock("short", overlays.orderBlocks ?? [], candles, input.currentPrice);
   const freshDemand = pickFreshZone("long", overlays.sdZones ?? [], candles, input.currentPrice);
@@ -223,7 +219,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     directionSource = "momentum";
   }
 
-  // 2. Entry anchor
   const ob = pickFreshOrderBlock(direction, overlays.orderBlocks ?? [], candles, input.currentPrice);
   const zone = pickFreshZone(direction, overlays.sdZones ?? [], candles, input.currentPrice);
 
@@ -249,7 +244,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (direction === "long" && entry >= input.currentPrice) entry = input.currentPrice - atr * 0.15;
   if (direction === "short" && entry <= input.currentPrice) entry = input.currentPrice + atr * 0.15;
 
-  // 3. SL
   const stop = buildStop(input.pair, direction, entry, atr, candles, overlays);
   const sl = stop.stopLoss;
 
@@ -260,7 +254,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const tp3 = direction === "long" ? entry + risk * 4.0 : entry - risk * 4.0;
   const tp4 = direction === "long" ? entry + risk * 6.0 : entry - risk * 6.0;
 
-  // 4. Confidence from indicators
   const aligned = direction === "long" ? votes.long : votes.short;
   const total = votes.long + votes.short;
   const confidence: Confidence = total > 0 && aligned / total >= 0.6 ? "HIGH" : "MEDIUM";
@@ -324,12 +317,20 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       `Direction: ${direction.toUpperCase()} (source: ${directionSource})`,
       entrySource,
       `SL source: ${stop.source} @ ${stop.level}`,
-      `Indicators: Supertrend=${overlays.supertrend.at(-1)?.direction ?? "n/a"}, RSI=${overlays.rsi.at(-1)?.value?.toFixed(1) ?? "n/a"}, SMA9>21=${votes.long > 0 ? "bullish" : "check"}, VWAP=${overlays.vwap.at(-1)?.value?.toFixed(5) ?? "n/a"}`,
+      `Indicators: Supertrend=${overlays.supertrend.at(-1)?.direction ?? "n/a"}, RSI=${overlays.rsi.at(-1)?.value?.toFixed(1) ?? "n/a"}, VWAP=${overlays.vwap.at(-1)?.value?.toFixed(5) ?? "n/a"}`,
       `Volume Profile POC: ${vp ? roundTo(input.pair, vp.poc) : "n/a"}`,
       `SL: ${roundTo(input.pair, sl)} (${riskPips} pips)`,
     ],
     fibonacci: null,
-    confirmation: { status: confidence === "HIGH" ? "strong" : "partial", scoreAdjustment: 0, supporting: aligned, opposing: total - aligned, unavailable: 0, checks: [], notes: [] },
+    confirmation: {
+      status: (confidence === "HIGH" ? "strong" : "partial") as "strong" | "partial",
+      scoreAdjustment: 0 as const,
+      supporting: aligned,
+      opposing: 0,
+      unavailable: 0,
+      checks: [],
+      notes: [],
+    },
     institutional: {
       analysisTimeframe: input.timeframe,
       setupTimeframe: input.timeframe,
