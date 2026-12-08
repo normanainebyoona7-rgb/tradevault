@@ -4,6 +4,7 @@ import type { VerifiedPrice } from "@/lib/analysis";
 import { pipSize, priceDecimals } from "@/lib/pairs";
 import {
   detectMarketStructure,
+  detectSwingPoints,
   type LiquiditySweep,
   type MarketStructure,
   type PremiumDiscount,
@@ -30,7 +31,7 @@ export interface InstitutionalMetadata {
   structure: MarketStructure; premiumDiscount: PremiumDiscount | null; supplyDemand: SupplyDemandZone | null;
   orderBlock: InstitutionalOrderBlock | null; volumeProfile: VolumeProfile | null; pocEntry: boolean;
   liquidityLevel: number; atrBuffer: number; fib: any | null; fvgRetest: any | null;
-  slSource: "liquidity" | "orderblock" | "fvg" | "atr";
+  slSource: "swing" | "liquidity" | "orderblock" | "fvg" | "atr";
   tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio" | "fibonacci")[];
   entrySource: string; directionSource: "H1" | "M5" | "zone";
   gates: {
@@ -68,7 +69,6 @@ export interface InstitutionalSignalInput {
   pair: string; timeframe: AnalysisTimeframe; candles: Candle[]; overlays: Overlays;
   verifiedPrice?: VerifiedPrice; currentPrice: number; mtf: MTFContext;
   h1Candles?: Candle[]; h1Overlays?: Overlays;
-  /** Zones the user can see on the chart */
   drawnZones?: SupplyDemandZone[];
   chartTimeframe?: string;
 }
@@ -92,75 +92,68 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-/**
- * Build the stop loss from the nearest liquidity level behind the trade.
- * 1. liquidityZones (chart's liquidity pools)
- * 2. sdZones (drawn supply/demand zone edge)
- * 3. orderBlocks (chart OB edges)
- * 4. fvgs (chart FVGs)
- * 5. ATR fallback
- *
- * The SL is placed behind the level with a fixed ATR buffer, and the distance
- * is guaranteed to be at least 1.5 ATR.
- */
-function buildLiquidityStop(
+function buildSwingStop(
   pair: string,
   direction: SignalDirection,
   entry: number,
   atr: number,
+  candles: Candle[],
   overlays: Overlays,
   drawnZones: SupplyDemandZone[],
   activeZone: SupplyDemandZone,
-): { stopLoss: number; level: number; buffer: number; atr: number; source: "liquidity" | "orderblock" | "fvg" | "atr" } {
+): { stopLoss: number; level: number; buffer: number; atr: number; source: "swing" | "liquidity" | "orderblock" | "fvg" | "atr" } {
   const buffer = atr * 0.5;
-  const minDistance = atr * 1.5;
+  const minDistance = atr * 2.0;
 
-  // Collect liquidity levels from the chart (all sources)
-  const liqCandidates: { price: number; source: "liquidity" | "orderblock" | "fvg" }[] = [];
+  const swings = detectSwingPoints(candles, 2);
+  const swingCandidates: { price: number; source: "swing" | "liquidity" | "orderblock" | "fvg" }[] = [];
 
-  // 1. Chart liquidity zones (swings / liquidity pools)
+  for (const s of swings) {
+    if (direction === "long" && s.kind === "low" && s.price < entry) {
+      swingCandidates.push({ price: s.price, source: "swing" });
+    }
+    if (direction === "short" && s.kind === "high" && s.price > entry) {
+      swingCandidates.push({ price: s.price, source: "swing" });
+    }
+  }
+
   for (const l of overlays.liquidityZones ?? []) {
     if (direction === "long" && l.type === "sell_side" && l.price < entry) {
-      liqCandidates.push({ price: l.price, source: "liquidity" });
+      swingCandidates.push({ price: l.price, source: "liquidity" });
     }
     if (direction === "short" && l.type === "buy_side" && l.price > entry) {
-      liqCandidates.push({ price: l.price, source: "liquidity" });
+      swingCandidates.push({ price: l.price, source: "liquidity" });
     }
   }
 
-  // 2. Chart order block edges
   for (const ob of overlays.orderBlocks ?? []) {
     if (direction === "long" && ob.type === "bullish" && ob.bottom < entry) {
-      liqCandidates.push({ price: ob.bottom, source: "orderblock" });
+      swingCandidates.push({ price: ob.bottom, source: "orderblock" });
     }
     if (direction === "short" && ob.type === "bearish" && ob.top > entry) {
-      liqCandidates.push({ price: ob.top, source: "orderblock" });
+      swingCandidates.push({ price: ob.top, source: "orderblock" });
     }
   }
 
-  // 3. Chart FVG edges
   for (const fvg of overlays.fvgs ?? []) {
     if (direction === "long" && fvg.type === "bullish" && fvg.bottom < entry) {
-      liqCandidates.push({ price: fvg.bottom, source: "fvg" });
+      swingCandidates.push({ price: fvg.bottom, source: "fvg" });
     }
     if (direction === "short" && fvg.type === "bearish" && fvg.top > entry) {
-      liqCandidates.push({ price: fvg.top, source: "fvg" });
+      swingCandidates.push({ price: fvg.top, source: "fvg" });
     }
   }
 
-  // 4. Drawn zone opposite edge (if no external liquidity)
   if (direction === "long" && activeZone.bottom < entry) {
-    liqCandidates.push({ price: activeZone.bottom, source: "liquidity" });
+    swingCandidates.push({ price: activeZone.bottom, source: "liquidity" });
   }
   if (direction === "short" && activeZone.top > entry) {
-    liqCandidates.push({ price: activeZone.top, source: "liquidity" });
+    swingCandidates.push({ price: activeZone.top, source: "liquidity" });
   }
 
-  // Sort nearest-to-entry first
-  liqCandidates.sort((a, b) => Math.abs(entry - a.price) - Math.abs(entry - b.price));
+  swingCandidates.sort((a, b) => Math.abs(entry - a.price) - Math.abs(entry - b.price));
 
-  // First candidate whose SL distance is at least minDistance
-  for (const cand of liqCandidates) {
+  for (const cand of swingCandidates) {
     const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
     const distance = Math.abs(entry - rawSL);
     if (distance >= minDistance) {
@@ -174,22 +167,29 @@ function buildLiquidityStop(
     }
   }
 
-  // If none satisfy the minimum, use nearest with forced min distance
-  if (liqCandidates.length > 0) {
-    const near = liqCandidates[0];
-    const forced = direction === "long" ? entry - minDistance : entry + minDistance;
+  if (swingCandidates.length > 0) {
+    const nearest = swingCandidates[0];
+    const rawSL = direction === "long" ? nearest.price - buffer : nearest.price + buffer;
+    const widened = direction === "long"
+      ? Math.min(rawSL, entry - minDistance)
+      : Math.max(rawSL, entry + minDistance);
     return {
-      stopLoss: roundTo(pair, forced),
-      level: roundTo(pair, near.price),
+      stopLoss: roundTo(pair, widened),
+      level: roundTo(pair, nearest.price),
       buffer,
       atr,
-      source: near.source,
+      source: nearest.source,
     };
   }
 
-  // 5. ATR fallback
-  const sl = direction === "long" ? entry - atr * 2 : entry + atr * 2;
-  return { stopLoss: roundTo(pair, sl), level: roundTo(pair, sl), buffer, atr, source: "atr" };
+  const rawSL = direction === "long" ? entry - atr * 2.5 : entry + atr * 2.5;
+  return {
+    stopLoss: roundTo(pair, rawSL),
+    level: roundTo(pair, rawSL),
+    buffer,
+    atr,
+    source: "atr",
+  };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -204,12 +204,10 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const h1Structure = input.mtf.h1Structure ?? detectMarketStructure(h1Candles);
   const atr = calcATR(m5Candles, 14);
 
-  // 1. Use drawn zones first, then H1 zones
   const drawnZones = input.drawnZones ?? [];
   const h1Zones = input.mtf.h1Zones ?? h1Overlays.sdZones;
   const allZones: SupplyDemandZone[] = drawnZones.length > 0 ? drawnZones : h1Zones;
 
-  // 2. Direction
   let direction: SignalDirection;
   if (h1Structure.trend === "bearish") direction = "short";
   else if (h1Structure.trend === "bullish") direction = "long";
@@ -224,7 +222,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction = near.type === "demand" ? "long" : "short";
   }
 
-  // 3. Pick relevant zone
   const wantedType: SupplyDemandZone["type"] = direction === "long" ? "demand" : "supply";
   const relevantZones = allZones.filter((z) => z.type === wantedType);
   if (relevantZones.length === 0) {
@@ -245,7 +242,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const activeZone = [...relevantZones].sort((a, b) => zoneDist(a) - zoneDist(b))[0];
 
-  // 4. Entry
   const entryBuffer = atr * 0.2;
   let entry = direction === "long"
     ? activeZone.top + entryBuffer
@@ -264,14 +260,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (direction === "long" && entry >= input.currentPrice) entry = input.currentPrice - atr * 0.15;
   if (direction === "short" && entry <= input.currentPrice) entry = input.currentPrice + atr * 0.15;
 
-  // 5. SL from liquidity / OB / FVG (all chart sources)
-  const stop = buildLiquidityStop(input.pair, direction, entry, atr, input.overlays, drawnZones, activeZone);
+  const stop = buildSwingStop(input.pair, direction, entry, atr, m5Candles, input.overlays, drawnZones, activeZone);
   const sl = stop.stopLoss;
 
   const risk = Math.abs(entry - sl);
   const riskPips = Math.round(risk / pipSize(input.pair));
 
-  // 6. TPs
   const tp1 = direction === "long" ? entry + risk * 1.5 : entry - risk * 1.5;
   const tp2 = direction === "long" ? entry + risk * 2.5 : entry - risk * 2.5;
   const tp3 = direction === "long" ? entry + risk * 4.0 : entry - risk * 4.0;
@@ -321,14 +315,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     score: 100,
     setupId: `zone-${Date.now()}`,
     riskTimeframe: "5m",
-    riskBasis: `SL from ${stop.source} @ ${stop.level} + ${atr.toFixed(5)} ATR buffer`,
+    riskBasis: `SL from ${stop.source} @ ${stop.level} · ATR ${atr.toFixed(5)}`,
     notes: [
       `Direction: ${direction.toUpperCase()} (H1 ${h1Structure.trend})`,
       `Zone: ${activeZone.type.toUpperCase()} ${roundTo(input.pair, activeZone.top)} – ${roundTo(input.pair, activeZone.bottom)}`,
       `Entry: ${roundTo(input.pair, entry)} (${entrySource})`,
       `SL source: ${stop.source} @ ${stop.level}`,
-      `SL: ${roundTo(input.pair, sl)}`,
-      `Volume Profile POC: ${input.overlays.volumeProfile ? roundTo(input.pair, input.overlays.volumeProfile.poc) : "n/a"}`,
+      `SL: ${roundTo(input.pair, sl)} (${riskPips} pips)`,
     ],
     fibonacci: null,
     confirmation: { status: "strong", scoreAdjustment: 0, supporting: 3, opposing: 0, unavailable: 0, checks: [], notes: [] },
@@ -342,7 +335,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       gates: {
         institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false,
         liquiditySweep: stop.source === "liquidity", freshUnmitigated: true, structureAligned: true, premiumDiscount: true,
-        volumeProfile: !!input.overlays.volumeProfile, pocAligned: false, selectedTfLiquidityStop: stop.source === "liquidity", limitStillReachable: true,
+        volumeProfile: !!input.overlays.volumeProfile, pocAligned: false, selectedTfLiquidityStop: stop.source === "swing" || stop.source === "liquidity", limitStillReachable: true,
       },
     },
     priceVerification: input.verifiedPrice,
