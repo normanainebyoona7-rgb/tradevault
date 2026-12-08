@@ -15,8 +15,8 @@ import type { SMCFVG, SMCOrderBlock, SMCLiquidity } from "@/lib/smc-analysis";
 
 export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
-export type OrderType = "limit" | "market" | "stop";
-export type SignalLabel = "BUY LIMIT" | "SELL LIMIT" | "BUY STOP" | "SELL STOP" | "MARKET BUY" | "MARKET SELL";
+export type OrderType = "limit";
+export type SignalLabel = "BUY LIMIT" | "SELL LIMIT";
 export type Confidence = "HIGH" | "MEDIUM";
 
 export interface InstitutionalOrderBlock {
@@ -31,9 +31,9 @@ export interface InstitutionalMetadata {
   structure: MarketStructure; premiumDiscount: PremiumDiscount | null; supplyDemand: SupplyDemandZone | null;
   orderBlock: InstitutionalOrderBlock | null; volumeProfile: VolumeProfile | null; pocEntry: boolean;
   liquidityLevel: number; atrBuffer: number; fib: any | null; fvgRetest: any | null;
-  slSource: "h1-swing" | "swing" | "liquidity" | "orderblock" | "fvg" | "atr";
+  slSource: "swing" | "liquidity" | "orderblock" | "fvg" | "atr";
   tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio" | "fibonacci")[];
-  entrySource: string; directionSource: "H1" | "M5" | "zone";
+  entrySource: string; directionSource: "timeframe-OB";
   gates: {
     institutionalOrderBlock: boolean; displacement: boolean; fvgOverlap: boolean; fvgRetest: boolean;
     liquiditySweep: boolean; freshUnmitigated: boolean; structureAligned: boolean; premiumDiscount: boolean;
@@ -53,24 +53,13 @@ export interface TradingSignal {
   institutional: InstitutionalMetadata; priceVerification?: any;
 }
 
-export interface MTFContext {
-  d1Trend: "bullish" | "bearish" | "neutral";
-  h4Zone: SupplyDemandZone | null;
-  h1Liquidity: SMCLiquidity[];
-  h1Poc: number | null;
-  m5Structure: MarketStructure;
-  m5Sweeps: LiquiditySweep[];
-  m5Fvgs: SMCFVG[];
-  h1Structure?: MarketStructure;
-  h1Zones?: SupplyDemandZone[];
-}
-
 export interface InstitutionalSignalInput {
-  pair: string; timeframe: AnalysisTimeframe; candles: Candle[]; overlays: Overlays;
-  verifiedPrice?: VerifiedPrice; currentPrice: number; mtf: MTFContext;
-  h1Candles?: Candle[]; h1Overlays?: Overlays;
-  drawnZones?: SupplyDemandZone[];
-  chartTimeframe?: string;
+  pair: string;
+  timeframe: AnalysisTimeframe;
+  candles: Candle[];
+  overlays: Overlays;
+  verifiedPrice?: VerifiedPrice;
+  currentPrice: number;
 }
 
 export interface InstitutionalSignalResult {
@@ -92,70 +81,93 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-/**
- * ICT 2022 model:
- * 1. Entry = zone edge pushed TOWARD price by 0.5 ATR (fills before the retest)
- * 2. SL = H1 swing low/high ± 0.5 ATR, minimum 2.0 ATR from entry
- * 3. Fallback: M5 swing → liquidity → OB → FVG → ATR
- */
-function buildIct2022Entry(
-  pair: string,
-  direction: SignalDirection,
-  zone: SupplyDemandZone,
-  currentPrice: number,
-  atr: number,
-): { entry: number; source: string } {
-  const buffer = atr * 0.5;
-
-  if (direction === "long") {
-    // Zone top edge pushed up toward price so we fill on the approach
-    const base = zone.top + buffer;
-    let entry = Math.min(base, currentPrice - atr * 0.1);
-    if (currentPrice <= zone.top) {
-      entry = currentPrice - atr * 0.15;
+/** Fresh = no later candle has wicked into the OB body. */
+function isFreshOrderBlock(ob: SMCOrderBlock, candles: Candle[]): boolean {
+  if (ob.index < 0 || ob.index >= candles.length - 1) return false;
+  for (let i = ob.index + 1; i < candles.length; i++) {
+    const c = candles[i];
+    if (ob.type === "bullish") {
+      if (c.low <= ob.bottom) return false;
+    } else {
+      if (c.high >= ob.top) return false;
     }
-    return { entry, source: "Demand zone top + 0.5 ATR (ICT 2022)" };
   }
-
-  // Sell
-  const base = zone.bottom - buffer;
-  let entry = Math.max(base, currentPrice + atr * 0.1);
-  if (currentPrice >= zone.bottom) {
-    entry = currentPrice + atr * 0.15;
-  }
-  return { entry, source: "Supply zone bottom − 0.5 ATR (ICT 2022)" };
+  return true;
 }
 
-function buildIct2022Stop(
+/** Fresh = no later candle has traded into the zone. */
+function isFreshZone(zone: SupplyDemandZone, candles: Candle[]): boolean {
+  if (zone.index < 0 || zone.index >= candles.length - 1) return false;
+  for (let i = zone.index + 1; i < candles.length; i++) {
+    const c = candles[i];
+    if (zone.type === "demand") {
+      if (c.low <= zone.top) return false;
+    } else {
+      if (c.high >= zone.bottom) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Pick the most recent (last) fresh order block on this timeframe.
+ *  - Long → most recent fresh bullish OB below price
+ *  - Short → most recent fresh bearish OB above price
+ * "Most recent" because the last formed OB is the strongest fresh one.
+ */
+function pickFreshOrderBlock(
+  direction: SignalDirection,
+  orderBlocks: SMCOrderBlock[],
+  candles: Candle[],
+  currentPrice: number,
+): SMCOrderBlock | null {
+  const fresh = orderBlocks.filter((ob) => isFreshOrderBlock(ob, candles));
+  const side = direction === "long" ? "bullish" : "bearish";
+  const candidates = fresh.filter((ob) => {
+    if (ob.type !== side) return false;
+    return direction === "long" ? ob.top < currentPrice : ob.bottom > currentPrice;
+  });
+  if (candidates.length === 0) return null;
+  // most recent = highest index
+  return [...candidates].sort((a, b) => b.index - a.index)[0];
+}
+
+function pickFreshZone(
+  direction: SignalDirection,
+  zones: SupplyDemandZone[],
+  candles: Candle[],
+  currentPrice: number,
+): SupplyDemandZone | null {
+  const wantedType: SupplyDemandZone["type"] = direction === "long" ? "demand" : "supply";
+  const fresh = zones.filter(
+    (z) => z.type === wantedType && isFreshZone(z, candles),
+  );
+  if (fresh.length === 0) return null;
+  const near = fresh.filter((z) =>
+    direction === "long" ? z.top < currentPrice : z.bottom > currentPrice,
+  );
+  const pool = near.length > 0 ? near : fresh;
+  // most recent zone = highest index (uses .index)
+  return [...pool].sort((a, b) => (b as any).index - (a as any).index)[0];
+}
+
+function buildStop(
   pair: string,
   direction: SignalDirection,
   entry: number,
   atr: number,
-  m5Candles: Candle[],
-  h1Candles: Candle[],
+  candles: Candle[],
   overlays: Overlays,
-  activeZone: SupplyDemandZone,
-): { stopLoss: number; level: number; buffer: number; atr: number; source: "h1-swing" | "swing" | "liquidity" | "orderblock" | "fvg" | "atr" } {
+): { stopLoss: number; level: number; buffer: number; atr: number; source: "swing" | "liquidity" | "orderblock" | "fvg" | "atr" } {
   const buffer = atr * 0.5;
   const minDistance = atr * 2.0;
 
-  type Cand = { price: number; source: "h1-swing" | "swing" | "liquidity" | "orderblock" | "fvg" };
+  type Cand = { price: number; source: "swing" | "liquidity" | "orderblock" | "fvg" };
   const candidates: Cand[] = [];
 
-  // H1 swings (preferred)
-  const h1Swings = detectSwingPoints(h1Candles, 2);
-  for (const s of h1Swings) {
-    if (direction === "long" && s.kind === "low" && s.price < entry) {
-      candidates.push({ price: s.price, source: "h1-swing" });
-    }
-    if (direction === "short" && s.kind === "high" && s.price > entry) {
-      candidates.push({ price: s.price, source: "h1-swing" });
-    }
-  }
-
-  // M5 swings
-  const m5Swings = detectSwingPoints(m5Candles, 2);
-  for (const s of m5Swings) {
+  // Same-timeframe swings
+  const swings = detectSwingPoints(candles, 2);
+  for (const s of swings) {
     if (direction === "long" && s.kind === "low" && s.price < entry) {
       candidates.push({ price: s.price, source: "swing" });
     }
@@ -164,7 +176,7 @@ function buildIct2022Stop(
     }
   }
 
-  // Chart liquidity
+  // Liquidity pools
   for (const l of overlays.liquidityZones ?? []) {
     if (direction === "long" && l.type === "sell_side" && l.price < entry) {
       candidates.push({ price: l.price, source: "liquidity" });
@@ -174,7 +186,7 @@ function buildIct2022Stop(
     }
   }
 
-  // Chart order blocks
+  // OBs
   for (const ob of overlays.orderBlocks ?? []) {
     if (direction === "long" && ob.type === "bullish" && ob.bottom < entry) {
       candidates.push({ price: ob.bottom, source: "orderblock" });
@@ -184,7 +196,7 @@ function buildIct2022Stop(
     }
   }
 
-  // Chart FVGs
+  // FVGs
   for (const fvg of overlays.fvgs ?? []) {
     if (direction === "long" && fvg.type === "bullish" && fvg.bottom < entry) {
       candidates.push({ price: fvg.bottom, source: "fvg" });
@@ -194,39 +206,13 @@ function buildIct2022Stop(
     }
   }
 
-  // Zone edge
-  if (direction === "long" && activeZone.bottom < entry) {
-    candidates.push({ price: activeZone.bottom, source: "liquidity" });
-  }
-  if (direction === "short" && activeZone.top > entry) {
-    candidates.push({ price: activeZone.top, source: "liquidity" });
-  }
-
   candidates.sort((a, b) => Math.abs(entry - a.price) - Math.abs(entry - b.price));
 
-  // Prefer H1 swing if distance is enough
-  const h1Cands = candidates.filter((c) => c.source === "h1-swing");
-  for (const cand of h1Cands) {
-    const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
-    if (Math.abs(entry - rawSL) >= minDistance) {
-      return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
-    }
-  }
-
-  // Next: any candidate with enough distance
   for (const cand of candidates) {
     const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
     if (Math.abs(entry - rawSL) >= minDistance) {
       return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
     }
-  }
-
-  // Widen nearest H1 swing or nearest candidate
-  if (h1Cands.length > 0) {
-    const nearest = h1Cands[0];
-    const rawSL = direction === "long" ? nearest.price - buffer : nearest.price + buffer;
-    const widened = direction === "long" ? Math.min(rawSL, entry - minDistance) : Math.max(rawSL, entry + minDistance);
-    return { stopLoss: roundTo(pair, widened), level: roundTo(pair, nearest.price), buffer, atr, source: nearest.source };
   }
   if (candidates.length > 0) {
     const nearest = candidates[0];
@@ -235,7 +221,6 @@ function buildIct2022Stop(
     return { stopLoss: roundTo(pair, widened), level: roundTo(pair, nearest.price), buffer, atr, source: nearest.source };
   }
 
-  // ATR fallback
   const rawSL = direction === "long" ? entry - atr * 2.5 : entry + atr * 2.5;
   return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, rawSL), buffer, atr, source: "atr" };
 }
@@ -246,57 +231,62 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     return { setup: null, setups: [], reason: "Invalid price", notes };
   }
 
-  const m5Candles = input.candles;
-  const h1Candles = input.h1Candles ?? input.candles;
-  const h1Overlays = input.h1Overlays ?? input.overlays;
-  const h1Structure = input.mtf.h1Structure ?? detectMarketStructure(h1Candles);
-  const atr = calcATR(m5Candles, 14);
+  const candles = input.candles;
+  const overlays = input.overlays;
+  const atr = calcATR(candles, 14);
 
-  const drawnZones = input.drawnZones ?? [];
-  const h1Zones = input.mtf.h1Zones ?? h1Overlays.sdZones;
-  const allZones: SupplyDemandZone[] = drawnZones.length > 0 ? drawnZones : h1Zones;
+  // 1. Try fresh OBs on the selected timeframe
+  const freshBull = pickFreshOrderBlock("long", overlays.orderBlocks ?? [], candles, input.currentPrice);
+  const freshBear = pickFreshOrderBlock("short", overlays.orderBlocks ?? [], candles, input.currentPrice);
 
+  // 2. Zone fallback (fresh)
+  const freshDemand = pickFreshZone("long", overlays.sdZones ?? [], candles, input.currentPrice);
+  const freshSupply = pickFreshZone("short", overlays.sdZones ?? [], candles, input.currentPrice);
+
+  // 3. Direction: prefer whichever side has a fresh OB; else whichever side has a fresh zone
   let direction: SignalDirection;
-  if (h1Structure.trend === "bearish") direction = "short";
-  else if (h1Structure.trend === "bullish") direction = "long";
-  else {
-    const sorted = [...allZones].sort(
-      (a, b) =>
-        Math.min(Math.abs(a.top - input.currentPrice), Math.abs(a.bottom - input.currentPrice)) -
-        Math.min(Math.abs(b.top - input.currentPrice), Math.abs(b.bottom - input.currentPrice))
-    );
-    const near = sorted[0];
-    if (!near) return { setup: null, setups: [], reason: "No zones on chart", notes };
-    direction = near.type === "demand" ? "long" : "short";
+  let ob: SMCOrderBlock | null;
+  let zone: SupplyDemandZone | null;
+
+  if (freshBull) {
+    direction = "long"; ob = freshBull; zone = null;
+  } else if (freshBear) {
+    direction = "short"; ob = freshBear; zone = null;
+  } else if (freshDemand) {
+    direction = "long"; ob = null; zone = freshDemand;
+  } else if (freshSupply) {
+    direction = "short"; ob = null; zone = freshSupply;
+  } else {
+    return {
+      setup: null,
+      setups: [],
+      reason: "No fresh (unmitigated) order block or zone on this timeframe.",
+      notes,
+    };
   }
 
-  const wantedType: SupplyDemandZone["type"] = direction === "long" ? "demand" : "supply";
-  const relevantZones = allZones.filter((z) => z.type === wantedType);
-  if (relevantZones.length === 0) {
-    return { setup: null, setups: [], reason: `No ${wantedType.toUpperCase()} zone on chart.`, notes };
+  // 4. Entry at OB edge (BUY LIMIT above OB top, SELL LIMIT below OB bottom)
+  let entry: number;
+  let entrySource: string;
+
+  if (ob) {
+    const buffer = atr * 0.5;
+    entry = direction === "long" ? ob.top + buffer : ob.bottom - buffer;
+    entrySource = `Fresh ${ob.type} OB (${roundTo(input.pair, ob.bottom)}–${roundTo(input.pair, ob.top)}) ${direction === "long" ? "+" : "−"} 0.5 ATR`;
+  } else if (zone) {
+    const buffer = atr * 0.5;
+    entry = direction === "long" ? zone.top + buffer : zone.bottom - buffer;
+    entrySource = `Fresh ${zone.type.toUpperCase()} zone (${roundTo(input.pair, zone.bottom)}–${roundTo(input.pair, zone.top)}) ${direction === "long" ? "+" : "−"} 0.5 ATR`;
+  } else {
+    return { setup: null, setups: [], reason: "No fresh OB or zone", notes };
   }
 
-  const zoneDist = (z: SupplyDemandZone) => {
-    if (direction === "long") {
-      if (input.currentPrice > z.top) return input.currentPrice - z.top;
-      if (input.currentPrice < z.bottom) return z.bottom - input.currentPrice;
-      return 0;
-    } else {
-      if (input.currentPrice < z.bottom) return z.bottom - input.currentPrice;
-      if (input.currentPrice > z.top) return input.currentPrice - z.top;
-      return 0;
-    }
-  };
+  // Side-of-price enforcement
+  if (direction === "long" && entry >= input.currentPrice) entry = input.currentPrice - atr * 0.15;
+  if (direction === "short" && entry <= input.currentPrice) entry = input.currentPrice + atr * 0.15;
 
-  const activeZone = [...relevantZones].sort((a, b) => zoneDist(a) - zoneDist(b))[0];
-
-  // ICT 2022 entry: above demand top / below supply bottom by 0.5 ATR
-  const ict = buildIct2022Entry(input.pair, direction, activeZone, input.currentPrice, atr);
-  const entry = ict.entry;
-  const entrySource = ict.source;
-
-  // ICT 2022 SL from H1 swing + 0.5 ATR buffer, min 2.0 ATR
-  const stop = buildIct2022Stop(input.pair, direction, entry, atr, m5Candles, h1Candles, input.overlays, activeZone);
+  // 5. SL from same-timeframe swing / liquidity / OB / FVG / ATR
+  const stop = buildStop(input.pair, direction, entry, atr, candles, overlays);
   const sl = stop.stopLoss;
 
   const risk = Math.abs(entry - sl);
@@ -309,8 +299,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const primary: TradingSignal = {
     pair: input.pair,
-    timeframe: "5m",
-    timestamp: m5Candles.at(-1)!.time,
+    timeframe: input.timeframe,
+    timestamp: candles.at(-1)!.time,
     direction,
     orderType: "limit",
     signalLabel: direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
@@ -324,11 +314,11 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     rewardPips: [1.5, 2.5, 4.0, 6.0],
     riskReward: ["1:1.5", "1:2.5", "1:4", "1:6"],
     zone: {
-      type: activeZone.type,
-      top: activeZone.top,
-      bottom: activeZone.bottom,
+      type: direction === "long" ? "demand" : "supply",
+      top: ob ? ob.top : zone ? zone.top : entry + atr * 0.5,
+      bottom: ob ? ob.bottom : zone ? zone.bottom : entry - atr * 0.5,
       strength: 100,
-      distanceToPrice: zoneDist(activeZone),
+      distanceToPrice: Math.abs(input.currentPrice - entry),
       formedAt: Date.now(),
       source: "order-block",
       invalidation: "close-beyond-zone",
@@ -341,39 +331,59 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     },
     confluences: {
       roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false,
-      vwapAligned: false, orderBlockNear: true, fvgNear: false, structureAligned: true,
+      vwapAligned: false, orderBlockNear: !!ob, fvgNear: false, structureAligned: true,
       premiumDiscountAligned: true, liquiditySweepAligned: true, volumeProfileAligned: true,
       session: "LONDON", sessionFavorable: true,
     },
-    volumeProfile: input.overlays.volumeProfile,
+    volumeProfile: overlays.volumeProfile,
     fvgSignal: null,
     confidence: "HIGH",
     score: 100,
-    setupId: `ict-${Date.now()}`,
-    riskTimeframe: "5m",
-    riskBasis: `ICT 2022 · SL from ${stop.source} @ ${stop.level} · ATR ${atr.toFixed(5)}`,
+    setupId: `single-tf-${Date.now()}`,
+    riskTimeframe: input.timeframe,
+    riskBasis: `Unmitigated OB/zone SL from ${stop.source} @ ${stop.level} · ATR ${atr.toFixed(5)}`,
     notes: [
-      `ICT 2022 model`,
-      `Direction: ${direction.toUpperCase()} (H1 ${h1Structure.trend})`,
-      `Zone: ${activeZone.type.toUpperCase()} ${roundTo(input.pair, activeZone.top)} – ${roundTo(input.pair, activeZone.bottom)}`,
-      `Entry: ${roundTo(input.pair, entry)} (${entrySource})`,
+      `Timeframe: ${input.timeframe}`,
+      `Direction: ${direction.toUpperCase()}`,
+      entrySource,
       `SL source: ${stop.source} @ ${stop.level}`,
       `SL: ${roundTo(input.pair, sl)} (${riskPips} pips)`,
     ],
     fibonacci: null,
     confirmation: { status: "strong", scoreAdjustment: 0, supporting: 3, opposing: 0, unavailable: 0, checks: [], notes: [] },
     institutional: {
-      analysisTimeframe: "1H", setupTimeframe: input.chartTimeframe as any || "5m", entryTimeframe: "5m", liquidityTimeframe: "1H",
-      selection: "institutional", missedGates: [], structure: h1Structure, premiumDiscount: null,
-      supplyDemand: activeZone, orderBlock: null, volumeProfile: input.overlays.volumeProfile,
-      pocEntry: false, liquidityLevel: stop.level, atrBuffer: atr, fib: null, fvgRetest: null,
-      slSource: stop.source, tpSources: ["ratio", "ratio", "ratio", "ratio"],
-      entrySource, directionSource: h1Structure.trend === "neutral" ? "zone" : "H1",
+      analysisTimeframe: input.timeframe,
+      setupTimeframe: input.timeframe,
+      entryTimeframe: input.timeframe,
+      liquidityTimeframe: input.timeframe,
+      selection: "institutional",
+      missedGates: [],
+      structure: overlays.structure,
+      premiumDiscount: overlays.premiumDiscount ?? null,
+      supplyDemand: zone ?? null,
+      orderBlock: null,
+      volumeProfile: overlays.volumeProfile,
+      pocEntry: false,
+      liquidityLevel: stop.level,
+      atrBuffer: atr,
+      fib: null,
+      fvgRetest: null,
+      slSource: stop.source,
+      tpSources: ["ratio", "ratio", "ratio", "ratio"],
+      entrySource,
+      directionSource: "timeframe-OB",
       gates: {
-        institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false,
-        liquiditySweep: stop.source === "liquidity", freshUnmitigated: true, structureAligned: true, premiumDiscount: true,
-        volumeProfile: !!input.overlays.volumeProfile, pocAligned: false,
-        selectedTfLiquidityStop: stop.source === "h1-swing" || stop.source === "swing" || stop.source === "liquidity",
+        institutionalOrderBlock: !!ob,
+        displacement: true,
+        fvgOverlap: false,
+        fvgRetest: false,
+        liquiditySweep: stop.source === "liquidity",
+        freshUnmitigated: true,
+        structureAligned: true,
+        premiumDiscount: true,
+        volumeProfile: !!overlays.volumeProfile,
+        pocAligned: false,
+        selectedTfLiquidityStop: stop.source === "swing" || stop.source === "liquidity",
         limitStillReachable: true,
       },
     },
@@ -383,7 +393,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   return {
     setup: primary,
     setups: [primary],
-    reason: `ICT 2022 signal from ${wantedType.toUpperCase()} zone`,
+    reason: `Fresh unmitigated ${ob ? "OB" : "zone"} on ${input.timeframe}`,
     notes: [],
   };
 }

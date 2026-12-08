@@ -2,14 +2,15 @@ import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
 import { getCandlesWithSource, getClosedCandles } from "@/lib/data/candles";
 import { computeOverlays } from "@/lib/overlays";
-import { buildInstitutionalSignal, type MTFContext, type AnalysisTimeframe } from "@/lib/signal";
+import { buildInstitutionalSignal, type AnalysisTimeframe } from "@/lib/signal";
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
-import { detectMarketStructure } from "@/lib/market-structure";
 import { gateSignal, resolveTier } from "@/lib/subscription";
 import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
 import AnalysisEvent from "@/lib/models/analysis-event";
+
+const VALID_TFS = new Set(["1m", "5m", "15m", "30m", "1H", "4H", "1D"]);
 
 export async function POST(request: Request) {
   try {
@@ -26,75 +27,54 @@ export async function POST(request: Request) {
     if (!body) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
 
     const pair = String(body.pair || "EUR/USD");
-    const chartTimeframe = String(body.timeframe || "5m");
-    const timeframe = "5m";
+    const timeframe = String(body.timeframe || "1H") as AnalysisTimeframe;
     const userTier = resolveTier(session as any);
-
-    const drawnZones = Array.isArray(body.drawnZones) ? body.drawnZones : [];
 
     if (!PAIRS.includes(pair)) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
-
-    const [h1Data, m5Data] = await Promise.all([
-      getCandlesWithSource(pair, "1H", 150),
-      getCandlesWithSource(pair, "5m", 200),
-    ]);
-
-    const h1Candles = getClosedCandles(h1Data.candles, "1H");
-    const m5Candles = getClosedCandles(m5Data.candles, "5m");
-
-    if (h1Candles.length < 50 || m5Candles.length < 50) {
-      return NextResponse.json({ error: "Insufficient data" }, { status: 409 });
+    if (!VALID_TFS.has(timeframe)) {
+      return NextResponse.json({ error: "Unsupported timeframe" }, { status: 400 });
     }
 
-    const h1Structure = detectMarketStructure(h1Candles);
-    const h1Overlays = computeOverlays(pair, h1Candles);
-    const m5Overlays = computeOverlays(pair, m5Candles);
+    // Fetch ONLY the selected timeframe
+    const data = await getCandlesWithSource(pair, timeframe, 300);
+    const candles = getClosedCandles(data.candles, timeframe).slice(-300);
 
-    const mtf: MTFContext = {
-      d1Trend: "neutral",
-      h4Zone: null,
-      h1Liquidity: h1Overlays.liquidityZones,
-      h1Poc: h1Overlays.volumeProfile?.poc || null,
-      m5Structure: m5Overlays.structure,
-      m5Sweeps: [],
-      m5Fvgs: m5Overlays.fvgs,
-      h1Structure,
-      h1Zones: h1Overlays.sdZones,
-    };
+    if (candles.length < 50) {
+      return NextResponse.json({ error: "Insufficient candles on this timeframe" }, { status: 409 });
+    }
 
-    const currentPrice = m5Candles[m5Candles.length - 1].close;
+    const overlays = computeOverlays(pair, candles);
+    const currentPrice = candles[candles.length - 1].close;
+
     const verifiedPrice = await getVerifiedPrice(pair, {
       price: currentPrice,
-      source: m5Data.source,
+      source: data.source,
       timeframe,
-      time: m5Candles[m5Candles.length - 1].time,
+      time: candles[candles.length - 1].time,
     });
 
     const result = buildInstitutionalSignal({
       pair,
-      timeframe: timeframe as AnalysisTimeframe,
-      candles: m5Candles,
-      overlays: m5Overlays,
+      timeframe,
+      candles,
+      overlays,
       verifiedPrice,
       currentPrice,
-      mtf,
-      h1Candles,
-      h1Overlays,
-      drawnZones,
-      chartTimeframe,
     });
 
     if (!result.setup) {
-      return NextResponse.json({ status: "neutral", message: result.reason, mtf }, { status: 200 });
+      return NextResponse.json(
+        { status: "neutral", message: result.reason, timeframe },
+        { status: 200 },
+      );
     }
 
-    // Send every TP to the gate; gateSignal handles tier-based stripping.
     const payload = {
       status: "signal",
-      analysis: `Signal: ${result.setup.signalLabel}\nEntry: ${result.setup.entry}\nSL: ${result.setup.stopLoss}`,
-      mtf,
+      analysis: `Signal: ${result.setup.signalLabel}\nTimeframe: ${timeframe}\nEntry: ${result.setup.entry}\nSL: ${result.setup.stopLoss}`,
+      timeframe,
       signal: {
         direction: result.setup.direction,
         orderType: result.setup.orderType,
@@ -113,6 +93,7 @@ export async function POST(request: Request) {
         fvgSignal: result.setup.fvgSignal,
         fibonacci: result.setup.fibonacci,
         zone: result.setup.zone,
+        timeframe,
       },
     };
 
