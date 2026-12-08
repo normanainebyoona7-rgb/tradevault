@@ -18,7 +18,9 @@ export async function POST(request: Request) {
 
     await dbConnect();
     const cfg = await getGlobalConfig();
-    if (!cfg.aiEnabled) return NextResponse.json({ error: "AI disabled", message: cfg.aiDisabledMessage }, { status: 423 });
+    if (!cfg.aiEnabled) {
+      return NextResponse.json({ error: "AI disabled", message: cfg.aiDisabledMessage }, { status: 423 });
+    }
 
     const body = await request.json().catch(() => null);
     if (!body) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
@@ -28,7 +30,6 @@ export async function POST(request: Request) {
     const timeframe = "5m";
     const userTier = resolveTier(session as any);
 
-    // Zones the user sees on their chart (sent by LiveChart)
     const drawnZones = Array.isArray(body.drawnZones) ? body.drawnZones : [];
 
     if (!PAIRS.includes(pair)) {
@@ -37,7 +38,7 @@ export async function POST(request: Request) {
 
     const [h1Data, m5Data] = await Promise.all([
       getCandlesWithSource(pair, "1H", 150),
-      getCandlesWithSource(pair, "5m", 200)
+      getCandlesWithSource(pair, "5m", 200),
     ]);
 
     const h1Candles = getClosedCandles(h1Data.candles, "1H");
@@ -68,7 +69,7 @@ export async function POST(request: Request) {
       price: currentPrice,
       source: m5Data.source,
       timeframe,
-      time: m5Candles[m5Candles.length - 1].time
+      time: m5Candles[m5Candles.length - 1].time,
     });
 
     const result = buildInstitutionalSignal({
@@ -89,6 +90,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ status: "neutral", message: result.reason, mtf }, { status: 200 });
     }
 
+    // Send every TP to the gate; gateSignal handles tier-based stripping.
     const payload = {
       status: "signal",
       analysis: `Signal: ${result.setup.signalLabel}\nEntry: ${result.setup.entry}\nSL: ${result.setup.stopLoss}`,
@@ -111,7 +113,7 @@ export async function POST(request: Request) {
         fvgSignal: result.setup.fvgSignal,
         fibonacci: result.setup.fibonacci,
         zone: result.setup.zone,
-      }
+      },
     };
 
     try {
