@@ -31,7 +31,7 @@ export interface InstitutionalMetadata {
   structure: MarketStructure; premiumDiscount: PremiumDiscount | null; supplyDemand: SupplyDemandZone | null;
   orderBlock: InstitutionalOrderBlock | null; volumeProfile: VolumeProfile | null; pocEntry: boolean;
   liquidityLevel: number; atrBuffer: number; fib: any | null; fvgRetest: any | null;
-  slSource: "swing" | "liquidity" | "orderblock" | "fvg" | "atr";
+  slSource: "h1-swing" | "swing" | "liquidity" | "orderblock" | "fvg" | "atr";
   tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio" | "fibonacci")[];
   entrySource: string; directionSource: "H1" | "M5" | "zone";
   gates: {
@@ -92,104 +92,124 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
+/**
+ * SL is anchored to H1 swing first, then M5 swing, then liquidity / OB / FVG, then ATR.
+ * Uses the same 0.5 ATR buffer, and the resulting distance is at least 2.0 ATR.
+ */
 function buildSwingStop(
   pair: string,
   direction: SignalDirection,
   entry: number,
   atr: number,
-  candles: Candle[],
+  m5Candles: Candle[],
+  h1Candles: Candle[],
   overlays: Overlays,
-  drawnZones: SupplyDemandZone[],
   activeZone: SupplyDemandZone,
-): { stopLoss: number; level: number; buffer: number; atr: number; source: "swing" | "liquidity" | "orderblock" | "fvg" | "atr" } {
+): { stopLoss: number; level: number; buffer: number; atr: number; source: "h1-swing" | "swing" | "liquidity" | "orderblock" | "fvg" | "atr" } {
   const buffer = atr * 0.5;
   const minDistance = atr * 2.0;
 
-  const swings = detectSwingPoints(candles, 2);
-  const swingCandidates: { price: number; source: "swing" | "liquidity" | "orderblock" | "fvg" }[] = [];
+  type Cand = { price: number; source: "h1-swing" | "swing" | "liquidity" | "orderblock" | "fvg" };
+  const candidates: Cand[] = [];
 
-  for (const s of swings) {
+  // 1. H1 swing points (preferred for structural stop)
+  const h1Swings = detectSwingPoints(h1Candles, 2);
+  for (const s of h1Swings) {
     if (direction === "long" && s.kind === "low" && s.price < entry) {
-      swingCandidates.push({ price: s.price, source: "swing" });
+      candidates.push({ price: s.price, source: "h1-swing" });
     }
     if (direction === "short" && s.kind === "high" && s.price > entry) {
-      swingCandidates.push({ price: s.price, source: "swing" });
+      candidates.push({ price: s.price, source: "h1-swing" });
     }
   }
 
+  // 2. M5 swing points as fallback
+  const m5Swings = detectSwingPoints(m5Candles, 2);
+  for (const s of m5Swings) {
+    if (direction === "long" && s.kind === "low" && s.price < entry) {
+      candidates.push({ price: s.price, source: "swing" });
+    }
+    if (direction === "short" && s.kind === "high" && s.price > entry) {
+      candidates.push({ price: s.price, source: "swing" });
+    }
+  }
+
+  // 3. Chart liquidity pools
   for (const l of overlays.liquidityZones ?? []) {
     if (direction === "long" && l.type === "sell_side" && l.price < entry) {
-      swingCandidates.push({ price: l.price, source: "liquidity" });
+      candidates.push({ price: l.price, source: "liquidity" });
     }
     if (direction === "short" && l.type === "buy_side" && l.price > entry) {
-      swingCandidates.push({ price: l.price, source: "liquidity" });
+      candidates.push({ price: l.price, source: "liquidity" });
     }
   }
 
+  // 4. Chart order blocks
   for (const ob of overlays.orderBlocks ?? []) {
     if (direction === "long" && ob.type === "bullish" && ob.bottom < entry) {
-      swingCandidates.push({ price: ob.bottom, source: "orderblock" });
+      candidates.push({ price: ob.bottom, source: "orderblock" });
     }
     if (direction === "short" && ob.type === "bearish" && ob.top > entry) {
-      swingCandidates.push({ price: ob.top, source: "orderblock" });
+      candidates.push({ price: ob.top, source: "orderblock" });
     }
   }
 
+  // 5. Chart FVGs
   for (const fvg of overlays.fvgs ?? []) {
     if (direction === "long" && fvg.type === "bullish" && fvg.bottom < entry) {
-      swingCandidates.push({ price: fvg.bottom, source: "fvg" });
+      candidates.push({ price: fvg.bottom, source: "fvg" });
     }
     if (direction === "short" && fvg.type === "bearish" && fvg.top > entry) {
-      swingCandidates.push({ price: fvg.top, source: "fvg" });
+      candidates.push({ price: fvg.top, source: "fvg" });
     }
   }
 
+  // 6. Zone edge
   if (direction === "long" && activeZone.bottom < entry) {
-    swingCandidates.push({ price: activeZone.bottom, source: "liquidity" });
+    candidates.push({ price: activeZone.bottom, source: "liquidity" });
   }
   if (direction === "short" && activeZone.top > entry) {
-    swingCandidates.push({ price: activeZone.top, source: "liquidity" });
+    candidates.push({ price: activeZone.top, source: "liquidity" });
   }
 
-  swingCandidates.sort((a, b) => Math.abs(entry - a.price) - Math.abs(entry - b.price));
+  candidates.sort((a, b) => Math.abs(entry - a.price) - Math.abs(entry - b.price));
 
-  for (const cand of swingCandidates) {
+  // Prefer H1 swing first if any exists and gives enough distance
+  const h1Cands = candidates.filter((c) => c.source === "h1-swing");
+  for (const cand of h1Cands) {
     const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
     const distance = Math.abs(entry - rawSL);
     if (distance >= minDistance) {
-      return {
-        stopLoss: roundTo(pair, rawSL),
-        level: roundTo(pair, cand.price),
-        buffer,
-        atr,
-        source: cand.source,
-      };
+      return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
     }
   }
 
-  if (swingCandidates.length > 0) {
-    const nearest = swingCandidates[0];
-    const rawSL = direction === "long" ? nearest.price - buffer : nearest.price + buffer;
-    const widened = direction === "long"
-      ? Math.min(rawSL, entry - minDistance)
-      : Math.max(rawSL, entry + minDistance);
-    return {
-      stopLoss: roundTo(pair, widened),
-      level: roundTo(pair, nearest.price),
-      buffer,
-      atr,
-      source: nearest.source,
-    };
+  // Then any candidate with enough distance
+  for (const cand of candidates) {
+    const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
+    const distance = Math.abs(entry - rawSL);
+    if (distance >= minDistance) {
+      return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
+    }
   }
 
+  // Widen nearest H1 swing or nearest candidate to satisfy minDistance
+  if (h1Cands.length > 0) {
+    const nearest = h1Cands[0];
+    const rawSL = direction === "long" ? nearest.price - buffer : nearest.price + buffer;
+    const widened = direction === "long" ? Math.min(rawSL, entry - minDistance) : Math.max(rawSL, entry + minDistance);
+    return { stopLoss: roundTo(pair, widened), level: roundTo(pair, nearest.price), buffer, atr, source: nearest.source };
+  }
+  if (candidates.length > 0) {
+    const nearest = candidates[0];
+    const rawSL = direction === "long" ? nearest.price - buffer : nearest.price + buffer;
+    const widened = direction === "long" ? Math.min(rawSL, entry - minDistance) : Math.max(rawSL, entry + minDistance);
+    return { stopLoss: roundTo(pair, widened), level: roundTo(pair, nearest.price), buffer, atr, source: nearest.source };
+  }
+
+  // ATR fallback
   const rawSL = direction === "long" ? entry - atr * 2.5 : entry + atr * 2.5;
-  return {
-    stopLoss: roundTo(pair, rawSL),
-    level: roundTo(pair, rawSL),
-    buffer,
-    atr,
-    source: "atr",
-  };
+  return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, rawSL), buffer, atr, source: "atr" };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -260,7 +280,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (direction === "long" && entry >= input.currentPrice) entry = input.currentPrice - atr * 0.15;
   if (direction === "short" && entry <= input.currentPrice) entry = input.currentPrice + atr * 0.15;
 
-  const stop = buildSwingStop(input.pair, direction, entry, atr, m5Candles, input.overlays, drawnZones, activeZone);
+  // SL from H1 swing → M5 swing → liquidity → OB → FVG → ATR
+  const stop = buildSwingStop(input.pair, direction, entry, atr, m5Candles, h1Candles, input.overlays, activeZone);
   const sl = stop.stopLoss;
 
   const risk = Math.abs(entry - sl);
@@ -326,7 +347,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     fibonacci: null,
     confirmation: { status: "strong", scoreAdjustment: 0, supporting: 3, opposing: 0, unavailable: 0, checks: [], notes: [] },
     institutional: {
-      analysisTimeframe: "1H", setupTimeframe: input.chartTimeframe as any || "5m", entryTimeframe: "5m", liquidityTimeframe: "5m",
+      analysisTimeframe: "1H", setupTimeframe: input.chartTimeframe as any || "5m", entryTimeframe: "5m", liquidityTimeframe: "1H",
       selection: "institutional", missedGates: [], structure: h1Structure, premiumDiscount: null,
       supplyDemand: activeZone, orderBlock: null, volumeProfile: input.overlays.volumeProfile,
       pocEntry: false, liquidityLevel: stop.level, atrBuffer: atr, fib: null, fvgRetest: null,
@@ -335,7 +356,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       gates: {
         institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false,
         liquiditySweep: stop.source === "liquidity", freshUnmitigated: true, structureAligned: true, premiumDiscount: true,
-        volumeProfile: !!input.overlays.volumeProfile, pocAligned: false, selectedTfLiquidityStop: stop.source === "swing" || stop.source === "liquidity", limitStillReachable: true,
+        volumeProfile: !!input.overlays.volumeProfile, pocAligned: false,
+        selectedTfLiquidityStop: stop.source === "h1-swing" || stop.source === "swing" || stop.source === "liquidity",
+        limitStillReachable: true,
       },
     },
     priceVerification: input.verifiedPrice,
