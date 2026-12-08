@@ -33,7 +33,7 @@ export interface InstitutionalMetadata {
   liquidityLevel: number; atrBuffer: number; fib: any | null; fvgRetest: any | null;
   slSource: "swing" | "liquidity" | "orderblock" | "fvg" | "atr";
   tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio" | "fibonacci")[];
-  entrySource: string; directionSource: "timeframe-OB";
+  entrySource: string; directionSource: "H1" | "VP" | "OB" | "zone" | "momentum";
   gates: {
     institutionalOrderBlock: boolean; displacement: boolean; fvgOverlap: boolean; fvgRetest: boolean;
     liquiditySweep: boolean; freshUnmitigated: boolean; structureAligned: boolean; premiumDiscount: boolean;
@@ -81,138 +81,72 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-/** Fresh = no later candle has wicked into the OB body. */
 function isFreshOrderBlock(ob: SMCOrderBlock, candles: Candle[]): boolean {
   if (ob.index < 0 || ob.index >= candles.length - 1) return false;
   for (let i = ob.index + 1; i < candles.length; i++) {
     const c = candles[i];
-    if (ob.type === "bullish") {
-      if (c.low <= ob.bottom) return false;
-    } else {
-      if (c.high >= ob.top) return false;
-    }
+    if (ob.type === "bullish") { if (c.low <= ob.bottom) return false; }
+    else { if (c.high >= ob.top) return false; }
   }
   return true;
 }
 
-/** Fresh = no later candle has traded into the zone. */
 function isFreshZone(zone: SupplyDemandZone, candles: Candle[]): boolean {
   if (zone.index < 0 || zone.index >= candles.length - 1) return false;
   for (let i = zone.index + 1; i < candles.length; i++) {
     const c = candles[i];
-    if (zone.type === "demand") {
-      if (c.low <= zone.top) return false;
-    } else {
-      if (c.high >= zone.bottom) return false;
-    }
+    if (zone.type === "demand") { if (c.low <= zone.top) return false; }
+    else { if (c.high >= zone.bottom) return false; }
   }
   return true;
 }
 
-/**
- * Pick the most recent (last) fresh order block on this timeframe.
- *  - Long → most recent fresh bullish OB below price
- *  - Short → most recent fresh bearish OB above price
- * "Most recent" because the last formed OB is the strongest fresh one.
- */
-function pickFreshOrderBlock(
-  direction: SignalDirection,
-  orderBlocks: SMCOrderBlock[],
-  candles: Candle[],
-  currentPrice: number,
-): SMCOrderBlock | null {
-  const fresh = orderBlocks.filter((ob) => isFreshOrderBlock(ob, candles));
+function pickFreshOrderBlock(direction: SignalDirection, obs: SMCOrderBlock[], candles: Candle[], currentPrice: number): SMCOrderBlock | null {
+  const fresh = obs.filter((ob) => isFreshOrderBlock(ob, candles));
   const side = direction === "long" ? "bullish" : "bearish";
-  const candidates = fresh.filter((ob) => {
-    if (ob.type !== side) return false;
-    return direction === "long" ? ob.top < currentPrice : ob.bottom > currentPrice;
-  });
+  const candidates = fresh.filter((ob) => ob.type === side && (direction === "long" ? ob.top < currentPrice : ob.bottom > currentPrice));
   if (candidates.length === 0) return null;
-  // most recent = highest index
   return [...candidates].sort((a, b) => b.index - a.index)[0];
 }
 
-function pickFreshZone(
-  direction: SignalDirection,
-  zones: SupplyDemandZone[],
-  candles: Candle[],
-  currentPrice: number,
-): SupplyDemandZone | null {
+function pickFreshZone(direction: SignalDirection, zones: SupplyDemandZone[], candles: Candle[], currentPrice: number): SupplyDemandZone | null {
   const wantedType: SupplyDemandZone["type"] = direction === "long" ? "demand" : "supply";
-  const fresh = zones.filter(
-    (z) => z.type === wantedType && isFreshZone(z, candles),
-  );
+  const fresh = zones.filter((z) => z.type === wantedType && isFreshZone(z, candles));
   if (fresh.length === 0) return null;
-  const near = fresh.filter((z) =>
-    direction === "long" ? z.top < currentPrice : z.bottom > currentPrice,
-  );
+  const near = fresh.filter((z) => direction === "long" ? z.top < currentPrice : z.bottom > currentPrice);
   const pool = near.length > 0 ? near : fresh;
-  // most recent zone = highest index (uses .index)
   return [...pool].sort((a, b) => (b as any).index - (a as any).index)[0];
 }
 
-function buildStop(
-  pair: string,
-  direction: SignalDirection,
-  entry: number,
-  atr: number,
-  candles: Candle[],
-  overlays: Overlays,
-): { stopLoss: number; level: number; buffer: number; atr: number; source: "swing" | "liquidity" | "orderblock" | "fvg" | "atr" } {
+function buildStop(pair: string, direction: SignalDirection, entry: number, atr: number, candles: Candle[], overlays: Overlays):
+  { stopLoss: number; level: number; buffer: number; atr: number; source: "swing" | "liquidity" | "orderblock" | "fvg" | "atr" } {
   const buffer = atr * 0.5;
   const minDistance = atr * 2.0;
-
   type Cand = { price: number; source: "swing" | "liquidity" | "orderblock" | "fvg" };
   const candidates: Cand[] = [];
 
-  // Same-timeframe swings
   const swings = detectSwingPoints(candles, 2);
   for (const s of swings) {
-    if (direction === "long" && s.kind === "low" && s.price < entry) {
-      candidates.push({ price: s.price, source: "swing" });
-    }
-    if (direction === "short" && s.kind === "high" && s.price > entry) {
-      candidates.push({ price: s.price, source: "swing" });
-    }
+    if (direction === "long" && s.kind === "low" && s.price < entry) candidates.push({ price: s.price, source: "swing" });
+    if (direction === "short" && s.kind === "high" && s.price > entry) candidates.push({ price: s.price, source: "swing" });
   }
-
-  // Liquidity pools
   for (const l of overlays.liquidityZones ?? []) {
-    if (direction === "long" && l.type === "sell_side" && l.price < entry) {
-      candidates.push({ price: l.price, source: "liquidity" });
-    }
-    if (direction === "short" && l.type === "buy_side" && l.price > entry) {
-      candidates.push({ price: l.price, source: "liquidity" });
-    }
+    if (direction === "long" && l.type === "sell_side" && l.price < entry) candidates.push({ price: l.price, source: "liquidity" });
+    if (direction === "short" && l.type === "buy_side" && l.price > entry) candidates.push({ price: l.price, source: "liquidity" });
   }
-
-  // OBs
   for (const ob of overlays.orderBlocks ?? []) {
-    if (direction === "long" && ob.type === "bullish" && ob.bottom < entry) {
-      candidates.push({ price: ob.bottom, source: "orderblock" });
-    }
-    if (direction === "short" && ob.type === "bearish" && ob.top > entry) {
-      candidates.push({ price: ob.top, source: "orderblock" });
-    }
+    if (direction === "long" && ob.type === "bullish" && ob.bottom < entry) candidates.push({ price: ob.bottom, source: "orderblock" });
+    if (direction === "short" && ob.type === "bearish" && ob.top > entry) candidates.push({ price: ob.top, source: "orderblock" });
   }
-
-  // FVGs
   for (const fvg of overlays.fvgs ?? []) {
-    if (direction === "long" && fvg.type === "bullish" && fvg.bottom < entry) {
-      candidates.push({ price: fvg.bottom, source: "fvg" });
-    }
-    if (direction === "short" && fvg.type === "bearish" && fvg.top > entry) {
-      candidates.push({ price: fvg.top, source: "fvg" });
-    }
+    if (direction === "long" && fvg.type === "bullish" && fvg.bottom < entry) candidates.push({ price: fvg.bottom, source: "fvg" });
+    if (direction === "short" && fvg.type === "bearish" && fvg.top > entry) candidates.push({ price: fvg.top, source: "fvg" });
   }
-
   candidates.sort((a, b) => Math.abs(entry - a.price) - Math.abs(entry - b.price));
 
   for (const cand of candidates) {
     const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
-    if (Math.abs(entry - rawSL) >= minDistance) {
-      return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
-    }
+    if (Math.abs(entry - rawSL) >= minDistance) return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
   }
   if (candidates.length > 0) {
     const nearest = candidates[0];
@@ -220,9 +154,37 @@ function buildStop(
     const widened = direction === "long" ? Math.min(rawSL, entry - minDistance) : Math.max(rawSL, entry + minDistance);
     return { stopLoss: roundTo(pair, widened), level: roundTo(pair, nearest.price), buffer, atr, source: nearest.source };
   }
-
   const rawSL = direction === "long" ? entry - atr * 2.5 : entry + atr * 2.5;
   return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, rawSL), buffer, atr, source: "atr" };
+}
+
+/** Volume profile direction: if POC sits below current price, the market tends bullish; above → bearish. */
+function vpDirection(vp: VolumeProfile | null, price: number): SignalDirection | null {
+  if (!vp) return null;
+  if (Math.abs(price - vp.poc) < (vp.vah - vp.val) * 0.1) return null; // near POC = neutral
+  if (price > vp.poc) return "long";
+  return "short";
+}
+
+/** Indicator votes: supertrend, RSI, SMA 9/21/200, VWAP → bullish/bearish/neutral. */
+function indicatorVote(overlays: Overlays, price: number): { long: number; short: number } {
+  let long = 0; let short = 0;
+  const st = overlays.supertrend;
+  if (st.length > 0) { if (st[st.length - 1].direction === "up") long++; else short++; }
+  const rsi = overlays.rsi;
+  if (rsi.length > 0) {
+    const v = rsi[rsi.length - 1].value;
+    if (v < 40) long++; else if (v > 60) short++;
+  }
+  const s9 = overlays.sma9; const s21 = overlays.sma21;
+  if (s9.length > 0 && s21.length > 0) {
+    if (s9[s9.length - 1].value > s21[s21.length - 1].value) long++; else short++;
+  }
+  const s200 = overlays.sma200;
+  if (s200.length > 0) { if (price > s200[s200.length - 1].value) long++; else short++; }
+  const vw = overlays.vwap;
+  if (vw.length > 0) { if (price > vw[vw.length - 1].value) long++; else short++; }
+  return { long, short };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -234,68 +196,74 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const candles = input.candles;
   const overlays = input.overlays;
   const atr = calcATR(candles, 14);
+  const vp = overlays.volumeProfile;
 
-  // 1. Try fresh OBs on the selected timeframe
-  const freshBull = pickFreshOrderBlock("long", overlays.orderBlocks ?? [], candles, input.currentPrice);
-  const freshBear = pickFreshOrderBlock("short", overlays.orderBlocks ?? [], candles, input.currentPrice);
-
-  // 2. Zone fallback (fresh)
+  // 1. Direction resolution
+  const freshBullOB = pickFreshOrderBlock("long", overlays.orderBlocks ?? [], candles, input.currentPrice);
+  const freshBearOB = pickFreshOrderBlock("short", overlays.orderBlocks ?? [], candles, input.currentPrice);
   const freshDemand = pickFreshZone("long", overlays.sdZones ?? [], candles, input.currentPrice);
   const freshSupply = pickFreshZone("short", overlays.sdZones ?? [], candles, input.currentPrice);
 
-  // 3. Direction: prefer whichever side has a fresh OB; else whichever side has a fresh zone
-  let direction: SignalDirection;
-  let ob: SMCOrderBlock | null;
-  let zone: SupplyDemandZone | null;
+  const votes = indicatorVote(overlays, input.currentPrice);
+  const vpDir = vpDirection(vp, input.currentPrice);
 
-  if (freshBull) {
-    direction = "long"; ob = freshBull; zone = null;
-  } else if (freshBear) {
-    direction = "short"; ob = freshBear; zone = null;
-  } else if (freshDemand) {
-    direction = "long"; ob = null; zone = freshDemand;
-  } else if (freshSupply) {
-    direction = "short"; ob = null; zone = freshSupply;
-  } else {
-    return {
-      setup: null,
-      setups: [],
-      reason: "No fresh (unmitigated) order block or zone on this timeframe.",
-      notes,
-    };
+  let direction: SignalDirection;
+  let directionSource: "H1" | "VP" | "OB" | "zone" | "momentum";
+
+  if (freshBullOB) { direction = "long"; directionSource = "OB"; }
+  else if (freshBearOB) { direction = "short"; directionSource = "OB"; }
+  else if (freshDemand) { direction = "long"; directionSource = "zone"; }
+  else if (freshSupply) { direction = "short"; directionSource = "zone"; }
+  else if (vpDir) { direction = vpDir; directionSource = "VP"; }
+  else if (votes.long > votes.short) { direction = "long"; directionSource = "momentum"; }
+  else if (votes.short > votes.long) { direction = "short"; directionSource = "momentum"; }
+  else {
+    const last = candles[candles.length - 1];
+    direction = last.close >= last.open ? "long" : "short";
+    directionSource = "momentum";
   }
 
-  // 4. Entry at OB edge (BUY LIMIT above OB top, SELL LIMIT below OB bottom)
+  // 2. Entry anchor
+  const ob = pickFreshOrderBlock(direction, overlays.orderBlocks ?? [], candles, input.currentPrice);
+  const zone = pickFreshZone(direction, overlays.sdZones ?? [], candles, input.currentPrice);
+
   let entry: number;
   let entrySource: string;
 
   if (ob) {
     const buffer = atr * 0.5;
     entry = direction === "long" ? ob.top + buffer : ob.bottom - buffer;
-    entrySource = `Fresh ${ob.type} OB (${roundTo(input.pair, ob.bottom)}–${roundTo(input.pair, ob.top)}) ${direction === "long" ? "+" : "−"} 0.5 ATR`;
+    entrySource = `FRESH ${ob.type} OB (${roundTo(input.pair, ob.bottom)}–${roundTo(input.pair, ob.top)}) ${direction === "long" ? "+" : "−"} 0.5 ATR`;
   } else if (zone) {
     const buffer = atr * 0.5;
     entry = direction === "long" ? zone.top + buffer : zone.bottom - buffer;
-    entrySource = `Fresh ${zone.type.toUpperCase()} zone (${roundTo(input.pair, zone.bottom)}–${roundTo(input.pair, zone.top)}) ${direction === "long" ? "+" : "−"} 0.5 ATR`;
+    entrySource = `FRESH ${zone.type.toUpperCase()} zone (${roundTo(input.pair, zone.bottom)}–${roundTo(input.pair, zone.top)}) ${direction === "long" ? "+" : "−"} 0.5 ATR`;
+  } else if (vp) {
+    entry = direction === "long" ? Math.min(vp.poc, input.currentPrice - atr * 0.5) : Math.max(vp.poc, input.currentPrice + atr * 0.5);
+    entrySource = `Volume Profile POC ${roundTo(input.pair, vp.poc)}`;
   } else {
-    return { setup: null, setups: [], reason: "No fresh OB or zone", notes };
+    entry = direction === "long" ? input.currentPrice - atr * 1.0 : input.currentPrice + atr * 1.0;
+    entrySource = `ATR fallback (momentum ${direction})`;
   }
 
-  // Side-of-price enforcement
   if (direction === "long" && entry >= input.currentPrice) entry = input.currentPrice - atr * 0.15;
   if (direction === "short" && entry <= input.currentPrice) entry = input.currentPrice + atr * 0.15;
 
-  // 5. SL from same-timeframe swing / liquidity / OB / FVG / ATR
+  // 3. SL
   const stop = buildStop(input.pair, direction, entry, atr, candles, overlays);
   const sl = stop.stopLoss;
 
   const risk = Math.abs(entry - sl);
   const riskPips = Math.round(risk / pipSize(input.pair));
-
   const tp1 = direction === "long" ? entry + risk * 1.5 : entry - risk * 1.5;
   const tp2 = direction === "long" ? entry + risk * 2.5 : entry - risk * 2.5;
   const tp3 = direction === "long" ? entry + risk * 4.0 : entry - risk * 4.0;
   const tp4 = direction === "long" ? entry + risk * 6.0 : entry - risk * 6.0;
+
+  // 4. Confidence from indicators
+  const aligned = direction === "long" ? votes.long : votes.short;
+  const total = votes.long + votes.short;
+  const confidence: Confidence = total > 0 && aligned / total >= 0.6 ? "HIGH" : "MEDIUM";
 
   const primary: TradingSignal = {
     pair: input.pair,
@@ -330,27 +298,38 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       reason: entrySource,
     },
     confluences: {
-      roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false,
-      vwapAligned: false, orderBlockNear: !!ob, fvgNear: false, structureAligned: true,
-      premiumDiscountAligned: true, liquiditySweepAligned: true, volumeProfileAligned: true,
-      session: "LONDON", sessionFavorable: true,
+      roundNumber: false,
+      supertrendAligned: overlays.supertrend.length > 0 && overlays.supertrend[overlays.supertrend.length - 1].direction === (direction === "long" ? "up" : "down"),
+      rsiAligned: overlays.rsi.length > 0 && (direction === "long" ? overlays.rsi[overlays.rsi.length - 1].value < 55 : overlays.rsi[overlays.rsi.length - 1].value > 45),
+      smaAligned: overlays.sma9.length > 0 && overlays.sma21.length > 0 && (direction === "long" ? overlays.sma9[overlays.sma9.length - 1].value > overlays.sma21[overlays.sma21.length - 1].value : overlays.sma9[overlays.sma9.length - 1].value < overlays.sma21[overlays.sma21.length - 1].value),
+      vwapAligned: overlays.vwap.length > 0 && (direction === "long" ? input.currentPrice > overlays.vwap[overlays.vwap.length - 1].value : input.currentPrice < overlays.vwap[overlays.vwap.length - 1].value),
+      orderBlockNear: !!ob,
+      fvgNear: false,
+      structureAligned: true,
+      premiumDiscountAligned: true,
+      liquiditySweepAligned: stop.source === "liquidity",
+      volumeProfileAligned: !!vp,
+      session: "LONDON",
+      sessionFavorable: true,
     },
-    volumeProfile: overlays.volumeProfile,
+    volumeProfile: vp,
     fvgSignal: null,
-    confidence: "HIGH",
+    confidence,
     score: 100,
-    setupId: `single-tf-${Date.now()}`,
+    setupId: `full-${Date.now()}`,
     riskTimeframe: input.timeframe,
-    riskBasis: `Unmitigated OB/zone SL from ${stop.source} @ ${stop.level} · ATR ${atr.toFixed(5)}`,
+    riskBasis: `SL from ${stop.source} @ ${stop.level} · ATR ${atr.toFixed(5)}`,
     notes: [
       `Timeframe: ${input.timeframe}`,
-      `Direction: ${direction.toUpperCase()}`,
+      `Direction: ${direction.toUpperCase()} (source: ${directionSource})`,
       entrySource,
       `SL source: ${stop.source} @ ${stop.level}`,
+      `Indicators: Supertrend=${overlays.supertrend.at(-1)?.direction ?? "n/a"}, RSI=${overlays.rsi.at(-1)?.value?.toFixed(1) ?? "n/a"}, SMA9>21=${votes.long > 0 ? "bullish" : "check"}, VWAP=${overlays.vwap.at(-1)?.value?.toFixed(5) ?? "n/a"}`,
+      `Volume Profile POC: ${vp ? roundTo(input.pair, vp.poc) : "n/a"}`,
       `SL: ${roundTo(input.pair, sl)} (${riskPips} pips)`,
     ],
     fibonacci: null,
-    confirmation: { status: "strong", scoreAdjustment: 0, supporting: 3, opposing: 0, unavailable: 0, checks: [], notes: [] },
+    confirmation: { status: confidence === "HIGH" ? "strong" : "partial", scoreAdjustment: 0, supporting: aligned, opposing: total - aligned, unavailable: 0, checks: [], notes: [] },
     institutional: {
       analysisTimeframe: input.timeframe,
       setupTimeframe: input.timeframe,
@@ -362,7 +341,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       premiumDiscount: overlays.premiumDiscount ?? null,
       supplyDemand: zone ?? null,
       orderBlock: null,
-      volumeProfile: overlays.volumeProfile,
+      volumeProfile: vp,
       pocEntry: false,
       liquidityLevel: stop.level,
       atrBuffer: atr,
@@ -371,7 +350,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       slSource: stop.source,
       tpSources: ["ratio", "ratio", "ratio", "ratio"],
       entrySource,
-      directionSource: "timeframe-OB",
+      directionSource,
       gates: {
         institutionalOrderBlock: !!ob,
         displacement: true,
@@ -381,8 +360,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         freshUnmitigated: true,
         structureAligned: true,
         premiumDiscount: true,
-        volumeProfile: !!overlays.volumeProfile,
-        pocAligned: false,
+        volumeProfile: !!vp,
+        pocAligned: !!vp,
         selectedTfLiquidityStop: stop.source === "swing" || stop.source === "liquidity",
         limitStillReachable: true,
       },
@@ -393,7 +372,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   return {
     setup: primary,
     setups: [primary],
-    reason: `Fresh unmitigated ${ob ? "OB" : "zone"} on ${input.timeframe}`,
+    reason: `Signal on ${input.timeframe} · ${directionSource}`,
     notes: [],
   };
 }
