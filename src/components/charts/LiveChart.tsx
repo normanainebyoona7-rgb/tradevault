@@ -403,7 +403,7 @@ export function LiveChart({
 
       drawLine(setup.entryPrice, entryLabel, entryColor, false);
       drawLine(setup.stopLossPrice, isMarket ? "PAIRED SL" : "SL", slColor, true);
-      
+
       drawLine(setup.takeProfit1Price, isMarket ? "PAIRED TP1" : "TP1 (0.272 Fib)", tpColor, true);
       drawLine(setup.takeProfit2Price as number, isMarket ? "TP2" : "TP2 (0.618 Fib)", tpColor, true);
       drawLine(setup.takeProfit3Price as number, isMarket ? "TP3" : "TP3 (1.0 Fib)", tpColor, true);
@@ -414,7 +414,7 @@ export function LiveChart({
         const range = swingHigh - swingLow;
         const ret50 = isLong ? swingHigh - range * 0.5 : swingLow + range * 0.5;
         const ret618 = isLong ? swingHigh - range * 0.618 : swingLow + range * 0.618;
-        
+
         drawLine(ret50, "0.5 Fib", fibColor, true);
         drawLine(ret618, "0.618 Fib", fibColor, true);
       }
@@ -1114,7 +1114,13 @@ export function LiveChart({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
-        body: JSON.stringify({ pair, timeframe: tf, autoExecute: true }),
+        body: JSON.stringify({
+          pair,
+          timeframe: tf,
+          autoExecute: true,
+          // 🚨 send the zones the user actually sees on the chart
+          drawnZones: overlaysRef.current?.sdZones ?? [],
+        }),
       });
       const text = await res.text();
       const data = text ? (() => { try { return JSON.parse(text); } catch { return null; } })() : null;
