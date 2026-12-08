@@ -93,10 +93,40 @@ function roundTo(pair: string, v: number): number {
 }
 
 /**
- * SL is anchored to H1 swing first, then M5 swing, then liquidity / OB / FVG, then ATR.
- * Uses the same 0.5 ATR buffer, and the resulting distance is at least 2.0 ATR.
+ * ICT 2022 model:
+ * 1. Entry = zone edge pushed TOWARD price by 0.5 ATR (fills before the retest)
+ * 2. SL = H1 swing low/high ± 0.5 ATR, minimum 2.0 ATR from entry
+ * 3. Fallback: M5 swing → liquidity → OB → FVG → ATR
  */
-function buildSwingStop(
+function buildIct2022Entry(
+  pair: string,
+  direction: SignalDirection,
+  zone: SupplyDemandZone,
+  currentPrice: number,
+  atr: number,
+): { entry: number; source: string } {
+  const buffer = atr * 0.5;
+
+  if (direction === "long") {
+    // Zone top edge pushed up toward price so we fill on the approach
+    const base = zone.top + buffer;
+    let entry = Math.min(base, currentPrice - atr * 0.1);
+    if (currentPrice <= zone.top) {
+      entry = currentPrice - atr * 0.15;
+    }
+    return { entry, source: "Demand zone top + 0.5 ATR (ICT 2022)" };
+  }
+
+  // Sell
+  const base = zone.bottom - buffer;
+  let entry = Math.max(base, currentPrice + atr * 0.1);
+  if (currentPrice >= zone.bottom) {
+    entry = currentPrice + atr * 0.15;
+  }
+  return { entry, source: "Supply zone bottom − 0.5 ATR (ICT 2022)" };
+}
+
+function buildIct2022Stop(
   pair: string,
   direction: SignalDirection,
   entry: number,
@@ -112,7 +142,7 @@ function buildSwingStop(
   type Cand = { price: number; source: "h1-swing" | "swing" | "liquidity" | "orderblock" | "fvg" };
   const candidates: Cand[] = [];
 
-  // 1. H1 swing points (preferred for structural stop)
+  // H1 swings (preferred)
   const h1Swings = detectSwingPoints(h1Candles, 2);
   for (const s of h1Swings) {
     if (direction === "long" && s.kind === "low" && s.price < entry) {
@@ -123,7 +153,7 @@ function buildSwingStop(
     }
   }
 
-  // 2. M5 swing points as fallback
+  // M5 swings
   const m5Swings = detectSwingPoints(m5Candles, 2);
   for (const s of m5Swings) {
     if (direction === "long" && s.kind === "low" && s.price < entry) {
@@ -134,7 +164,7 @@ function buildSwingStop(
     }
   }
 
-  // 3. Chart liquidity pools
+  // Chart liquidity
   for (const l of overlays.liquidityZones ?? []) {
     if (direction === "long" && l.type === "sell_side" && l.price < entry) {
       candidates.push({ price: l.price, source: "liquidity" });
@@ -144,7 +174,7 @@ function buildSwingStop(
     }
   }
 
-  // 4. Chart order blocks
+  // Chart order blocks
   for (const ob of overlays.orderBlocks ?? []) {
     if (direction === "long" && ob.type === "bullish" && ob.bottom < entry) {
       candidates.push({ price: ob.bottom, source: "orderblock" });
@@ -154,7 +184,7 @@ function buildSwingStop(
     }
   }
 
-  // 5. Chart FVGs
+  // Chart FVGs
   for (const fvg of overlays.fvgs ?? []) {
     if (direction === "long" && fvg.type === "bullish" && fvg.bottom < entry) {
       candidates.push({ price: fvg.bottom, source: "fvg" });
@@ -164,7 +194,7 @@ function buildSwingStop(
     }
   }
 
-  // 6. Zone edge
+  // Zone edge
   if (direction === "long" && activeZone.bottom < entry) {
     candidates.push({ price: activeZone.bottom, source: "liquidity" });
   }
@@ -174,26 +204,24 @@ function buildSwingStop(
 
   candidates.sort((a, b) => Math.abs(entry - a.price) - Math.abs(entry - b.price));
 
-  // Prefer H1 swing first if any exists and gives enough distance
+  // Prefer H1 swing if distance is enough
   const h1Cands = candidates.filter((c) => c.source === "h1-swing");
   for (const cand of h1Cands) {
     const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
-    const distance = Math.abs(entry - rawSL);
-    if (distance >= minDistance) {
+    if (Math.abs(entry - rawSL) >= minDistance) {
       return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
     }
   }
 
-  // Then any candidate with enough distance
+  // Next: any candidate with enough distance
   for (const cand of candidates) {
     const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
-    const distance = Math.abs(entry - rawSL);
-    if (distance >= minDistance) {
+    if (Math.abs(entry - rawSL) >= minDistance) {
       return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
     }
   }
 
-  // Widen nearest H1 swing or nearest candidate to satisfy minDistance
+  // Widen nearest H1 swing or nearest candidate
   if (h1Cands.length > 0) {
     const nearest = h1Cands[0];
     const rawSL = direction === "long" ? nearest.price - buffer : nearest.price + buffer;
@@ -262,26 +290,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const activeZone = [...relevantZones].sort((a, b) => zoneDist(a) - zoneDist(b))[0];
 
-  const entryBuffer = atr * 0.2;
-  let entry = direction === "long"
-    ? activeZone.top + entryBuffer
-    : activeZone.bottom - entryBuffer;
+  // ICT 2022 entry: above demand top / below supply bottom by 0.5 ATR
+  const ict = buildIct2022Entry(input.pair, direction, activeZone, input.currentPrice, atr);
+  const entry = ict.entry;
+  const entrySource = ict.source;
 
-  const inside = direction === "long"
-    ? input.currentPrice <= activeZone.top && input.currentPrice >= activeZone.bottom
-    : input.currentPrice >= activeZone.bottom && input.currentPrice <= activeZone.top;
-
-  let entrySource = `${wantedType.toUpperCase()} zone edge`;
-  if (inside) {
-    entry = direction === "long" ? input.currentPrice - atr * 0.15 : input.currentPrice + atr * 0.15;
-    entrySource = `Inside ${wantedType.toUpperCase()} zone`;
-  }
-
-  if (direction === "long" && entry >= input.currentPrice) entry = input.currentPrice - atr * 0.15;
-  if (direction === "short" && entry <= input.currentPrice) entry = input.currentPrice + atr * 0.15;
-
-  // SL from H1 swing → M5 swing → liquidity → OB → FVG → ATR
-  const stop = buildSwingStop(input.pair, direction, entry, atr, m5Candles, h1Candles, input.overlays, activeZone);
+  // ICT 2022 SL from H1 swing + 0.5 ATR buffer, min 2.0 ATR
+  const stop = buildIct2022Stop(input.pair, direction, entry, atr, m5Candles, h1Candles, input.overlays, activeZone);
   const sl = stop.stopLoss;
 
   const risk = Math.abs(entry - sl);
@@ -334,10 +349,11 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     fvgSignal: null,
     confidence: "HIGH",
     score: 100,
-    setupId: `zone-${Date.now()}`,
+    setupId: `ict-${Date.now()}`,
     riskTimeframe: "5m",
-    riskBasis: `SL from ${stop.source} @ ${stop.level} · ATR ${atr.toFixed(5)}`,
+    riskBasis: `ICT 2022 · SL from ${stop.source} @ ${stop.level} · ATR ${atr.toFixed(5)}`,
     notes: [
+      `ICT 2022 model`,
       `Direction: ${direction.toUpperCase()} (H1 ${h1Structure.trend})`,
       `Zone: ${activeZone.type.toUpperCase()} ${roundTo(input.pair, activeZone.top)} – ${roundTo(input.pair, activeZone.bottom)}`,
       `Entry: ${roundTo(input.pair, entry)} (${entrySource})`,
@@ -367,7 +383,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   return {
     setup: primary,
     setups: [primary],
-    reason: `Signal from drawn ${wantedType.toUpperCase()} zone + ${stop.source} SL`,
+    reason: `ICT 2022 signal from ${wantedType.toUpperCase()} zone`,
     notes: [],
   };
 }
