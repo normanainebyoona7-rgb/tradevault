@@ -19,7 +19,6 @@ export const MERCHANT_PHONE_NUMBERS = {
 
 export const FREE_TRIAL_DAYS = 5;
 
-/* Admins bypass tier gating entirely. */
 export function isAdminEmail(email?: unknown): boolean {
   return isConfiguredAdminEmail(email == null ? null : String(email));
 }
@@ -74,7 +73,7 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
     durationDays: 30,
     features: [
       "Everything in VIP",
-      "Full AI analysis (TP1, TP2, TP3)",
+      "Full AI analysis (TP1, TP2, TP3, TP4)",
       "Trade management & descriptions",
       "All risk management",
       "Priority support",
@@ -95,7 +94,7 @@ export const TIER_ACCESS: Record<
 > = {
   free: { tps: [1], descriptions: false, label: "Free" },
   vip: { tps: [1, 2], descriptions: false, label: "VIP" },
-  vvip: { tps: [1, 2, 3], descriptions: true, label: "VVIP" },
+  vvip: { tps: [1, 2, 3, 4], descriptions: true, label: "VVIP" },
 };
 
 export function normalizeTier(raw: unknown): Tier {
@@ -105,10 +104,6 @@ export function normalizeTier(raw: unknown): Tier {
   return "free";
 }
 
-/**
- * Resolve the effective tier for a session.
- * Admins (by email) always get "vvip" so they see everything.
- */
 export function resolveTier(session: any): Tier {
   if (isAdminEmail(session?.email ?? session?.user?.email)) return "vvip";
   return normalizeTier(session?.tier);
