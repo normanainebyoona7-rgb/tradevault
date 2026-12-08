@@ -1,31 +1,20 @@
-// src/app/api/analyze-chart/route.ts
-// Single-timeframe engine.
-// Uses the EXACT timeframe selected by the user.
-// Entry is anchored to a fresh unmitigated OB/zone on that same timeframe.
-// All chart indicators (Volume Profile, Supertrend, RSI, SMAs, VWAP) are used.
-// Every analyze returns a BUY LIMIT or SELL LIMIT — no "no setup" unless the
-// timeframe has zero candles.
-
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
 import { getCandlesWithSource, getClosedCandles } from "@/lib/data/candles";
 import { computeOverlays } from "@/lib/overlays";
-import { buildInstitutionalSignal, type AnalysisTimeframe } from "@/lib/signal";
+import { buildInstitutionalSignal, type AnalysisTimeframe, type MTFContext } from "@/lib/signal";
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
+import { detectMarketStructure } from "@/lib/market-structure";
 import { gateSignal, resolveTier } from "@/lib/subscription";
 import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
 import AnalysisEvent from "@/lib/models/analysis-event";
 
-const VALID_TFS = new Set(["1m", "5m", "15m", "30m", "1H", "4H", "1D"]);
-
 export async function POST(request: Request) {
   try {
     const session = await getSession();
-    if (!session) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+    if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
     await dbConnect();
     const cfg = await getGlobalConfig();
@@ -37,66 +26,74 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json().catch(() => null);
-    if (!body) {
-      return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
-    }
+    if (!body) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
 
     const pair = String(body.pair || "EUR/USD");
-    const timeframe = String(body.timeframe || "1H") as AnalysisTimeframe;
+    const timeframe = "5m" as AnalysisTimeframe; // entry TF is always M5
     const userTier = resolveTier(session as any);
 
     if (!PAIRS.includes(pair)) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
-    if (!VALID_TFS.has(timeframe)) {
-      return NextResponse.json({ error: "Unsupported timeframe" }, { status: 400 });
-    }
 
-    // Fetch ONLY the selected timeframe
-    const data = await getCandlesWithSource(pair, timeframe, 300);
-    const candles = getClosedCandles(data.candles, timeframe).slice(-300);
+    // Fetch H1 (structure) + M5 (entry)
+    const [h1Data, m5Data] = await Promise.all([
+      getCandlesWithSource(pair, "1H", 200),
+      getCandlesWithSource(pair, "5m", 300),
+    ]);
 
-    if (candles.length < 50) {
+    const h1Candles = getClosedCandles(h1Data.candles, "1H").slice(-200);
+    const m5Candles = getClosedCandles(m5Data.candles, "5m").slice(-300);
+
+    if (h1Candles.length < 50 || m5Candles.length < 50) {
       return NextResponse.json(
-        { status: "neutral", message: `Not enough candles on ${timeframe} for ${pair}.`, timeframe },
+        { status: "neutral", message: `Not enough candles for ${pair}.` },
         { status: 200 },
       );
     }
 
-    const overlays = computeOverlays(pair, candles);
-    const currentPrice = candles[candles.length - 1].close;
+    const h1Overlays = computeOverlays(pair, h1Candles);
+    const m5Overlays = computeOverlays(pair, m5Candles);
 
+    const h1Structure = detectMarketStructure(h1Candles);
+    const mtf: MTFContext = {
+      h1Structure,
+      h1Zones: h1Overlays.sdZones,
+      h1Liquidity: h1Overlays.liquidityZones,
+      h1Poc: h1Overlays.volumeProfile?.poc ?? null,
+      m5Structure: m5Overlays.structure,
+      m5Sweeps: [],
+      m5Fvgs: m5Overlays.fvgs,
+    };
+
+    const currentPrice = m5Candles[m5Candles.length - 1].close;
     const verifiedPrice = await getVerifiedPrice(pair, {
       price: currentPrice,
-      source: data.source,
+      source: m5Data.source,
       timeframe,
-      time: candles[candles.length - 1].time,
+      time: m5Candles[m5Candles.length - 1].time,
     });
 
     const result = buildInstitutionalSignal({
       pair,
       timeframe,
-      candles,
-      overlays,
+      candles: m5Candles,
+      overlays: m5Overlays,
       verifiedPrice,
       currentPrice,
+      h1Candles,
+      h1Overlays,
+      mtf,
     });
 
     if (!result.setup) {
-      return NextResponse.json(
-        {
-          status: "neutral",
-          message: result.reason,
-          timeframe,
-        },
-        { status: 200 },
-      );
+      return NextResponse.json({ status: "neutral", message: result.reason }, { status: 200 });
     }
 
     const payload = {
       status: "signal",
-      analysis: `Signal: ${result.setup.signalLabel}\nTimeframe: ${timeframe}\nEntry: ${result.setup.entry}\nSL: ${result.setup.stopLoss}`,
-      timeframe,
+      analysis: `H1 ${h1Structure.trend.toUpperCase()} → ${result.setup.signalLabel} on M5`,
+      timeframe: "5m",
       signal: {
         direction: result.setup.direction,
         orderType: result.setup.orderType,
@@ -115,7 +112,7 @@ export async function POST(request: Request) {
         fvgSignal: result.setup.fvgSignal,
         fibonacci: result.setup.fibonacci,
         zone: result.setup.zone,
-        timeframe,
+        timeframe: "5m",
       },
     };
 
@@ -124,7 +121,7 @@ export async function POST(request: Request) {
         userEmail: String((session as any)?.email ?? "unknown"),
         userName: String((session as any)?.name ?? ""),
         pair,
-        timeframe,
+        timeframe: "5m",
         direction: result.setup.direction,
         tierAtTime: userTier,
       });
@@ -133,9 +130,6 @@ export async function POST(request: Request) {
     return NextResponse.json(gateSignal(payload, userTier));
   } catch (error: any) {
     console.error("Analysis error:", error);
-    return NextResponse.json(
-      { error: "Analysis failed", message: error.message },
-      { status: 500 },
-    );
+    return NextResponse.json({ error: "Analysis failed", message: error.message }, { status: 500 });
   }
 }
