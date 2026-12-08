@@ -124,13 +124,8 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-/**
- * STRICT ICT 2022 SNIPER
- */
 function detectICT2022(candles: Candle[], direction: SignalDirection, pair: string): any {
   if (candles.length < 30) return null;
-  
-  // 1. Find Liquidity Sweep
   const sweeps = detectLiquiditySweeps(candles, 20);
   const recentSweeps = sweeps.filter((s) => 
     (direction === "long" ? s.side === "sell_side" : s.side === "buy_side") &&
@@ -139,12 +134,9 @@ function detectICT2022(candles: Candle[], direction: SignalDirection, pair: stri
   if (recentSweeps.length === 0) return null;
   const sweep = recentSweeps[recentSweeps.length - 1];
 
-  // 2. Find MSS (Market Structure Shift)
   const swings = detectSwingPoints(candles, 2);
   const priorSwings = swings.filter((s) => s.index < sweep.index);
-  const targetSwing = direction === "long" 
-    ? priorSwings.filter((s) => s.kind === "high").at(-1) 
-    : priorSwings.filter((s) => s.kind === "low").at(-1);
+  const targetSwing = direction === "long" ? priorSwings.filter((s) => s.kind === "high").at(-1) : priorSwings.filter((s) => s.kind === "low").at(-1);
   if (!targetSwing) return null;
 
   let mssIndex = -1;
@@ -155,7 +147,6 @@ function detectICT2022(candles: Candle[], direction: SignalDirection, pair: stri
   }
   if (mssIndex === -1) return null;
 
-  // 3. Find FVG (Fair Value Gap)
   let fvgTop = 0; let fvgBottom = 0; let fvgIndex = -1;
   for (let i = Math.max(1, mssIndex - 2); i < candles.length - 1; i++) {
     const prev = candles[i - 1]; const next = candles[i + 1];
@@ -164,18 +155,14 @@ function detectICT2022(candles: Candle[], direction: SignalDirection, pair: stri
   }
   if (fvgIndex === -1) return null;
 
-  // 4. Exact Entry (50% FVG) and SL (Sweep wick + 2 pip buffer)
   const entry = (fvgTop + fvgBottom) / 2;
-  const buffer = pipSize(pair) * 2; // Strict 2-pip buffer behind wick
+  const buffer = Math.max(pipSize(pair) * 2, calcATR(candles) * 0.1);
   const sweepPrice = (sweep as any).price || (sweep as any).level || (sweep as any).sweepPrice || 0;
   const slPrice = direction === "long" ? sweepPrice - buffer : sweepPrice + buffer;
 
   return { entry, slPrice, fvgTop, fvgBottom, fvgIndex, sweep, score: 95, source: "ict-sniper" };
 }
 
-/**
- * FALLBACK FVG (Only used if ICT2022 fails completely)
- */
 function detectFvgFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
   const fvgs = overlays.fvgs ?? [];
   const validFvgs = fvgs.filter(f => {
@@ -189,10 +176,47 @@ function detectFvgFallback(candles: Candle[], direction: SignalDirection, overla
   if (validFvgs.length === 0) return null;
   const fvg = validFvgs[0];
   const entry = (fvg.top + fvg.bottom) / 2;
-  const buffer = pipSize(pair) * 2;
-  const slPrice = direction === "long" ? fvg.bottom - buffer : fvg.top + buffer;
+  const slPrice = direction === "long" ? fvg.bottom - calcATR(candles) * 0.5 : fvg.top + calcATR(candles) * 0.5;
   
   return { entry, slPrice, fvgTop: fvg.top, fvgBottom: fvg.bottom, fvgIndex: fvg.index, sweep: null, score: 85, source: "fvg-sniper" };
+}
+
+function detectObFallback(candles: Candle[], direction: SignalDirection, overlays: Overlays, currentPrice: number): any {
+  const obs = overlays.orderBlocks ?? [];
+  const validObs = obs.filter(o => {
+    const isDir = direction === "long" ? o.type === "bullish" : o.type === "bearish";
+    const alreadyTouched = candles.slice(o.index + 1).some(c => {
+      return direction === "long" ? c.low <= o.top : c.high >= o.bottom;
+    });
+    return isDir && !alreadyTouched;
+  }).sort((a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top));
+
+  if (validObs.length === 0) return null;
+  const ob = validObs[0];
+  const entry = (ob.top + ob.bottom) / 2;
+  const slPrice = direction === "long" ? ob.bottom - calcATR(candles) * 0.5 : ob.top + calcATR(candles) * 0.5;
+  
+  return { entry, slPrice, fvgTop: ob.top, fvgBottom: ob.bottom, fvgIndex: ob.index, sweep: null, score: 75, source: "ob-sniper" };
+}
+
+function buildDynamicFallback(direction: SignalDirection, currentPrice: number, candles: Candle[], pair: string): any {
+  const atr = calcATR(candles, 14);
+  const swings = detectSwingPoints(candles, 5);
+  let swingHigh = currentPrice + (atr * 2);
+  let swingLow = currentPrice - (atr * 2);
+  
+  if (swings.length > 0) {
+    const recentHigh = swings.filter(s => s.kind === "high").at(-1);
+    const recentLow = swings.filter(s => s.kind === "low").at(-1);
+    if (recentHigh) swingHigh = recentHigh.price;
+    if (recentLow) swingLow = recentLow.price;
+  }
+
+  const range = swingHigh - swingLow;
+  let entry = direction === "long" ? swingHigh - range * 0.5 : swingLow + range * 0.5;
+  const slPrice = direction === "long" ? entry - atr : entry + atr;
+
+  return { entry, slPrice, fvgTop: entry + (atr * 0.2), fvgBottom: entry - (atr * 0.2), fvgIndex: candles.length - 1, sweep: null, score: 50, source: "fib-fallback" };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -203,6 +227,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const m5Candles = input.candles;
   const h1Candles = input.h1Candles ?? input.candles;
   const h1Structure = input.mtf.h1Structure ?? detectMarketStructure(h1Candles);
+  const atr = calcATR(m5Candles, 14);
 
   let direction: SignalDirection = "long";
   if (h1Structure.trend === "bearish") direction = "short";
@@ -211,25 +236,29 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction = last.close >= last.open ? "long" : "short";
   }
 
-  // Run ICT 2022 first. Fallback only if absolutely necessary.
   let setup = detectICT2022(m5Candles, direction, input.pair);
   if (!setup) setup = detectFvgFallback(m5Candles, direction, input.overlays, input.currentPrice);
-  
-  if (!setup) {
-    return { setup: null, setups: [], reason: "No valid ICT 2022 or FVG setup found.", notes: [] };
-  }
+  if (!setup) setup = detectObFallback(m5Candles, direction, input.overlays, input.currentPrice);
+  if (!setup) setup = buildDynamicFallback(direction, input.currentPrice, m5Candles, input.pair);
 
   let finalEntry = setup.entry;
-  
-  // Ensure limit order is on the correct side (Live check for fast pairs)
   if (direction === "long" && finalEntry >= input.currentPrice) {
-    finalEntry = input.currentPrice - (calcATR(m5Candles, 14) * 0.5);
+    finalEntry = input.currentPrice - (atr * 0.5);
   } else if (direction === "short" && finalEntry <= input.currentPrice) {
-    finalEntry = input.currentPrice + (calcATR(m5Candles, 14) * 0.5);
+    finalEntry = input.currentPrice + (atr * 0.5);
   }
 
   const entryDiff = Math.abs(finalEntry - setup.entry);
-  const slPrice = direction === "long" ? setup.slPrice - entryDiff : setup.slPrice + entryDiff;
+  const rawSlPrice = direction === "long" ? setup.slPrice - entryDiff : setup.slPrice + entryDiff;
+  
+  // ⭐ NEW SL LOGIC: Wide buffer to ensure it doesn't get clipped
+  // 1.5 ATR minimum distance
+  const minDistance = atr * 1.5;
+  let slPrice = direction === "long" ? finalEntry - minDistance : finalEntry + minDistance;
+
+  // Ensure it's at least behind the raw sweep wick
+  if (direction === "long" && slPrice > rawSlPrice) slPrice = rawSlPrice;
+  if (direction === "short" && slPrice < rawSlPrice) slPrice = rawSlPrice;
 
   const risk = Math.abs(finalEntry - slPrice);
   const pip = pipSize(input.pair);
@@ -293,12 +322,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     score: setup.score,
     setupId: `setup-${Date.now()}`,
     riskTimeframe: "5m",
-    riskBasis: setup.source === "ict-sniper" ? "Sweep wick" : "Structural FVG",
+    riskBasis: setup.source === "ict-sniper" ? "Sweep wick" : "Structural OB/FVG",
     notes: [
       `Direction: ${direction.toUpperCase()}`,
       `Source: ${setup.source.toUpperCase()}`,
-      `Entry (50% Midpoint): ${finalEntry}`,
-      `SL: ${slPrice} (2 pip buffer)`,
+      `Entry: ${finalEntry}`,
+      `SL: ${slPrice} (Buffered)`,
     ],
     fibonacci: {
       swingLow: roundTo(input.pair, Math.min(swingLow, swingHigh)),
@@ -314,7 +343,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       analysisTimeframe: "1H", setupTimeframe: "5m", entryTimeframe: "5m", liquidityTimeframe: "5m",
       selection: "institutional", missedGates: [], structure: h1Structure, premiumDiscount: null, supplyDemand: null,
       orderBlock: null, volumeProfile: input.overlays.volumeProfile, pocEntry: false,
-      liquidityLevel: slPrice, atrBuffer: 0, fib: null, fvgRetest: null,
+      liquidityLevel: slPrice, atrBuffer: atr, fib: null, fvgRetest: null,
       slSource: "liquidity", tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
       entrySource: setup.source, directionSource: "H1",
       gates: { institutionalOrderBlock: false, displacement: true, fvgOverlap: true, fvgRetest: true, liquiditySweep: setup.source === "ict-sniper", freshUnmitigated: true, structureAligned: true, premiumDiscount: false, volumeProfile: false, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true },
