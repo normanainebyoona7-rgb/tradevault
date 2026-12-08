@@ -31,7 +31,7 @@ export interface InstitutionalMetadata {
   structure: MarketStructure; premiumDiscount: PremiumDiscount | null; supplyDemand: SupplyDemandZone | null;
   orderBlock: InstitutionalOrderBlock | null; volumeProfile: VolumeProfile | null; pocEntry: boolean;
   liquidityLevel: number; atrBuffer: number; fib: any | null; fvgRetest: any | null;
-  slSource: "h1-swing" | "swing" | "liquidity" | "orderblock" | "fvg" | "atr";
+  slSource: "h1-swing" | "liquidity" | "orderblock" | "fvg" | "atr";
   tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio" | "fibonacci")[];
   entrySource: string; directionSource: "H1" | "M5" | "VP" | "OB" | "zone" | "momentum";
   gates: {
@@ -66,12 +66,12 @@ export interface MTFContext {
 export interface InstitutionalSignalInput {
   pair: string;
   timeframe: AnalysisTimeframe;
-  candles: Candle[];           // M5 candles (entry timeframe)
-  overlays: Overlays;          // M5 overlays
+  candles: Candle[];
+  overlays: Overlays;
   verifiedPrice?: VerifiedPrice;
   currentPrice: number;
-  h1Candles: Candle[];         // H1 candles (structure)
-  h1Overlays: Overlays;        // H1 overlays (major zones, swings)
+  h1Candles: Candle[];
+  h1Overlays: Overlays;
   mtf?: MTFContext;
 }
 
@@ -104,16 +104,6 @@ function isFreshOrderBlock(ob: SMCOrderBlock, candles: Candle[]): boolean {
   return true;
 }
 
-function isFreshZone(zone: SupplyDemandZone, candles: Candle[]): boolean {
-  if (zone.index < 0 || zone.index >= candles.length - 1) return false;
-  for (let i = zone.index + 1; i < candles.length; i++) {
-    const c = candles[i];
-    if (zone.type === "demand") { if (c.low <= zone.top) return false; }
-    else { if (c.high >= zone.bottom) return false; }
-  }
-  return true;
-}
-
 function pickFreshM5OB(direction: SignalDirection, obs: SMCOrderBlock[], candles: Candle[], price: number): SMCOrderBlock | null {
   const fresh = obs.filter((ob) => isFreshOrderBlock(ob, candles));
   const side = direction === "long" ? "bullish" : "bearish";
@@ -123,10 +113,10 @@ function pickFreshM5OB(direction: SignalDirection, obs: SMCOrderBlock[], candles
 }
 
 /**
- * H1 SL anchored to H1 swing low/high + 0.5 ATR buffer.
- * Falls back to H1 OB / liquidity / FVG / ATR.
+ * Sniper SL: Uses H1 swing low/high but keeps the buffer tight (0.25 ATR).
+ * This gives precise sniper entries while respecting structure.
  */
-function buildH1SwingStop(
+function buildH1SniperStop(
   pair: string,
   direction: SignalDirection,
   entry: number,
@@ -134,8 +124,8 @@ function buildH1SwingStop(
   h1Candles: Candle[],
   h1Overlays: Overlays,
 ): { stopLoss: number; level: number; buffer: number; atr: number; source: "h1-swing" | "liquidity" | "orderblock" | "fvg" | "atr" } {
-  const buffer = atr * 0.5;
-  const minDistance = atr * 2.0;
+  const buffer = atr * 0.25; // Tighter buffer for sniper SL
+  const minDistance = atr * 1.2; // Tighter minimum distance for R:R
 
   type Cand = { price: number; source: "h1-swing" | "liquidity" | "orderblock" | "fvg" };
   const candidates: Cand[] = [];
@@ -167,16 +157,17 @@ function buildH1SwingStop(
 
   candidates.sort((a, b) => Math.abs(entry - a.price) - Math.abs(entry - b.price));
 
-  // Prefer H1 swing if it gives enough distance
+  // Prefer H1 swing
   for (const cand of candidates.filter((c) => c.source === "h1-swing")) {
     const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
     if (Math.abs(entry - rawSL) >= minDistance) return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
   }
-  // Otherwise any candidate with enough distance
+  // Any candidate with enough distance
   for (const cand of candidates) {
     const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
     if (Math.abs(entry - rawSL) >= minDistance) return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
   }
+  
   // Widen nearest H1 swing
   const h1 = candidates.filter((c) => c.source === "h1-swing");
   if (h1.length > 0) {
@@ -191,7 +182,8 @@ function buildH1SwingStop(
     const widened = direction === "long" ? Math.min(rawSL, entry - minDistance) : Math.max(rawSL, entry + minDistance);
     return { stopLoss: roundTo(pair, widened), level: roundTo(pair, nearest.price), buffer, atr, source: nearest.source };
   }
-  const rawSL = direction === "long" ? entry - atr * 2.5 : entry + atr * 2.5;
+  
+  const rawSL = direction === "long" ? entry - atr * 1.5 : entry + atr * 1.5;
   return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, rawSL), buffer, atr, source: "atr" };
 }
 
@@ -215,7 +207,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (h1Structure.trend === "bullish") { direction = "long"; directionSource = "H1"; }
   else if (h1Structure.trend === "bearish") { direction = "short"; directionSource = "H1"; }
   else {
-    // H1 neutral → fall back to H1 zone or last H1 candle momentum
     const h1Demand = (input.mtf?.h1Zones ?? h1Overlays.sdZones).find((z) => z.type === "demand");
     const h1Supply = (input.mtf?.h1Zones ?? h1Overlays.sdZones).find((z) => z.type === "supply");
     if (h1Demand) { direction = "long"; directionSource = "zone"; }
@@ -227,30 +218,30 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     }
   }
 
-  // 2. M5 entry — fresh M5 order block (in the H1 direction)
+  // 2. M5 entry — fresh M5 order block with SNIPER 0.15 ATR buffer
   const m5Ob = pickFreshM5OB(direction, m5Overlays.orderBlocks ?? [], m5Candles, input.currentPrice);
 
   let entry: number;
   let entrySource: string;
 
   if (m5Ob) {
-    const buffer = atr * 0.5;
+    const buffer = atr * 0.15; // SNIPER ENTRY: Tight buffer to catch the wick
     entry = direction === "long" ? m5Ob.top + buffer : m5Ob.bottom - buffer;
-    entrySource = `FRESH M5 ${m5Ob.type} OB (${roundTo(input.pair, m5Ob.bottom)}–${roundTo(input.pair, m5Ob.top)}) ${direction === "long" ? "+" : "−"} 0.5 ATR`;
+    entrySource = `SNIPER M5 ${m5Ob.type} OB (${roundTo(input.pair, m5Ob.bottom)}–${roundTo(input.pair, m5Ob.top)}) + 0.15 ATR`;
   } else {
-    // No fresh M5 OB → entry at current price ± 0.5 ATR (so limit fills)
+    // No fresh M5 OB → entry at current price ± 0.15 ATR
     entry = direction === "long"
-      ? input.currentPrice - atr * 0.5
-      : input.currentPrice + atr * 0.5;
-    entrySource = `M5 fallback (no fresh M5 OB in ${direction} direction)`;
+      ? input.currentPrice - atr * 0.15
+      : input.currentPrice + atr * 0.15;
+    entrySource = `M5 fallback (no fresh M5 OB)`;
   }
 
   // Side of price enforcement
-  if (direction === "long" && entry >= input.currentPrice) entry = input.currentPrice - atr * 0.15;
-  if (direction === "short" && entry <= input.currentPrice) entry = input.currentPrice + atr * 0.15;
+  if (direction === "long" && entry >= input.currentPrice) entry = input.currentPrice - atr * 0.1;
+  if (direction === "short" && entry <= input.currentPrice) entry = input.currentPrice + atr * 0.1;
 
   // 3. H1 swing SL
-  const stop = buildH1SwingStop(input.pair, direction, entry, atr, h1Candles, h1Overlays);
+  const stop = buildH1SniperStop(input.pair, direction, entry, atr, h1Candles, h1Overlays);
   const sl = stop.stopLoss;
 
   const risk = Math.abs(entry - sl);
@@ -293,8 +284,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       reason: entrySource,
     },
     confluences: {
-      roundNumber: false,
-      supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false,
+      roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false,
       orderBlockNear: !!m5Ob, fvgNear: false,
       structureAligned: h1Structure.trend !== "neutral",
       premiumDiscountAligned: true, liquiditySweepAligned: stop.source === "liquidity",
@@ -305,11 +295,11 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     fvgSignal: null,
     confidence: h1Structure.trend !== "neutral" && m5Ob ? "HIGH" : "MEDIUM",
     score: 100,
-    setupId: `mtf-${Date.now()}`,
+    setupId: `sniper-${Date.now()}`,
     riskTimeframe: "1H",
-    riskBasis: `H1 SL from ${stop.source} @ ${stop.level} · ATR ${atr.toFixed(5)}`,
+    riskBasis: `H1 Sniper SL (${stop.source} @ ${stop.level}) · ATR buffer 0.25`,
     notes: [
-      `HTF bias: H1 ${h1Structure.trend.toUpperCase()} (source: ${directionSource})`,
+      `HTF bias: H1 ${h1Structure.trend.toUpperCase()}`,
       `M5 entry: ${entrySource}`,
       `H1 SL source: ${stop.source} @ ${stop.level}`,
       `Entry: ${roundTo(input.pair, entry)} · SL: ${roundTo(input.pair, sl)} (${riskPips} pips)`,
@@ -343,7 +333,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   return {
     setup: primary,
     setups: [primary],
-    reason: `H1 bias + M5 fresh OB entry · ${stop.source} SL`,
+    reason: `Sniper H1 bias + M5 fresh OB entry`,
     notes: [],
   };
 }

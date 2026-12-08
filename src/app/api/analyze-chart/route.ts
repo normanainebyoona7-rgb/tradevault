@@ -19,10 +19,7 @@ export async function POST(request: Request) {
     await dbConnect();
     const cfg = await getGlobalConfig();
     if (!cfg.aiEnabled) {
-      return NextResponse.json(
-        { error: "AI disabled", message: cfg.aiDisabledMessage || "AI analysis is disabled." },
-        { status: 423 },
-      );
+      return NextResponse.json({ error: "AI disabled", message: cfg.aiDisabledMessage || "AI analysis is disabled." }, { status: 423 });
     }
 
     const body = await request.json().catch(() => null);
@@ -46,10 +43,7 @@ export async function POST(request: Request) {
     const m5Candles = getClosedCandles(m5Data.candles, "5m").slice(-300);
 
     if (h1Candles.length < 50 || m5Candles.length < 50) {
-      return NextResponse.json(
-        { status: "neutral", message: `Not enough candles for ${pair}.` },
-        { status: 200 },
-      );
+      return NextResponse.json({ status: "neutral", message: `Not enough candles for ${pair}.` }, { status: 200 });
     }
 
     const h1Overlays = computeOverlays(pair, h1Candles);
@@ -57,33 +51,19 @@ export async function POST(request: Request) {
 
     const h1Structure = detectMarketStructure(h1Candles);
     const mtf: MTFContext = {
-      h1Structure,
-      h1Zones: h1Overlays.sdZones,
-      h1Liquidity: h1Overlays.liquidityZones,
-      h1Poc: h1Overlays.volumeProfile?.poc ?? null,
-      m5Structure: m5Overlays.structure,
-      m5Sweeps: [],
-      m5Fvgs: m5Overlays.fvgs,
+      h1Structure, h1Zones: h1Overlays.sdZones, h1Liquidity: h1Overlays.liquidityZones,
+      h1Poc: h1Overlays.volumeProfile?.poc ?? null, m5Structure: m5Overlays.structure,
+      m5Sweeps: [], m5Fvgs: m5Overlays.fvgs,
     };
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
     const verifiedPrice = await getVerifiedPrice(pair, {
-      price: currentPrice,
-      source: m5Data.source,
-      timeframe,
-      time: m5Candles[m5Candles.length - 1].time,
+      price: currentPrice, source: m5Data.source, timeframe, time: m5Candles[m5Candles.length - 1].time,
     });
 
     const result = buildInstitutionalSignal({
-      pair,
-      timeframe,
-      candles: m5Candles,
-      overlays: m5Overlays,
-      verifiedPrice,
-      currentPrice,
-      h1Candles,
-      h1Overlays,
-      mtf,
+      pair, timeframe, candles: m5Candles, overlays: m5Overlays,
+      verifiedPrice, currentPrice, h1Candles, h1Overlays, mtf,
     });
 
     if (!result.setup) {
@@ -95,24 +75,14 @@ export async function POST(request: Request) {
       analysis: `H1 ${h1Structure.trend.toUpperCase()} → ${result.setup.signalLabel} on M5`,
       timeframe: "5m",
       signal: {
-        direction: result.setup.direction,
-        orderType: result.setup.orderType,
-        signalLabel: result.setup.signalLabel,
-        entryPrice: result.setup.entry,
-        stopLossPrice: result.setup.stopLoss,
-        takeProfit1Price: result.setup.takeProfit1,
-        takeProfit2Price: result.setup.takeProfit2,
-        takeProfit3Price: result.setup.takeProfit3,
-        takeProfit4Price: result.setup.takeProfit4,
-        riskPips: result.setup.riskPips,
-        confidence: result.setup.confidence,
-        confidenceScore: result.setup.score,
-        notes: result.setup.notes,
-        institutional: result.setup.institutional,
-        fvgSignal: result.setup.fvgSignal,
-        fibonacci: result.setup.fibonacci,
-        zone: result.setup.zone,
-        timeframe: "5m",
+        direction: result.setup.direction, orderType: result.setup.orderType, signalLabel: result.setup.signalLabel,
+        entryPrice: result.setup.entry, stopLossPrice: result.setup.stopLoss,
+        takeProfit1Price: result.setup.takeProfit1, takeProfit2Price: result.setup.takeProfit2,
+        takeProfit3Price: result.setup.takeProfit3, takeProfit4Price: result.setup.takeProfit4,
+        riskPips: result.setup.riskPips, confidence: result.setup.confidence, confidenceScore: result.setup.score,
+        notes: result.setup.notes, institutional: result.setup.institutional,
+        fvgSignal: result.setup.fvgSignal, fibonacci: result.setup.fibonacci,
+        zone: result.setup.zone, timeframe: "5m",
       },
     };
 
@@ -120,10 +90,7 @@ export async function POST(request: Request) {
       await AnalysisEvent.create({
         userEmail: String((session as any)?.email ?? "unknown"),
         userName: String((session as any)?.name ?? ""),
-        pair,
-        timeframe: "5m",
-        direction: result.setup.direction,
-        tierAtTime: userTier,
+        pair, timeframe: "5m", direction: result.setup.direction, tierAtTime: userTier,
       });
     } catch {}
 
