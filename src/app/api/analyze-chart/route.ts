@@ -26,31 +26,35 @@ export async function POST(request: Request) {
     if (!body) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
 
     const pair = String(body.pair || "EUR/USD");
-    const timeframe = "5m" as AnalysisTimeframe; // entry TF is always M5
+    const timeframe = "5m" as AnalysisTimeframe;
     const userTier = resolveTier(session as any);
 
-    if (!PAIRS.includes(pair)) {
-      return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
-    }
+    if (!PAIRS.includes(pair)) return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
 
-    // Fetch H1 (structure) + M5 (entry)
-    const [h1Data, m5Data] = await Promise.all([
+    // Fetch H4 (macro), H1 (structure), M5 (entry)
+    const [h4Data, h1Data, m5Data] = await Promise.all([
+      getCandlesWithSource(pair, "4H", 200),
       getCandlesWithSource(pair, "1H", 200),
       getCandlesWithSource(pair, "5m", 300),
     ]);
 
+    const h4Candles = getClosedCandles(h4Data.candles, "4H").slice(-200);
     const h1Candles = getClosedCandles(h1Data.candles, "1H").slice(-200);
     const m5Candles = getClosedCandles(m5Data.candles, "5m").slice(-300);
 
-    if (h1Candles.length < 50 || m5Candles.length < 50) {
+    if (h4Candles.length < 50 || h1Candles.length < 50 || m5Candles.length < 50) {
       return NextResponse.json({ status: "neutral", message: `Not enough candles for ${pair}.` }, { status: 200 });
     }
 
+    const h4Overlays = computeOverlays(pair, h4Candles);
     const h1Overlays = computeOverlays(pair, h1Candles);
     const m5Overlays = computeOverlays(pair, m5Candles);
 
+    const h4Structure = detectMarketStructure(h4Candles);
     const h1Structure = detectMarketStructure(h1Candles);
+    
     const mtf: MTFContext = {
+      h4Structure, h4Zones: h4Overlays.sdZones,
       h1Structure, h1Zones: h1Overlays.sdZones, h1Liquidity: h1Overlays.liquidityZones,
       h1Poc: h1Overlays.volumeProfile?.poc ?? null, m5Structure: m5Overlays.structure,
       m5Sweeps: [], m5Fvgs: m5Overlays.fvgs,
@@ -63,16 +67,14 @@ export async function POST(request: Request) {
 
     const result = buildInstitutionalSignal({
       pair, timeframe, candles: m5Candles, overlays: m5Overlays,
-      verifiedPrice, currentPrice, h1Candles, h1Overlays, mtf,
+      verifiedPrice, currentPrice, h4Candles, h4Overlays, h1Candles, h1Overlays, mtf,
     });
 
-    if (!result.setup) {
-      return NextResponse.json({ status: "neutral", message: result.reason }, { status: 200 });
-    }
+    if (!result.setup) return NextResponse.json({ status: "neutral", message: result.reason }, { status: 200 });
 
     const payload = {
       status: "signal",
-      analysis: `H1 ${h1Structure.trend.toUpperCase()} → ${result.setup.signalLabel} on M5`,
+      analysis: `H4 ${h4Structure.trend.toUpperCase()} / H1 ${h1Structure.trend.toUpperCase()} → ${result.setup.signalLabel} on M5`,
       timeframe: "5m",
       signal: {
         direction: result.setup.direction, orderType: result.setup.orderType, signalLabel: result.setup.signalLabel,
