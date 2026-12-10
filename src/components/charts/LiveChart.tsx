@@ -331,10 +331,9 @@ export function LiveChart({
       const tpColor = "#2563eb";
       const fibColor = "#8b5cf6";
 
-      // Draw zone starting from valid chart time
       let startTime = Number(setup.zone.formedAt);
       if (startTime < candles[0].time) {
-        startTime = candles[Math.max(0, candles.length - 15)].time; // Anchor to recent bars if out of bounds
+        startTime = candles[Math.max(0, candles.length - 15)].time;
       }
       
       const xStart = timeScale.timeToCoordinate(startTime as UTCTimestamp);
@@ -1093,9 +1092,24 @@ export function LiveChart({
     const showResult = (data: any) => {
       if (sequence !== analysisSequenceRef.current) return;
       const returnedSignals = Array.isArray(data.signals) && data.signals.length > 0 ? data.signals : data.signal ? [data.signal] : [];
+      
+      // 🚨 FORCE DRAWING: Ensure zone exists so the lines render
       activeSetupRef.current = returnedSignals
-        .filter((signal: any) => signal?.zone && Number.isFinite(signal.entryPrice))
-        .map((signal: any) => ({ ...signal, pair }));
+        .filter((signal: any) => Number.isFinite(signal?.entryPrice))
+        .map((signal: any) => {
+          const safeZone = signal.zone || {
+            top: signal.entryPrice + 0.0001,
+            bottom: signal.entryPrice - 0.0001,
+            formedAt: Date.now() - 60000,
+            type: signal.direction === "long" ? "demand" : "supply",
+            strength: 50,
+            distanceToPrice: 0,
+            source: "order-block",
+            invalidation: "close-beyond-zone"
+          };
+          return { ...signal, zone: safeZone, pair };
+        });
+
       drawBoxes();
       setAnalysis({
         status: data.status, message: data.message, analysis: data.analysis,

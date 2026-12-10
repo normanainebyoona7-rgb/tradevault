@@ -83,7 +83,7 @@ export async function POST(request: Request) {
     if (!result.setup) {
       return NextResponse.json({
         status: "neutral",
-        message: result.reason || "No setup found.",
+        message: result.reason || "No valid setup found.",
         mtf,
         signal: null,
       });
@@ -111,6 +111,7 @@ export async function POST(request: Request) {
       fvgSignal: s.fvgSignal,
       fibonacci: s.fibonacci,
       setupId: s.setupId,
+      zone: s.zone, // 🚨 Explicitly pass the zone
     });
 
     const payload = {
