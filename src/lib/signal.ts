@@ -31,8 +31,7 @@ export interface InstitutionalMetadata {
   structure: MarketStructure; premiumDiscount: PremiumDiscount | null; supplyDemand: SupplyDemandZone | null;
   orderBlock: InstitutionalOrderBlock | null; volumeProfile: VolumeProfile | null; pocEntry: boolean;
   liquidityLevel: number; atrBuffer: number; fib: any | null; fvgRetest: any | null;
-  // ✅ widened to include "m5-swing"
-  slSource: "m5-swing" | "h1-swing" | "liquidity" | "orderblock" | "fvg" | "atr";
+  slSource: "m5-swing" | "h1-swing" | "atr";
   tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio" | "fibonacci")[];
   entrySource: string; directionSource: "H1" | "M5" | "VP" | "OB" | "zone" | "momentum";
   gates: {
@@ -95,39 +94,50 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-function buildStructuralSwingStop(
+/**
+ * RECOMMENDED SL RULE: Recent swing + 0.1 ATR buffer, min 0.5 ATR distance.
+ * M5 swing preferred, H1 fallback.
+ */
+function buildRecentSwingStop(
   pair: string, direction: SignalDirection, entry: number, atr: number,
-  candles: Candle[], h1Candles: Candle[]
+  m5Candles: Candle[], h1Candles: Candle[]
 ): { stopLoss: number; level: number; buffer: number; atr: number; source: "m5-swing" | "h1-swing" | "atr" } {
   const buffer = atr * 0.1;
   const minDistance = atr * 0.5;
 
-  const m5Swings = detectSwingPoints(candles, 2);
+  // --- M5 swing (preferred) ---
+  const m5Swings = detectSwingPoints(m5Candles, 2);
+  // Most recent = highest index
   const m5Opposite = direction === "long"
-    ? m5Swings.filter(s => s.kind === "low" && s.price < entry).sort((a, b) => b.price - a.price)
-    : m5Swings.filter(s => s.kind === "high" && s.price > entry).sort((a, b) => a.price - b.price);
+    ? m5Swings.filter(s => s.kind === "low" && s.price < entry).sort((a, b) => b.index - a.index)
+    : m5Swings.filter(s => s.kind === "high" && s.price > entry).sort((a, b) => b.index - a.index);
 
   if (m5Opposite.length > 0) {
     const swing = m5Opposite[0];
-    const rawSL = direction === "long" ? swing.price - buffer : swing.price + buffer;
-    if (Math.abs(entry - rawSL) >= minDistance) {
-      return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, swing.price), buffer, atr, source: "m5-swing" };
+    let rawSL = direction === "long" ? swing.price - buffer : swing.price + buffer;
+    // Enforce min distance from entry
+    if (Math.abs(entry - rawSL) < minDistance) {
+      rawSL = direction === "long" ? swing.price - buffer - (minDistance - Math.abs(entry - rawSL)) : swing.price + buffer + (minDistance - Math.abs(entry - rawSL));
     }
+    return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, swing.price), buffer, atr, source: "m5-swing" };
   }
 
+  // --- H1 swing (fallback) ---
   const h1Swings = detectSwingPoints(h1Candles, 2);
   const h1Opposite = direction === "long"
-    ? h1Swings.filter(s => s.kind === "low" && s.price < entry).sort((a, b) => b.price - a.price)
-    : h1Swings.filter(s => s.kind === "high" && s.price > entry).sort((a, b) => a.price - b.price);
+    ? h1Swings.filter(s => s.kind === "low" && s.price < entry).sort((a, b) => b.index - a.index)
+    : h1Swings.filter(s => s.kind === "high" && s.price > entry).sort((a, b) => b.index - a.index);
 
   if (h1Opposite.length > 0) {
     const swing = h1Opposite[0];
-    const rawSL = direction === "long" ? swing.price - buffer : swing.price + buffer;
-    if (Math.abs(entry - rawSL) >= minDistance) {
-      return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, swing.price), buffer, atr, source: "h1-swing" };
+    let rawSL = direction === "long" ? swing.price - buffer : swing.price + buffer;
+    if (Math.abs(entry - rawSL) < minDistance) {
+      rawSL = direction === "long" ? swing.price - buffer - (minDistance - Math.abs(entry - rawSL)) : swing.price + buffer + (minDistance - Math.abs(entry - rawSL));
     }
+    return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, swing.price), buffer, atr, source: "h1-swing" };
   }
 
+  // --- ATR fallback ---
   const rawSL = direction === "long" ? entry - atr * 1.0 : entry + atr * 1.0;
   return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, rawSL), buffer, atr, source: "atr" };
 }
@@ -227,7 +237,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   let entry = setup.entry ?? (direction === "long" ? input.currentPrice - atr * 0.5 : input.currentPrice + atr * 0.5);
   const entrySource = setup.entry ? setup.reason : "No SMC setup -> momentum fallback";
 
-  const stop = buildStructuralSwingStop(input.pair, direction, entry, atr, m5Candles, h1Candles);
+  const stop = buildRecentSwingStop(input.pair, direction, entry, atr, m5Candles, h1Candles);
   const sl = stop.stopLoss;
 
   if (direction === "long" && entry >= input.currentPrice) entry = input.currentPrice - atr * 0.1;
@@ -324,7 +334,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   return {
     setup: primary,
     setups: [primary],
-    reason: `SMC Inducement + OB + FVG + Sniper Swing SL`,
+    reason: `SMC IDM + OB + FVG + recent swing SL`,
     notes: [],
   };
 }
