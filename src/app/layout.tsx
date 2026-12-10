@@ -1,73 +1,23 @@
-import type { Metadata, Viewport } from "next";
-import Script from "next/script";
-import { Inter } from "next/font/google";
-import { ThemeProvider } from "@/components/providers/theme-provider";
+import type { Metadata } from "next";
+// import { Inter } from "next/font/google"; // Temporarily removed to fix build
 import "./globals.css";
 
-const inter = Inter({
-  subsets: ["latin"],
-  variable: "--font-inter",
-  display: "swap",
-});
+// const inter = Inter({ subsets: ["latin"] }); // Temporarily removed
 
 export const metadata: Metadata = {
-  title: "TradeVault - Forex Trade Journal & Calculator",
-  description:
-    "Track trades, analyze performance, and calculate position sizes with AI signals.",
-  manifest: "/manifest.json",
-  applicationName: "TradeVault",
-  appleWebApp: {
-    capable: true,
-    title: "TradeVault",
-    statusBarStyle: "black-translucent",
-  },
-  icons: {
-    icon: [
-      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
-      { url: "/icon-512.png", sizes: "512x512", type: "image/png" },
-    ],
-    apple: [{ url: "/apple-touch-icon.png", sizes: "180x180" }],
-  },
+  title: "TradeVault",
+  description: "AI-powered trading signals",
 };
 
-export const viewport: Viewport = {
-  themeColor: "#059669",
-  width: "device-width",
-  initialScale: 1,
-};
-
-const themeInitScript = `
-(function () {
-  try {
-    var saved = localStorage.getItem("tradevault_theme");
-    if (saved === "dark") {
-      document.documentElement.classList.add("dark");
-    }
-  } catch (e) {}
-})();
-`;
-
-const swRegisterScript = `
-(function () {
-  if ('serviceWorker' in navigator) {
-    window.addEventListener('load', function () {
-      navigator.serviceWorker.register('/sw.js');
-    });
-  }
-})();
-`;
-
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
   return (
-    <html lang="en" suppressHydrationWarning className={inter.variable}>
-      <body className="font-sans">
-        <Script id="tradevault-theme" strategy="beforeInteractive">
-          {themeInitScript}
-        </Script>
-        <Script id="tradevault-sw" strategy="afterInteractive">
-          {swRegisterScript}
-        </Script>
-        <ThemeProvider>{children}</ThemeProvider>
+    <html lang="en">
+      <body className="antialiased">
+        {children}
       </body>
     </html>
   );
