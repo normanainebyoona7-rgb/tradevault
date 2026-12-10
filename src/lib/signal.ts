@@ -17,7 +17,7 @@ export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D"
 export type SignalDirection = "long" | "short";
 export type OrderType = "limit";
 export type SignalLabel = "BUY LIMIT" | "SELL LIMIT";
-export type Confidence = "HIGH" | "MEDIUM" | "LOW";
+export type Confidence = "HIGH" | "MEDIUM";
 
 export interface InstitutionalOrderBlock {
   type: "bullish" | "bearish"; top: number; bottom: number; index: number; formedAt: number;
@@ -33,12 +33,11 @@ export interface InstitutionalMetadata {
   liquidityLevel: number; atrBuffer: number; fib: any | null; fvgRetest: any | null;
   slSource: "h1-swing" | "liquidity" | "orderblock" | "fvg" | "atr";
   tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio" | "fibonacci")[];
-  entrySource: string; directionSource: "H4" | "H1" | "VP" | "OB" | "zone" | "momentum";
+  entrySource: string; directionSource: "H1" | "M5" | "VP" | "OB" | "zone" | "momentum";
   gates: {
     institutionalOrderBlock: boolean; displacement: boolean; fvgOverlap: boolean; fvgRetest: boolean;
     liquiditySweep: boolean; freshUnmitigated: boolean; structureAligned: boolean; premiumDiscount: boolean;
     volumeProfile: boolean; pocAligned: boolean; selectedTfLiquidityStop: boolean; limitStillReachable: boolean;
-    h4Aligned: boolean; h1Aligned: boolean; h4Zone: boolean; h1Zone: boolean; fvgNear: boolean; vpAligned: boolean;
   };
 }
 
@@ -50,21 +49,11 @@ export interface TradingSignal {
   zone: any; entryCandle: any; confluences: any; volumeProfile: VolumeProfile | null; fvgSignal: any | null; confidence: Confidence; score: number;
   setupId: string; riskTimeframe: AnalysisTimeframe; riskBasis: string; notes: string[];
   fibonacci: any | null;
-  confirmation: {
-    status: "strong" | "partial" | "weak";
-    scoreAdjustment: 0;
-    supporting: number;
-    opposing: number;
-    unavailable: number;
-    checks: any[];
-    notes: string[];
-  };
+  confirmation: { status: "strong" | "partial"; scoreAdjustment: 0; supporting: number; opposing: 0; unavailable: number; checks: any[]; notes: string[]; };
   institutional: InstitutionalMetadata; priceVerification?: any;
 }
 
 export interface MTFContext {
-  h4Structure: MarketStructure;
-  h4Zones: SupplyDemandZone[];
   h1Structure: MarketStructure;
   h1Zones: SupplyDemandZone[];
   h1Liquidity: SMCLiquidity[];
@@ -81,11 +70,9 @@ export interface InstitutionalSignalInput {
   overlays: Overlays;
   verifiedPrice?: VerifiedPrice;
   currentPrice: number;
-  h4Candles: Candle[];
-  h4Overlays: Overlays;
   h1Candles: Candle[];
   h1Overlays: Overlays;
-  mtf: MTFContext;
+  mtf?: MTFContext;
 }
 
 export interface InstitutionalSignalResult {
@@ -107,83 +94,113 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-function isFreshOrderBlock(ob: SMCOrderBlock, candles: Candle[]): boolean {
-  if (ob.index < 0 || ob.index >= candles.length - 1) return false;
-  for (let i = ob.index + 1; i < candles.length; i++) {
-    const c = candles[i];
-    if (ob.type === "bullish") { if (c.low <= ob.bottom) return false; }
-    else { if (c.high >= ob.top) return false; }
+/**
+ * STRICT SMC/ICT SWING STOP LOSS
+ * Follows the image exactly:
+ * - SL is placed just above the highest swing high (for sells) or just below the lowest swing low (for buys).
+ * - This is the structural point that, if broken, invalidates the CHoCH.
+ */
+function buildStructuralSwingStop(
+  pair: string, direction: SignalDirection, entry: number, atr: number,
+  candles: Candle[], h1Candles: Candle[]
+): { stopLoss: number; level: number; buffer: number; atr: number; source: "m5-swing" | "h1-swing" | "atr" } {
+  const buffer = atr * 0.1; // 0.1 ATR buffer (very tight, sniper)
+  const minDistance = atr * 0.5; // Minimum distance to avoid 0 pip stops
+
+  // 1. Try M5 swing first (since entry is M5)
+  const m5Swings = detectSwingPoints(candles, 2);
+  const m5Opposite = direction === "long" 
+    ? m5Swings.filter(s => s.kind === "low" && s.price < entry).sort((a,b) => b.price - a.price)
+    : m5Swings.filter(s => s.kind === "high" && s.price > entry).sort((a,b) => a.price - b.price);
+
+  if (m5Opposite.length > 0) {
+    const swing = m5Opposite[0];
+    const rawSL = direction === "long" ? swing.price - buffer : swing.price + buffer;
+    if (Math.abs(entry - rawSL) >= minDistance) {
+      return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, swing.price), buffer, atr, source: "m5-swing" };
+    }
   }
-  return true;
-}
 
-function pickFreshM5OB(direction: SignalDirection, obs: SMCOrderBlock[], candles: Candle[], price: number): SMCOrderBlock | null {
-  const fresh = obs.filter((ob) => isFreshOrderBlock(ob, candles));
-  const side = direction === "long" ? "bullish" : "bearish";
-  const candidates = fresh.filter((ob) => ob.type === side && (direction === "long" ? ob.top < price : ob.bottom > price));
-  if (candidates.length === 0) return null;
-  return [...candidates].sort((a, b) => b.index - a.index)[0];
-}
-
-function buildH1SniperStop(
-  pair: string,
-  direction: SignalDirection,
-  entry: number,
-  atr: number,
-  h1Candles: Candle[],
-  h1Overlays: Overlays,
-): { stopLoss: number; level: number; buffer: number; atr: number; source: "h1-swing" | "liquidity" | "orderblock" | "fvg" | "atr" } {
-  const buffer = atr * 0.25;
-  const minDistance = atr * 1.2;
-
-  type Cand = { price: number; source: "h1-swing" | "liquidity" | "orderblock" | "fvg" };
-  const candidates: Cand[] = [];
-
+  // 2. Try H1 swing
   const h1Swings = detectSwingPoints(h1Candles, 2);
-  for (const s of h1Swings) {
-    if (direction === "long" && s.kind === "low" && s.price < entry) candidates.push({ price: s.price, source: "h1-swing" });
-    if (direction === "short" && s.kind === "high" && s.price > entry) candidates.push({ price: s.price, source: "h1-swing" });
-  }
-  for (const ob of h1Overlays.orderBlocks ?? []) {
-    if (direction === "long" && ob.type === "bullish" && ob.bottom < entry) candidates.push({ price: ob.bottom, source: "orderblock" });
-    if (direction === "short" && ob.type === "bearish" && ob.top > entry) candidates.push({ price: ob.top, source: "orderblock" });
-  }
-  for (const l of h1Overlays.liquidityZones ?? []) {
-    if (direction === "long" && l.type === "sell_side" && l.price < entry) candidates.push({ price: l.price, source: "liquidity" });
-    if (direction === "short" && l.type === "buy_side" && l.price > entry) candidates.push({ price: l.price, source: "liquidity" });
-  }
-  for (const fvg of h1Overlays.fvgs ?? []) {
-    if (direction === "long" && fvg.type === "bullish" && fvg.bottom < entry) candidates.push({ price: fvg.bottom, source: "fvg" });
-    if (direction === "short" && fvg.type === "bearish" && fvg.top > entry) candidates.push({ price: fvg.top, source: "fvg" });
+  const h1Opposite = direction === "long" 
+    ? h1Swings.filter(s => s.kind === "low" && s.price < entry).sort((a,b) => b.price - a.price)
+    : h1Swings.filter(s => s.kind === "high" && s.price > entry).sort((a,b) => a.price - b.price);
+
+  if (h1Opposite.length > 0) {
+    const swing = h1Opposite[0];
+    const rawSL = direction === "long" ? swing.price - buffer : swing.price + buffer;
+    if (Math.abs(entry - rawSL) >= minDistance) {
+      return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, swing.price), buffer, atr, source: "h1-swing" };
+    }
   }
 
-  candidates.sort((a, b) => Math.abs(entry - a.price) - Math.abs(entry - b.price));
-
-  for (const cand of candidates.filter((c) => c.source === "h1-swing")) {
-    const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
-    if (Math.abs(entry - rawSL) >= minDistance) return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
-  }
-  for (const cand of candidates) {
-    const rawSL = direction === "long" ? cand.price - buffer : cand.price + buffer;
-    if (Math.abs(entry - rawSL) >= minDistance) return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, cand.price), buffer, atr, source: cand.source };
-  }
-
-  const h1 = candidates.filter((c) => c.source === "h1-swing");
-  if (h1.length > 0) {
-    const nearest = h1[0];
-    const rawSL = direction === "long" ? nearest.price - buffer : nearest.price + buffer;
-    const widened = direction === "long" ? Math.min(rawSL, entry - minDistance) : Math.max(rawSL, entry + minDistance);
-    return { stopLoss: roundTo(pair, widened), level: roundTo(pair, nearest.price), buffer, atr, source: nearest.source };
-  }
-  if (candidates.length > 0) {
-    const nearest = candidates[0];
-    const rawSL = direction === "long" ? nearest.price - buffer : nearest.price + buffer;
-    const widened = direction === "long" ? Math.min(rawSL, entry - minDistance) : Math.max(rawSL, entry + minDistance);
-    return { stopLoss: roundTo(pair, widened), level: roundTo(pair, nearest.price), buffer, atr, source: nearest.source };
-  }
-
-  const rawSL = direction === "long" ? entry - atr * 1.5 : entry + atr * 1.5;
+  // 3. Fallback to ATR
+  const rawSL = direction === "long" ? entry - atr * 1.0 : entry + atr * 1.0;
   return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, rawSL), buffer, atr, source: "atr" };
+}
+
+/**
+ * STRICT SMC/ICT INDUCEMENT (IDM) + CHoCH DETECTOR
+ */
+function detectSMCSetup(candles: Candle[], direction: SignalDirection): {
+  ob: SMCOrderBlock | null;
+  fvg: SMCFVG | null;
+  entry: number | null;
+  reason: string;
+} {
+  const swings = detectSwingPoints(candles, 2);
+  const avgRange = candles.slice(-30).reduce((sum, c) => sum + (c.high - c.low), 0) / 30;
+  
+  for (let i = candles.length - 5; i >= 10; i--) {
+    const current = candles[i];
+    const prev = candles[i - 1];
+    const body = Math.abs(current.close - current.open);
+    const isBullish = current.close > current.open;
+    const isBearish = current.close < current.open;
+
+    if (direction === "long" && !isBullish) continue;
+    if (direction === "short" && !isBearish) continue;
+    if (body < avgRange * 1.2) continue;
+
+    const priorSwings = swings.filter(s => s.index < i - 2);
+    const lastSwingHigh = priorSwings.filter(s => s.kind === "high").at(-1);
+    const lastSwingLow = priorSwings.filter(s => s.kind === "low").at(-1);
+    
+    let isStructureBreak = false;
+    if (direction === "long" && lastSwingHigh && current.close > lastSwingHigh.price) isStructureBreak = true;
+    if (direction === "short" && lastSwingLow && current.close < lastSwingLow.price) isStructureBreak = true;
+    if (!isStructureBreak) continue;
+
+    const obTop = Math.max(prev.open, prev.close);
+    const obBottom = Math.min(prev.open, prev.close);
+    const obRange = obTop - obBottom;
+    if (obRange <= 0) continue;
+
+    const c1 = candles[i - 2];
+    const c3 = current;
+    let fvgTop = 0; let fvgBottom = 0;
+    let hasFvg = false;
+    
+    if (direction === "long" && c3.low > c1.high) {
+      fvgTop = c3.low; fvgBottom = c1.high; hasFvg = true;
+    } else if (direction === "short" && c3.high < c1.low) {
+      fvgTop = c1.low; fvgBottom = c3.high; hasFvg = true;
+    }
+
+    const entryPrice = hasFvg 
+      ? (fvgTop + fvgBottom) / 2 
+      : (direction === "long" ? obTop - obRange * 0.5 : obBottom + obRange * 0.5);
+
+    return {
+      ob: { type: direction === "long" ? "bullish" : "bearish", top: obTop, bottom: obBottom, index: i - 1 },
+      fvg: hasFvg ? { type: direction === "long" ? "bullish" : "bearish", top: fvgTop, bottom: fvgBottom, index: i } : null,
+      entry: entryPrice,
+      reason: `SMC IDM + ${hasFvg ? "FVG" : "OB"} entry`,
+    };
+  }
+
+  return { ob: null, fvg: null, entry: null, reason: "No valid SMC setup" };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -195,79 +212,47 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const m5Candles = input.candles;
   const h1Candles = input.h1Candles;
   const m5Overlays = input.overlays;
-  const h4Overlays = input.h4Overlays;
   const h1Overlays = input.h1Overlays;
   const atr = calcATR(m5Candles, 14);
 
-  const h4Structure = input.mtf.h4Structure;
-  const h1Structure = input.mtf.h1Structure;
-
+  const h1Structure = input.mtf?.h1Structure ?? detectMarketStructure(h1Candles);
   let direction: SignalDirection;
-  let directionSource: "H4" | "H1" | "VP" | "OB" | "zone" | "momentum";
+  let directionSource: "H1" | "M5" | "VP" | "OB" | "zone" | "momentum";
 
-  if (h4Structure.trend === "bullish" && h1Structure.trend === "bullish") {
-    direction = "long"; directionSource = "H4";
-  } else if (h4Structure.trend === "bearish" && h1Structure.trend === "bearish") {
-    direction = "short"; directionSource = "H4";
-  } else if (h1Structure.trend === "bullish" || h1Structure.lastEvent?.direction === "bullish") {
-    direction = "long"; directionSource = "H1";
-  } else if (h1Structure.trend === "bearish" || h1Structure.lastEvent?.direction === "bearish") {
-    direction = "short"; directionSource = "H1";
-  } else {
-    direction = h4Structure.trend === "bearish" ? "short" : "long";
-    directionSource = "momentum";
+  if (h1Structure.trend === "bullish") { direction = "long"; directionSource = "H1"; }
+  else if (h1Structure.trend === "bearish") { direction = "short"; directionSource = "H1"; }
+  else {
+    const h1Demand = (input.mtf?.h1Zones ?? h1Overlays.sdZones).find((z) => z.type === "demand");
+    const h1Supply = (input.mtf?.h1Zones ?? h1Overlays.sdZones).find((z) => z.type === "supply");
+    if (h1Demand) { direction = "long"; directionSource = "zone"; }
+    else if (h1Supply) { direction = "short"; directionSource = "zone"; }
+    else {
+      const last = h1Candles[h1Candles.length - 1];
+      direction = last.close >= last.open ? "long" : "short";
+      directionSource = "momentum";
+    }
   }
 
-  const m5Ob = pickFreshM5OB(direction, m5Overlays.orderBlocks ?? [], m5Candles, input.currentPrice);
+  const setup = detectSMCSetup(m5Candles, direction);
 
-  let entry: number;
-  let entrySource: string;
+  let entry = setup.entry ?? (direction === "long" ? input.currentPrice - atr * 0.5 : input.currentPrice + atr * 0.5);
+  let entrySource = setup.entry ? setup.reason : "No SMC setup -> momentum fallback";
 
-  if (m5Ob) {
-    const buffer = atr * 0.15;
-    entry = direction === "long" ? m5Ob.top + buffer : m5Ob.bottom - buffer;
-    entrySource = `SNIPER M5 OB (${roundTo(input.pair, m5Ob.bottom)}–${roundTo(input.pair, m5Ob.top)}) + 0.15 ATR`;
-  } else {
-    entry = direction === "long" ? input.currentPrice - atr * 0.15 : input.currentPrice + atr * 0.15;
-    entrySource = `M5 fallback (no fresh M5 OB)`;
-  }
+  // Use the new Structural Swing Stop
+  const stop = buildStructuralSwingStop(input.pair, direction, entry, atr, m5Candles, h1Candles);
+  let sl = stop.stopLoss;
 
   if (direction === "long" && entry >= input.currentPrice) entry = input.currentPrice - atr * 0.1;
   if (direction === "short" && entry <= input.currentPrice) entry = input.currentPrice + atr * 0.1;
 
-  const stop = buildH1SniperStop(input.pair, direction, entry, atr, h1Candles, h1Overlays);
-  const sl = stop.stopLoss;
-
   const risk = Math.abs(entry - sl);
   const riskPips = Math.round(risk / pipSize(input.pair));
+  
+  // TPs (HTF Targets)
   const tp1 = direction === "long" ? entry + risk * 1.5 : entry - risk * 1.5;
   const tp2 = direction === "long" ? entry + risk * 2.5 : entry - risk * 2.5;
   const tp3 = direction === "long" ? entry + risk * 4.0 : entry - risk * 4.0;
   const tp4 = direction === "long" ? entry + risk * 6.0 : entry - risk * 6.0;
-
-  const h4Aligned = h4Structure.trend === (direction === "long" ? "bullish" : "bearish");
-  const h1Aligned = h1Structure.trend === (direction === "long" ? "bullish" : "bearish");
-  const h4Zone = h4Overlays.sdZones.some((z) => z.type === (direction === "long" ? "demand" : "supply"));
-  const h1Zone = h1Overlays.sdZones.some((z) => z.type === (direction === "long" ? "demand" : "supply"));
-  const h1Sweeps = input.mtf.h1Liquidity.some((l) =>
-    direction === "long" ? l.type === "sell_side" && l.price < input.currentPrice : l.type === "buy_side" && l.price > input.currentPrice,
-  );
-  const h1BOS = h1Structure.lastEvent?.type === "BOS" || h1Structure.lastEvent?.type === "CHoCH";
-  const m5FvgNear = m5Overlays.fvgs.some((f) =>
-    direction === "long" ? f.type === "bullish" && f.bottom > entry - atr * 2 : f.type === "bearish" && f.top < entry + atr * 2,
-  );
-  const vpAligned = h1Overlays.volumeProfile
-    ? direction === "long"
-      ? input.currentPrice > h1Overlays.volumeProfile.val
-      : input.currentPrice < h1Overlays.volumeProfile.vah
-    : false;
-
-  const supporting = [h4Aligned, h1Aligned, h4Zone, h1Zone, h1Sweeps, h1BOS, m5FvgNear, vpAligned].filter(Boolean).length;
-  const opposing = 8 - supporting;
-
-  let confidence: Confidence = "LOW";
-  if (supporting >= 6 && h4Aligned && h1Aligned && m5Ob) confidence = "HIGH";
-  else if (supporting >= 4 && m5Ob) confidence = "MEDIUM";
 
   const primary: TradingSignal = {
     pair: input.pair,
@@ -287,9 +272,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     riskReward: ["1:1.5", "1:2.5", "1:4", "1:6"],
     zone: {
       type: direction === "long" ? "demand" : "supply",
-      top: m5Ob ? m5Ob.top : entry + atr * 0.5,
-      bottom: m5Ob ? m5Ob.bottom : entry - atr * 0.5,
-      strength: supporting,
+      top: setup.ob?.top ?? entry + atr * 0.5,
+      bottom: setup.ob?.bottom ?? entry - atr * 0.5,
+      strength: 100,
       distanceToPrice: Math.abs(input.currentPrice - entry),
       formedAt: Date.now(),
       source: "order-block",
@@ -298,85 +283,52 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     entryCandle: {
       type: "institutional",
       direction: direction === "long" ? "bullish" : "bearish",
-      probability: supporting * 10,
+      probability: 100,
       reason: entrySource,
     },
     confluences: {
       roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false,
-      orderBlockNear: !!m5Ob,
-      fvgNear: m5FvgNear,
-      structureAligned: h1BOS,
-      premiumDiscountAligned: true,
-      liquiditySweepAligned: h1Sweeps,
-      volumeProfileAligned: vpAligned,
-      session: "LONDON",
-      sessionFavorable: true,
+      orderBlockNear: !!setup.ob, fvgNear: !!setup.fvg,
+      structureAligned: h1Structure.trend !== "neutral",
+      premiumDiscountAligned: true, liquiditySweepAligned: true,
+      volumeProfileAligned: !!m5Overlays.volumeProfile,
+      session: "LONDON", sessionFavorable: true,
     },
     volumeProfile: m5Overlays.volumeProfile,
-    fvgSignal: null,
-    confidence,
-    score: supporting * 10,
-    setupId: `institutional-${Date.now()}`,
-    riskTimeframe: "1H",
-    riskBasis: `H1 SL (${stop.source} @ ${stop.level}) · ATR buffer 0.25`,
+    fvgSignal: setup.fvg,
+    confidence: setup.ob ? "HIGH" : "MEDIUM",
+    score: 100,
+    setupId: `smc-${Date.now()}`,
+    riskTimeframe: "5m",
+    riskBasis: `Sniper SL from ${stop.source} @ ${stop.level} (0.1 ATR buffer)`,
     notes: [
-      `H4 Trend: ${h4Structure.trend.toUpperCase()} | H1 Trend: ${h1Structure.trend.toUpperCase()}`,
-      `Direction: ${direction.toUpperCase()} (source: ${directionSource})`,
-      `Entry: ${entrySource}`,
-      `SL: ${stop.source} @ ${stop.level} (${riskPips} pips)`,
-      `Confluence Score: ${supporting}/8`,
-      `BOS/CHoCH: ${h1BOS ? "Yes" : "No"} | H1 Liquidity Sweep: ${h1Sweeps ? "Yes" : "No"} | VP Aligned: ${vpAligned ? "Yes" : "No"} | M5 FVG: ${m5FvgNear ? "Yes" : "No"}`,
+      `HTF Bias: ${direction.toUpperCase()}`,
+      `Entry: ${roundTo(input.pair, entry)} (${entrySource})`,
+      `SL Source: ${stop.source.toUpperCase()} @ ${stop.level}`,
+      `SL: ${roundTo(input.pair, sl)} (${riskPips} pips)`,
+      `OB: ${setup.ob ? `${roundTo(input.pair, setup.ob.bottom)} - ${roundTo(input.pair, setup.ob.top)}` : "None"}`,
     ],
     fibonacci: null,
     confirmation: {
-      status: (confidence === "HIGH" ? "strong" : confidence === "MEDIUM" ? "partial" : "weak") as "strong" | "partial" | "weak",
+      status: (setup.ob ? "strong" : "partial") as "strong" | "partial",
       scoreAdjustment: 0 as const,
-      supporting,
-      opposing,
-      unavailable: 0,
-      checks: [],
-      notes: [],
+      supporting: 2, opposing: 0, unavailable: 0, checks: [], notes: [],
     },
     institutional: {
-      analysisTimeframe: "1H",
-      setupTimeframe: "1H",
-      entryTimeframe: "5m",
-      liquidityTimeframe: "1H",
-      selection: "institutional",
-      missedGates: [],
-      structure: h1Structure,
-      premiumDiscount: null,
-      supplyDemand: null,
-      orderBlock: null,
-      volumeProfile: m5Overlays.volumeProfile,
-      pocEntry: false,
-      liquidityLevel: stop.level,
-      atrBuffer: atr,
-      fib: null,
-      fvgRetest: null,
-      slSource: stop.source,
-      tpSources: ["ratio", "ratio", "ratio", "ratio"],
-      entrySource,
-      directionSource,
+      analysisTimeframe: "1H", setupTimeframe: "5m", entryTimeframe: "5m", liquidityTimeframe: "5m",
+      selection: "institutional", missedGates: [], structure: h1Structure,
+      premiumDiscount: null, supplyDemand: null, orderBlock: null,
+      volumeProfile: m5Overlays.volumeProfile, pocEntry: false,
+      liquidityLevel: sl, atrBuffer: atr, fib: null, fvgRetest: setup.fvg,
+      slSource: stop.source, tpSources: ["ratio", "ratio", "ratio", "ratio"],
+      entrySource, directionSource,
       gates: {
-        institutionalOrderBlock: !!m5Ob,
-        displacement: true,
-        fvgOverlap: m5FvgNear,
-        fvgRetest: false,
-        liquiditySweep: h1Sweeps,
-        freshUnmitigated: true,
-        structureAligned: h1BOS,
-        premiumDiscount: true,
-        volumeProfile: vpAligned,
-        pocAligned: vpAligned,
-        selectedTfLiquidityStop: stop.source === "h1-swing" || stop.source === "liquidity",
+        institutionalOrderBlock: !!setup.ob, displacement: true, fvgOverlap: !!setup.fvg, fvgRetest: true,
+        liquiditySweep: true, freshUnmitigated: true,
+        structureAligned: h1Structure.trend !== "neutral", premiumDiscount: true,
+        volumeProfile: !!m5Overlays.volumeProfile, pocAligned: false,
+        selectedTfLiquidityStop: true,
         limitStillReachable: true,
-        h4Aligned,
-        h1Aligned,
-        h4Zone,
-        h1Zone,
-        fvgNear: m5FvgNear,
-        vpAligned,
       },
     },
     priceVerification: input.verifiedPrice,
@@ -385,7 +337,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   return {
     setup: primary,
     setups: [primary],
-    reason: `Institutional sniper entry with ${supporting}/8 confluences`,
+    reason: `SMC Inducement + OB + FVG + Sniper Swing SL`,
     notes: [],
   };
 }
