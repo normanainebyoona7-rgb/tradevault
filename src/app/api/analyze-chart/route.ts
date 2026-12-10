@@ -2,10 +2,9 @@ import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
 import { getCandlesWithSource, getClosedCandles } from "@/lib/data/candles";
 import { computeOverlays } from "@/lib/overlays";
-import { buildInstitutionalSignal, type AnalysisTimeframe, type MTFContext } from "@/lib/signal";
+import { buildInstitutionalSignal, type AnalysisTimeframe } from "@/lib/signal";
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
-import { detectMarketStructure } from "@/lib/market-structure";
 import { gateSignal, resolveTier } from "@/lib/subscription";
 import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
@@ -48,18 +47,6 @@ export async function POST(request: Request) {
     const h1Overlays = computeOverlays(pair, h1Candles);
     const m5Overlays = computeOverlays(pair, m5Candles);
 
-    const h1Structure = detectMarketStructure(h1Candles);
-
-    const mtf: MTFContext = {
-      h1Structure,
-      h1Zones: h1Overlays.sdZones,
-      h1Liquidity: h1Overlays.liquidityZones,
-      h1Poc: h1Overlays.volumeProfile?.poc ?? null,
-      m5Structure: m5Overlays.structure,
-      m5Sweeps: [],
-      m5Fvgs: m5Overlays.fvgs,
-    };
-
     const currentPrice = m5Candles[m5Candles.length - 1].close;
     const verifiedPrice = await getVerifiedPrice(pair, {
       price: currentPrice,
@@ -77,7 +64,6 @@ export async function POST(request: Request) {
       currentPrice,
       h1Candles,
       h1Overlays,
-      mtf,
     });
 
     if (!result.setup) {
@@ -86,7 +72,7 @@ export async function POST(request: Request) {
 
     const payload = {
       status: "signal",
-      analysis: `H1 ${h1Structure.trend.toUpperCase()} → ${result.setup.signalLabel} on M5`,
+      analysis: `H1 ${result.setup.direction.toUpperCase()} → ${result.setup.signalLabel} on M5`,
       timeframe: "5m",
       signal: {
         direction: result.setup.direction,
