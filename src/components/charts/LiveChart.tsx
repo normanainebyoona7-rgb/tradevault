@@ -17,6 +17,8 @@ import {
   Download,
   Layers,
   Loader2,
+  Maximize2,
+  Minimize2,
   ScanSearch,
   TrendingDown,
   TrendingUp,
@@ -215,6 +217,9 @@ export function LiveChart({
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const activeSetupRef = useRef<ChartSetup[]>([]);
+  
+  // ✅ FULLSCREEN STATE
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   const feedFresh =
     online && networkOnline && tickStatus === "live" && lastTickAt != null &&
@@ -755,7 +760,7 @@ export function LiveChart({
       grid: { vertLines: { color: theme.grid }, horzLines: { color: theme.grid } },
       crosshair: { mode: CrosshairMode.Normal },
       width: containerRef.current.clientWidth,
-      height: 480,
+      height: containerRef.current.clientHeight || 480,
       timeScale: { timeVisible: true, secondsVisible: false, borderColor: theme.border },
       rightPriceScale: { borderColor: theme.border },
     });
@@ -1093,7 +1098,6 @@ export function LiveChart({
       if (sequence !== analysisSequenceRef.current) return;
       const returnedSignals = Array.isArray(data.signals) && data.signals.length > 0 ? data.signals : data.signal ? [data.signal] : [];
       
-      // 🚨 FORCE DRAWING: Ensure zone exists so the lines render
       activeSetupRef.current = returnedSignals
         .filter((signal: any) => Number.isFinite(signal?.entryPrice))
         .map((signal: any) => {
@@ -1215,7 +1219,7 @@ export function LiveChart({
   const isShort = s?.direction === "short";
 
   return (
-    <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-card">
+    <div className={`overflow-hidden bg-card shadow-card ${isFullscreen ? "fixed inset-0 z-50 flex flex-col rounded-none border-0" : "rounded-2xl border border-border"}`}>
       <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface/60 px-3 py-3">
         <select
           value={selectedPair}
@@ -1247,6 +1251,15 @@ export function LiveChart({
         >
           <Layers className="h-3.5 w-3.5" />
           Overlays
+        </button>
+
+        {/* ✅ FULLSCREEN BUTTON */}
+        <button
+          onClick={() => setIsFullscreen((v) => !v)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs font-semibold text-foreground hover:bg-accent"
+        >
+          {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
         </button>
 
         <div className="ml-auto flex items-center gap-3">
@@ -1285,8 +1298,9 @@ export function LiveChart({
         </div>
       )}
 
-      <div className="relative">
-        <div ref={containerRef} className="relative h-[380px] w-full md:h-[480px]" />
+      {/* ✅ ADJUSTED HEIGHT FOR FULLSCREEN */}
+      <div className={`relative flex-1 ${isFullscreen ? "min-h-0" : ""}`}>
+        <div ref={containerRef} className={`relative w-full ${isFullscreen ? "h-full" : "h-[380px] md:h-[480px]"}`} />
         <div ref={overlayRef} className="pointer-events-none absolute inset-0 z-10 overflow-hidden" />
         <svg ref={fibSvgRef} className="pointer-events-none absolute inset-0 z-[5] h-full w-full" />
         {loading && !error && (
@@ -1302,14 +1316,14 @@ export function LiveChart({
         )}
       </div>
 
-      <div className="relative h-[110px] border-t border-border md:h-[120px]">
+      <div className={`relative border-t border-border ${isFullscreen ? "h-[150px]" : "h-[110px] md:h-[120px]"}`}>
         <div ref={rsiContainerRef} className={`relative h-full w-full transition-opacity ${loading || error ? "invisible opacity-0" : "visible opacity-100"}`} />
         {!loading && !error && (
           <span className="pointer-events-none absolute left-2 top-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">RSI 14</span>
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 border-t border-border bg-surface/60 px-3 py-3">
+      <div className={`flex flex-wrap items-center gap-2 border-t border-border bg-surface/60 px-3 py-3 ${isFullscreen ? "shrink-0" : ""}`}>
         <button
           onClick={handleAnalyze}
           disabled={!feedFresh || analyzing || loading || !!error || candleCount === 0}
@@ -1334,7 +1348,7 @@ export function LiveChart({
         )}
       </div>
 
-      {!feedFresh && !loading && !error && (
+      {!feedFresh && !loading && !error && !isFullscreen && (
         <div className="border-t border-warning/20 bg-warning/10 px-4 py-2 text-xs font-semibold text-warning">
           Live feed is {feedLabel.toLowerCase()}. Analysis stays paused until a fresh tick arrives.
         </div>
@@ -1346,14 +1360,14 @@ export function LiveChart({
         </div>
       )}
 
-      {analyzeError && (
+      {analyzeError && !isFullscreen && (
         <div className="border-t border-destructive/30 bg-destructive/5 px-4 py-3 text-sm font-medium text-destructive">
           {analyzeError}
         </div>
       )}
 
-      {analysis && (
-        <div className="border-t border-border bg-background px-4 py-4">
+      {analysis && !isFullscreen && (
+        <div className="border-t border-border bg-background px-4 py-4 max-h-[500px] overflow-y-auto">
           <div className="mb-3 flex items-start justify-between gap-2">
             <div>
               <h3 className="text-sm font-bold text-foreground">{analysis.pair} · {analysis.timeframe}</h3>
@@ -1393,12 +1407,6 @@ export function LiveChart({
                 No trade
               </div>
               <p className="text-foreground">{analysis.message || "No valid institutional setup at this time."}</p>
-              {analysis.analysis && (
-                <details className="mt-2">
-                  <summary className="cursor-pointer text-xs font-semibold text-primary">Details</summary>
-                  <pre className="mt-1 whitespace-pre-wrap rounded-lg border border-border bg-card p-2 text-xs text-foreground">{analysis.analysis}</pre>
-                </details>
-              )}
             </div>
           )}
 
@@ -1458,84 +1466,6 @@ export function LiveChart({
               </div>
             );
           })}
-
-          {executionItems.map((execution, index) => (
-            <div key={execution.executionId || execution.setupId || index} className={`mb-2 rounded-lg border px-3 py-2 text-xs font-semibold ${execution.error ? "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300" : execution.queued ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "border-border bg-card text-muted-foreground"}`}>
-              {execution.error
-                ? `${execution.orderType || "Limit order"} could not be queued.`
-                : execution.queued
-                  ? `${execution.orderType || "Pending institutional limit"} queued for the connected executor.`
-                  : execution.duplicate
-                    ? `${execution.orderType || "Existing setup"} already ${execution.executionStatus || "queued"}; no duplicate order sent.`
-                    : `${execution.orderType || "Executor"} status: ${execution.executionStatus || "pending"}.`}
-            </div>
-          ))}
-
-          {analysis.smc && (
-            <div className="mt-3 flex flex-wrap gap-1.5">
-              {analysis.smc.structure && (
-                <span className="rounded-full border border-border px-2.5 py-1 text-[11px] font-semibold text-foreground">
-                  {analysis.smc.structure.lastEvent
-                    ? `${analysis.smc.structure.lastEvent.type} ${analysis.smc.structure.lastEvent.direction}`
-                    : `Structure ${analysis.smc.structure.trend}`}
-                </span>
-              )}
-              {analysis.smc.premiumDiscount && (
-                <span className="rounded-full border border-border px-2.5 py-1 text-[11px] font-semibold text-foreground">
-                  {analysis.smc.premiumDiscount.zone} · {(analysis.smc.premiumDiscount.position * 100).toFixed(0)}%
-                </span>
-              )}
-              {analysis.smc.killzone?.active && (
-                <span className="rounded-full border border-border px-2.5 py-1 text-[11px] font-semibold text-foreground">
-                  {analysis.smc.killzone.name} killzone
-                </span>
-              )}
-              {analysis.smc.confidence && (
-                <span className="rounded-full bg-accent px-2.5 py-1 text-[11px] font-bold text-primary">
-                  SMC {analysis.smc.score}/100 · {analysis.smc.confidence}
-                </span>
-              )}
-            </div>
-          )}
-
-          {analysis.smc?.volumeProfile && (
-            <div className="mt-3 rounded-lg border border-border bg-card px-3 py-2 text-xs text-muted-foreground">
-              <span className="font-bold text-foreground">Volume profile</span>{" "}
-              ({analysis.smc.volumeProfile.source === "range-proxy" ? "estimated, not used for entries" : "feed tick volume"})
-              {" · "}POC {formatPrice(analysis.pair, analysis.smc.volumeProfile.poc)}
-              {" · "}VAH {formatPrice(analysis.pair, analysis.smc.volumeProfile.vah)}
-              {" · "}VAL {formatPrice(analysis.pair, analysis.smc.volumeProfile.val)}
-            </div>
-          )}
-
-          {analysis.smc?.confluences?.length > 0 && (
-            <ul className="mt-3 grid gap-1 text-xs text-muted-foreground sm:grid-cols-2">
-              {analysis.smc.confluences.slice(0, 8).map((line: string, i: number) => (
-                <li key={i} className="truncate" title={line}>{line}</li>
-              ))}
-            </ul>
-          )}
-
-          {analysis.analysis && (
-            <details className="mt-3">
-              <summary className="cursor-pointer text-xs font-semibold text-primary">Full breakdown</summary>
-              <pre className="mt-2 whitespace-pre-wrap rounded-lg border border-border bg-card p-3 text-xs leading-relaxed text-foreground">{analysis.analysis}</pre>
-            </details>
-          )}
-
-          {analysis.shot && (
-            <div className="mt-3 flex items-start gap-3">
-              <img src={analysis.shot} alt="Captured chart snapshot" className="max-h-32 rounded-lg border border-border" />
-              <a
-                href={analysis.shot}
-                download={`${analysis.pair.replace("/", "")}-${analysis.timeframe}-analysis.png`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs font-semibold text-foreground hover:bg-accent"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Download snapshot
-              </a>
-            </div>
-          )}
         </div>
       )}
     </div>
