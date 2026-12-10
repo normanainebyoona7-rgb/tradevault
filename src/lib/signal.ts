@@ -84,88 +84,34 @@ function roundTo(pair: string, v: number): number {
 }
 
 /**
- * STRICT LIQUIDITY + OB + FVG DETECTOR (Sniper Entry)
+ * An order block is UNMITIGATED if no candle AFTER its formation has
+ * traded into the zone.
+ *
+ *  - Bullish OB (demand):  dead the moment any later candle's low <= ob.top
+ *                          (wick enters the zone from above).
+ *  - Bearish OB (supply):  dead the moment any later candle's high >= ob.bottom
+ *                          (wick enters the zone from below).
+ *
+ * If ob.index is unknown / -1, we treat the OB as fresh ONLY if the last
+ * candle hasn't touched it — this is the conservative fallback.
  */
-function detectSniperSetup(candles: Candle[], direction: SignalDirection): {
-  ob: SMCOrderBlock | null;
-  fvg: SMCFVG | null;
-  entry: number | null;
-  reason: string;
-} {
-  const swings = detectSwingPoints(candles, 2);
-  const avgRange = candles.slice(-30).reduce((sum, c) => sum + (c.high - c.low), 0) / 30;
-
-  // Look back through recent candles for the setup
-  for (let i = candles.length - 5; i >= 10; i--) {
-    const current = candles[i]; // Displacement candle
-    const prev = candles[i - 1]; // Base candle (OB)
-    const body = Math.abs(current.close - current.open);
-    const isBullish = current.close > current.open;
-    const isBearish = current.close < current.open;
-
-    // 1. Direction check
-    if (direction === "long" && !isBullish) continue;
-    if (direction === "short" && !isBearish) continue;
-    
-    // 2. Displacement check (body must be > 1.2x avg range)
-    if (body < avgRange * 1.2) continue;
-
-    // 3. Liquidity Sweep (IDM) check
-    // For a long, price must have swept a recent swing low before the OB
-    const priorSwings = swings.filter(s => s.index < i - 2);
-    const lastSwingLow = priorSwings.filter(s => s.kind === "low").at(-1);
-    const lastSwingHigh = priorSwings.filter(s => s.kind === "high").at(-1);
-
-    let sweptLiquidity = false;
-    if (direction === "long" && lastSwingLow) {
-      // Did the base or displacement candle dip below the last swing low and close above it?
-      if (prev.low < lastSwingLow.price && current.close > lastSwingLow.price) sweptLiquidity = true;
-    } else if (direction === "short" && lastSwingHigh) {
-      if (prev.high > lastSwingHigh.price && current.close < lastSwingHigh.price) sweptLiquidity = true;
+function isUnmitigated(ob: SMCOrderBlock, candles: Candle[]): boolean {
+  const start = (ob.index >= 0 && ob.index < candles.length - 1) ? ob.index + 1 : 0;
+  if (start === 0 && ob.index < 0) {
+    // Unknown formation index — check the last few candles only
+    const tail = candles.slice(-20);
+    for (const c of tail) {
+      if (ob.type === "bullish" && c.low <= ob.top) return false;
+      if (ob.type === "bearish" && c.high >= ob.bottom) return false;
     }
-    
-    // We allow strong displacement without a sweep, but it lowers probability.
-    // For a sniper setup, we prefer sweeps.
-    if (!sweptLiquidity && body < avgRange * 2.0) continue;
-
-    // 4. Structure Break (CHoCH)
-    let isStructureBreak = false;
-    if (direction === "long" && lastSwingHigh && current.close > lastSwingHigh.price) isStructureBreak = true;
-    if (direction === "short" && lastSwingLow && current.close < lastSwingLow.price) isStructureBreak = true;
-    if (!isStructureBreak) continue;
-
-    // 5. Order Block (Base Candle)
-    const obTop = Math.max(prev.open, prev.close);
-    const obBottom = Math.min(prev.open, prev.close);
-    const obRange = obTop - obBottom;
-    if (obRange <= 0) continue;
-
-    // 6. FVG (Gap between candle i-2 and current)
-    const c1 = candles[i - 2];
-    const c3 = current;
-    let fvgTop = 0; let fvgBottom = 0;
-    let hasFvg = false;
-
-    if (direction === "long" && c3.low > c1.high) {
-      fvgTop = c3.low; fvgBottom = c1.high; hasFvg = true;
-    } else if (direction === "short" && c3.high < c1.low) {
-      fvgTop = c1.low; fvgBottom = c3.high; hasFvg = true;
-    }
-
-    // SNIPER ENTRY: FVG Midpoint or 50% of OB
-    const entryPrice = hasFvg
-      ? (fvgTop + fvgBottom) / 2
-      : (direction === "long" ? obTop - obRange * 0.5 : obBottom + obRange * 0.5);
-
-    return {
-      ob: { type: direction === "long" ? "bullish" : "bearish", top: obTop, bottom: obBottom, index: i - 1 },
-      fvg: hasFvg ? { type: direction === "long" ? "bullish" : "bearish", top: fvgTop, bottom: fvgBottom, index: i } : null,
-      entry: entryPrice,
-      reason: `SMC Sweep + ${hasFvg ? "FVG" : "OB"} entry`,
-    };
+    return true;
   }
-
-  return { ob: null, fvg: null, entry: null, reason: "No valid Sniper setup" };
+  for (let i = start; i < candles.length; i++) {
+    const c = candles[i];
+    if (ob.type === "bullish" && c.low <= ob.top) return false;
+    if (ob.type === "bearish" && c.high >= ob.bottom) return false;
+  }
+  return true;
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -179,39 +125,81 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const m5Overlays = input.overlays;
   const h1Overlays = input.h1Overlays;
   const atr = calcATR(m5Candles, 14);
+  if (atr <= 0) {
+    return { setup: null, setups: [], reason: "ATR unavailable — not enough candles.", notes };
+  }
 
+  // ---- 1. H1 bias ----
   const h1Structure = detectMarketStructure(h1Candles);
   let direction: SignalDirection;
   let directionSource: "H1" | "M5";
-
   if (h1Structure.trend === "bullish") { direction = "long"; directionSource = "H1"; }
   else if (h1Structure.trend === "bearish") { direction = "short"; directionSource = "H1"; }
   else {
-    return { setup: null, setups: [], reason: "H1 structure is neutral — no bias.", notes };
+    return { setup: null, setups: [], reason: "H1 structure is neutral — no institutional bias.", notes };
   }
 
-  const setup = detectSniperSetup(m5Candles, direction);
+  // ---- 2. Collect UNMITIGATED M5 order blocks aligned with bias ----
+  const side = direction === "long" ? "bullish" : "bearish";
+  const allObs = m5Overlays.orderBlocks ?? [];
+  const fresh = allObs
+    .filter((ob) => ob.type === side)
+    .filter((ob) => isUnmitigated(ob, m5Candles));
 
-  if (!setup.entry || !setup.ob) {
-    return { setup: null, setups: [], reason: setup.reason, notes };
+  if (fresh.length === 0) {
+    return {
+      setup: null,
+      setups: [],
+      reason: `No fresh unmitigated M5 ${side} order block available.`,
+      notes,
+    };
   }
 
-  const entry = setup.entry;
-  
-  // SL: H1 Recent Swing + 0.5 ATR buffer
+  // Most recent fresh OB wins (highest index)
+  const ob = [...fresh].sort((a, b) => (b.index ?? -1) - (a.index ?? -1))[0];
+
+  // ---- 3. Entry at the OB edge facing current price, correct side only ----
+  const buffer = atr * 0.25;
+  let entry: number;
+  if (direction === "long") {
+    // BUY LIMIT must sit BELOW current price
+    entry = Math.min(ob.top, input.currentPrice - atr * 0.1) + buffer * 0; // ob.top itself
+    if (entry >= input.currentPrice) entry = input.currentPrice - atr * 0.1;
+  } else {
+    // SELL LIMIT must sit ABOVE current price
+    entry = Math.max(ob.bottom, input.currentPrice + atr * 0.1);
+    if (entry <= input.currentPrice) entry = input.currentPrice + atr * 0.1;
+  }
+
+  // Hard side guard
+  if (direction === "long" && entry >= input.currentPrice) {
+    return { setup: null, setups: [], reason: "BUY LIMIT would sit above price — OB is already behind price.", notes };
+  }
+  if (direction === "short" && entry <= input.currentPrice) {
+    return { setup: null, setups: [], reason: "SELL LIMIT would sit below price — OB is already behind price.", notes };
+  }
+
+  // ---- 4. SL from H1 recent swing + 0.5 ATR buffer ----
   const h1Swings = detectSwingPoints(h1Candles, 2);
   const h1Swing = direction === "long"
     ? h1Swings.filter((s) => s.kind === "low" && s.price < entry).sort((a, b) => b.index - a.index)[0]
     : h1Swings.filter((s) => s.kind === "high" && s.price > entry).sort((a, b) => b.index - a.index)[0];
 
   if (!h1Swing) {
-    return { setup: null, setups: [], reason: "No valid H1 swing to anchor SL.", notes };
+    return {
+      setup: null,
+      setups: [],
+      reason: `No valid H1 ${direction === "long" ? "swing low" : "swing high"} to anchor SL.`,
+      notes,
+    };
   }
 
   const slBuffer = atr * 0.5;
   let sl = direction === "long" ? h1Swing.price - slBuffer : h1Swing.price + slBuffer;
-  
-  // Enforce min distance of 1.0 ATR from entry
+
+  // SL side safety + min 1.0 ATR distance
+  if (direction === "long" && sl >= entry) sl = entry - atr * 1.0;
+  if (direction === "short" && sl <= entry) sl = entry + atr * 1.0;
   const minDist = atr * 1.0;
   if (Math.abs(entry - sl) < minDist) {
     sl = direction === "long" ? entry - minDist : entry + minDist;
@@ -219,14 +207,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const risk = Math.abs(entry - sl);
   const riskPips = Math.round(risk / pipSize(input.pair));
-  
-  // Targets
+
   const tp1 = direction === "long" ? entry + risk * 1.5 : entry - risk * 1.5;
   const tp2 = direction === "long" ? entry + risk * 2.5 : entry - risk * 2.5;
   const tp3 = direction === "long" ? entry + risk * 4.0 : entry - risk * 4.0;
   const tp4 = direction === "long" ? entry + risk * 6.0 : entry - risk * 6.0;
 
-  const primary: TradingSignal = {
+  const signal: TradingSignal = {
     pair: input.pair,
     timeframe: "5m",
     timestamp: m5Candles.at(-1)!.time,
@@ -244,8 +231,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     riskReward: ["1:1.5", "1:2.5", "1:4", "1:6"],
     zone: {
       type: direction === "long" ? "demand" : "supply",
-      top: setup.ob.top,
-      bottom: setup.ob.bottom,
+      top: ob.top,
+      bottom: ob.bottom,
       strength: 100,
       distanceToPrice: Math.abs(input.currentPrice - entry),
       formedAt: Date.now(),
@@ -256,45 +243,47 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       type: "institutional",
       direction: direction === "long" ? "bullish" : "bearish",
       probability: 100,
-      reason: setup.reason,
+      reason: `Unmitigated M5 ${side} OB @ ${roundTo(input.pair, ob.bottom)}–${roundTo(input.pair, ob.top)}`,
     },
     confluences: {
       roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false, vwapAligned: false,
-      orderBlockNear: true, fvgNear: !!setup.fvg,
+      orderBlockNear: true, fvgNear: false,
       structureAligned: true,
-      premiumDiscountAligned: true, liquiditySweepAligned: true,
+      premiumDiscountAligned: true, liquiditySweepAligned: false,
       volumeProfileAligned: !!m5Overlays.volumeProfile,
       session: "LONDON", sessionFavorable: true,
     },
     volumeProfile: m5Overlays.volumeProfile,
-    fvgSignal: setup.fvg,
+    fvgSignal: null,
     confidence: "HIGH",
     score: 100,
-    setupId: `sniper-${Date.now()}`,
+    setupId: `ob-unmit-${Date.now()}`,
     riskTimeframe: "1H",
-    riskBasis: `H1 swing ${direction === "long" ? "low" : "high"} @ ${roundTo(input.pair, h1Swing.price)}`,
+    riskBasis: `H1 swing ${direction === "long" ? "low" : "high"} @ ${roundTo(input.pair, h1Swing.price)} + 0.5 ATR`,
     notes: [
       `HTF Bias: H1 ${direction.toUpperCase()}`,
-      `Sniper Entry: ${roundTo(input.pair, entry)} (${setup.reason})`,
+      `Current: ${roundTo(input.pair, input.currentPrice)}`,
+      `Unmitigated M5 OB: ${roundTo(input.pair, ob.bottom)} – ${roundTo(input.pair, ob.top)}`,
+      `Entry: ${roundTo(input.pair, entry)}`,
       `SL: ${roundTo(input.pair, sl)} (${riskPips} pips)`,
     ],
     fibonacci: null,
     confirmation: {
       status: "strong",
       scoreAdjustment: 0 as const,
-      supporting: 3, opposing: 0, unavailable: 0, checks: [], notes: [],
+      supporting: 2, opposing: 0, unavailable: 0, checks: [], notes: [],
     },
     institutional: {
       analysisTimeframe: "1H", setupTimeframe: "5m", entryTimeframe: "5m", liquidityTimeframe: "1H",
       selection: "institutional", missedGates: [], structure: h1Structure,
-      premiumDiscount: null, supplyDemand: null, orderBlock: null,
+      premiumDiscount: h1Overlays.premiumDiscount ?? null, supplyDemand: null, orderBlock: null,
       volumeProfile: m5Overlays.volumeProfile, pocEntry: false,
-      liquidityLevel: sl, atrBuffer: atr, fib: null, fvgRetest: setup.fvg,
+      liquidityLevel: h1Swing.price, atrBuffer: atr, fib: null, fvgRetest: null,
       slSource: "h1-swing", tpSources: ["ratio", "ratio", "ratio", "ratio"],
-      entrySource: setup.reason, directionSource,
+      entrySource: "Unmitigated M5 OB edge", directionSource,
       gates: {
-        institutionalOrderBlock: true, displacement: true, fvgOverlap: !!setup.fvg, fvgRetest: true,
-        liquiditySweep: true, freshUnmitigated: true,
+        institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false,
+        liquiditySweep: false, freshUnmitigated: true,
         structureAligned: true, premiumDiscount: true,
         volumeProfile: !!m5Overlays.volumeProfile, pocAligned: false,
         selectedTfLiquidityStop: true,
@@ -304,5 +293,10 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     priceVerification: input.verifiedPrice,
   };
 
-  return { setup: primary, setups: [primary], reason: setup.reason, notes: [] };
+  return {
+    setup: signal,
+    setups: [signal],
+    reason: `Unmitigated M5 ${side} OB · H1 ${direction} bias`,
+    notes,
+  };
 }

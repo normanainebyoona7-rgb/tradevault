@@ -18,7 +18,10 @@ export async function POST(request: Request) {
     await dbConnect();
     const cfg = await getGlobalConfig();
     if (!cfg.aiEnabled) {
-      return NextResponse.json({ error: "AI disabled", message: cfg.aiDisabledMessage || "AI analysis is disabled." }, { status: 423 });
+      return NextResponse.json(
+        { error: "AI disabled", message: cfg.aiDisabledMessage || "AI analysis is disabled." },
+        { status: 423 },
+      );
     }
 
     const body = await request.json().catch(() => null);
@@ -41,7 +44,10 @@ export async function POST(request: Request) {
     const m5Candles = getClosedCandles(m5Data.candles, "5m").slice(-300);
 
     if (h1Candles.length < 50 || m5Candles.length < 50) {
-      return NextResponse.json({ status: "neutral", message: `Not enough candles for ${pair}.` }, { status: 200 });
+      return NextResponse.json(
+        { status: "neutral", message: `Not enough candles for ${pair}.` },
+        { status: 200 },
+      );
     }
 
     const h1Overlays = computeOverlays(pair, h1Candles);
@@ -70,28 +76,47 @@ export async function POST(request: Request) {
       return NextResponse.json({ status: "neutral", message: result.reason }, { status: 200 });
     }
 
+    // Belt-and-braces side integrity check
+    const s = result.setup;
+    const wrongSide =
+      (s.direction === "long" && s.entry >= currentPrice) ||
+      (s.direction === "short" && s.entry <= currentPrice);
+    const slWrongSide =
+      (s.direction === "long" && s.stopLoss >= s.entry) ||
+      (s.direction === "short" && s.stopLoss <= s.entry);
+
+    if (wrongSide || slWrongSide) {
+      console.warn("[analyze-chart] rejected bad signal", {
+        pair, currentPrice, entry: s.entry, sl: s.stopLoss, dir: s.direction,
+      });
+      return NextResponse.json(
+        { status: "neutral", message: "Signal rejected: entry or SL on wrong side of price." },
+        { status: 200 },
+      );
+    }
+
     const payload = {
       status: "signal",
-      analysis: `H1 ${result.setup.direction.toUpperCase()} → ${result.setup.signalLabel} on M5`,
+      analysis: `H1 ${s.direction.toUpperCase()} → ${s.signalLabel} on M5 @ ${s.entry}`,
       timeframe: "5m",
       signal: {
-        direction: result.setup.direction,
-        orderType: result.setup.orderType,
-        signalLabel: result.setup.signalLabel,
-        entryPrice: result.setup.entry,
-        stopLossPrice: result.setup.stopLoss,
-        takeProfit1Price: result.setup.takeProfit1,
-        takeProfit2Price: result.setup.takeProfit2,
-        takeProfit3Price: result.setup.takeProfit3,
-        takeProfit4Price: result.setup.takeProfit4,
-        riskPips: result.setup.riskPips,
-        confidence: result.setup.confidence,
-        confidenceScore: result.setup.score,
-        notes: result.setup.notes,
-        institutional: result.setup.institutional,
-        fvgSignal: result.setup.fvgSignal,
-        fibonacci: result.setup.fibonacci,
-        zone: result.setup.zone,
+        direction: s.direction,
+        orderType: s.orderType,
+        signalLabel: s.signalLabel,
+        entryPrice: s.entry,
+        stopLossPrice: s.stopLoss,
+        takeProfit1Price: s.takeProfit1,
+        takeProfit2Price: s.takeProfit2,
+        takeProfit3Price: s.takeProfit3,
+        takeProfit4Price: s.takeProfit4,
+        riskPips: s.riskPips,
+        confidence: s.confidence,
+        confidenceScore: s.score,
+        notes: s.notes,
+        institutional: s.institutional,
+        fvgSignal: s.fvgSignal,
+        fibonacci: s.fibonacci,
+        zone: s.zone,
         timeframe: "5m",
       },
     };
@@ -102,7 +127,7 @@ export async function POST(request: Request) {
         userName: String((session as any)?.name ?? ""),
         pair,
         timeframe: "5m",
-        direction: result.setup.direction,
+        direction: s.direction,
         tierAtTime: userTier,
       });
     } catch {}
