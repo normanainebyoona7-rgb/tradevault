@@ -20,7 +20,6 @@ import {
   ScanSearch,
   TrendingDown,
   TrendingUp,
-  WifiOff,
   X,
 } from "lucide-react";
 import { PAIR_GROUPS, formatPrice } from "@/lib/pairs";
@@ -332,10 +331,16 @@ export function LiveChart({
       const tpColor = "#2563eb";
       const fibColor = "#8b5cf6";
 
-      const startTime = Number(setup.zone.formedAt);
+      // Draw zone starting from valid chart time
+      let startTime = Number(setup.zone.formedAt);
+      if (startTime < candles[0].time) {
+        startTime = candles[Math.max(0, candles.length - 15)].time; // Anchor to recent bars if out of bounds
+      }
+      
       const xStart = timeScale.timeToCoordinate(startTime as UTCTimestamp);
       const yTop = series.priceToCoordinate(setup.zone.top);
       const yBottom = series.priceToCoordinate(setup.zone.bottom);
+      
       if (xStart != null && yTop != null && yBottom != null) {
         const zone = document.createElement("div");
         zone.setAttribute("data-trade-zone", "1");
@@ -415,10 +420,6 @@ export function LiveChart({
         
         drawLine(ret50, "0.5 Fib", fibColor, true);
         drawLine(ret618, "0.618 Fib", fibColor, true);
-      }
-
-      if (!isMarket) {
-        drawFibExtension(setup, series, candles);
       }
 
       const badge = document.createElement("div");
