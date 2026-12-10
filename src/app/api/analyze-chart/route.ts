@@ -48,7 +48,6 @@ export async function POST(request: Request) {
     const h1Overlays = computeOverlays(pair, h1Candles);
     const m5Overlays = computeOverlays(pair, m5Candles);
 
-    // ✅ Build the MTF Context that signal.ts expects
     const mtf: MTFContext = {
       d1Trend: "neutral",
       h4Zone: null,
@@ -58,7 +57,7 @@ export async function POST(request: Request) {
       m5Sweeps: detectLiquiditySweeps(m5Candles),
       m5Fvgs: (m5Overlays as any).fvgs ?? [],
       h1Structure,
-      h1Zones: (h1Overlays as any).sdZones ?? [], // Pass the H1 S&D zones
+      h1Zones: (h1Overlays as any).sdZones ?? [],
     };
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
@@ -76,7 +75,7 @@ export async function POST(request: Request) {
       overlays: m5Overlays,
       verifiedPrice,
       currentPrice,
-      mtf, // ✅ Pass the MTF context here
+      mtf,
       h1Candles,
       h1Overlays,
     });
@@ -84,7 +83,7 @@ export async function POST(request: Request) {
     if (!result.setup) {
       return NextResponse.json({
         status: "neutral",
-        message: result.reason || "No unmitigated H1 zone found.",
+        message: result.reason || "No zone found.",
         mtf,
         signal: null,
       });
