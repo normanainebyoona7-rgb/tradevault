@@ -31,7 +31,8 @@ export interface InstitutionalMetadata {
   structure: MarketStructure; premiumDiscount: PremiumDiscount | null; supplyDemand: SupplyDemandZone | null;
   orderBlock: InstitutionalOrderBlock | null; volumeProfile: VolumeProfile | null; pocEntry: boolean;
   liquidityLevel: number; atrBuffer: number; fib: any | null; fvgRetest: any | null;
-  slSource: "h1-swing" | "liquidity" | "orderblock" | "fvg" | "atr";
+  // ✅ widened to include "m5-swing"
+  slSource: "m5-swing" | "h1-swing" | "liquidity" | "orderblock" | "fvg" | "atr";
   tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio" | "fibonacci")[];
   entrySource: string; directionSource: "H1" | "M5" | "VP" | "OB" | "zone" | "momentum";
   gates: {
@@ -94,24 +95,17 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-/**
- * STRICT SMC/ICT SWING STOP LOSS
- * Follows the image exactly:
- * - SL is placed just above the highest swing high (for sells) or just below the lowest swing low (for buys).
- * - This is the structural point that, if broken, invalidates the CHoCH.
- */
 function buildStructuralSwingStop(
   pair: string, direction: SignalDirection, entry: number, atr: number,
   candles: Candle[], h1Candles: Candle[]
 ): { stopLoss: number; level: number; buffer: number; atr: number; source: "m5-swing" | "h1-swing" | "atr" } {
-  const buffer = atr * 0.1; // 0.1 ATR buffer (very tight, sniper)
-  const minDistance = atr * 0.5; // Minimum distance to avoid 0 pip stops
+  const buffer = atr * 0.1;
+  const minDistance = atr * 0.5;
 
-  // 1. Try M5 swing first (since entry is M5)
   const m5Swings = detectSwingPoints(candles, 2);
-  const m5Opposite = direction === "long" 
-    ? m5Swings.filter(s => s.kind === "low" && s.price < entry).sort((a,b) => b.price - a.price)
-    : m5Swings.filter(s => s.kind === "high" && s.price > entry).sort((a,b) => a.price - b.price);
+  const m5Opposite = direction === "long"
+    ? m5Swings.filter(s => s.kind === "low" && s.price < entry).sort((a, b) => b.price - a.price)
+    : m5Swings.filter(s => s.kind === "high" && s.price > entry).sort((a, b) => a.price - b.price);
 
   if (m5Opposite.length > 0) {
     const swing = m5Opposite[0];
@@ -121,11 +115,10 @@ function buildStructuralSwingStop(
     }
   }
 
-  // 2. Try H1 swing
   const h1Swings = detectSwingPoints(h1Candles, 2);
-  const h1Opposite = direction === "long" 
-    ? h1Swings.filter(s => s.kind === "low" && s.price < entry).sort((a,b) => b.price - a.price)
-    : h1Swings.filter(s => s.kind === "high" && s.price > entry).sort((a,b) => a.price - b.price);
+  const h1Opposite = direction === "long"
+    ? h1Swings.filter(s => s.kind === "low" && s.price < entry).sort((a, b) => b.price - a.price)
+    : h1Swings.filter(s => s.kind === "high" && s.price > entry).sort((a, b) => a.price - b.price);
 
   if (h1Opposite.length > 0) {
     const swing = h1Opposite[0];
@@ -135,14 +128,10 @@ function buildStructuralSwingStop(
     }
   }
 
-  // 3. Fallback to ATR
   const rawSL = direction === "long" ? entry - atr * 1.0 : entry + atr * 1.0;
   return { stopLoss: roundTo(pair, rawSL), level: roundTo(pair, rawSL), buffer, atr, source: "atr" };
 }
 
-/**
- * STRICT SMC/ICT INDUCEMENT (IDM) + CHoCH DETECTOR
- */
 function detectSMCSetup(candles: Candle[], direction: SignalDirection): {
   ob: SMCOrderBlock | null;
   fvg: SMCFVG | null;
@@ -151,7 +140,7 @@ function detectSMCSetup(candles: Candle[], direction: SignalDirection): {
 } {
   const swings = detectSwingPoints(candles, 2);
   const avgRange = candles.slice(-30).reduce((sum, c) => sum + (c.high - c.low), 0) / 30;
-  
+
   for (let i = candles.length - 5; i >= 10; i--) {
     const current = candles[i];
     const prev = candles[i - 1];
@@ -166,7 +155,7 @@ function detectSMCSetup(candles: Candle[], direction: SignalDirection): {
     const priorSwings = swings.filter(s => s.index < i - 2);
     const lastSwingHigh = priorSwings.filter(s => s.kind === "high").at(-1);
     const lastSwingLow = priorSwings.filter(s => s.kind === "low").at(-1);
-    
+
     let isStructureBreak = false;
     if (direction === "long" && lastSwingHigh && current.close > lastSwingHigh.price) isStructureBreak = true;
     if (direction === "short" && lastSwingLow && current.close < lastSwingLow.price) isStructureBreak = true;
@@ -181,15 +170,15 @@ function detectSMCSetup(candles: Candle[], direction: SignalDirection): {
     const c3 = current;
     let fvgTop = 0; let fvgBottom = 0;
     let hasFvg = false;
-    
+
     if (direction === "long" && c3.low > c1.high) {
       fvgTop = c3.low; fvgBottom = c1.high; hasFvg = true;
     } else if (direction === "short" && c3.high < c1.low) {
       fvgTop = c1.low; fvgBottom = c3.high; hasFvg = true;
     }
 
-    const entryPrice = hasFvg 
-      ? (fvgTop + fvgBottom) / 2 
+    const entryPrice = hasFvg
+      ? (fvgTop + fvgBottom) / 2
       : (direction === "long" ? obTop - obRange * 0.5 : obBottom + obRange * 0.5);
 
     return {
@@ -236,19 +225,17 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const setup = detectSMCSetup(m5Candles, direction);
 
   let entry = setup.entry ?? (direction === "long" ? input.currentPrice - atr * 0.5 : input.currentPrice + atr * 0.5);
-  let entrySource = setup.entry ? setup.reason : "No SMC setup -> momentum fallback";
+  const entrySource = setup.entry ? setup.reason : "No SMC setup -> momentum fallback";
 
-  // Use the new Structural Swing Stop
   const stop = buildStructuralSwingStop(input.pair, direction, entry, atr, m5Candles, h1Candles);
-  let sl = stop.stopLoss;
+  const sl = stop.stopLoss;
 
   if (direction === "long" && entry >= input.currentPrice) entry = input.currentPrice - atr * 0.1;
   if (direction === "short" && entry <= input.currentPrice) entry = input.currentPrice + atr * 0.1;
 
   const risk = Math.abs(entry - sl);
   const riskPips = Math.round(risk / pipSize(input.pair));
-  
-  // TPs (HTF Targets)
+
   const tp1 = direction === "long" ? entry + risk * 1.5 : entry - risk * 1.5;
   const tp2 = direction === "long" ? entry + risk * 2.5 : entry - risk * 2.5;
   const tp3 = direction === "long" ? entry + risk * 4.0 : entry - risk * 4.0;
