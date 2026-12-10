@@ -351,7 +351,7 @@ export function LiveChart({
         host.appendChild(zone);
 
         const tag = document.createElement("div");
-        tag.textContent = isMarket ? (isLong ? "PAIRED MARKET BUY" : "PAIRED MARKET SELL") : (isLong ? "BUY ZONE" : "SELL ZONE");
+        tag.textContent = isLong ? "BUY ZONE" : "SELL ZONE";
         tag.style.position = "absolute";
         tag.style.left = "6px";
         tag.style.top = "2px";
@@ -399,22 +399,20 @@ export function LiveChart({
         host.appendChild(tag);
       };
 
-      const entryLabel = isMarket ? (isLong ? "MARKET BUY" : "MARKET SELL") : (isLong ? "BUY ENTRY" : "SELL ENTRY");
+      drawLine(setup.entryPrice, isLong ? "BUY ENTRY" : "SELL ENTRY", entryColor, false);
+      drawLine(setup.stopLossPrice, "SL", slColor, true);
+      
+      drawLine(setup.takeProfit1Price, "TP1 (0.272 Fib)", tpColor, true);
+      drawLine(setup.takeProfit2Price as number, "TP2 (0.618 Fib)", tpColor, true);
+      drawLine(setup.takeProfit3Price as number, "TP3 (1.0 Fib)", tpColor, true);
+      drawLine(setup.takeProfit4Price as number, "TP4 (1.618 Fib)", tpColor, true);
 
-      drawLine(setup.entryPrice, entryLabel, entryColor, false);
-      drawLine(setup.stopLossPrice, isMarket ? "PAIRED SL" : "SL", slColor, true);
-
-      drawLine(setup.takeProfit1Price, isMarket ? "PAIRED TP1" : "TP1 (0.272 Fib)", tpColor, true);
-      drawLine(setup.takeProfit2Price as number, isMarket ? "TP2" : "TP2 (0.618 Fib)", tpColor, true);
-      drawLine(setup.takeProfit3Price as number, isMarket ? "TP3" : "TP3 (1.0 Fib)", tpColor, true);
-      drawLine(setup.takeProfit4Price as number, isMarket ? "TP4" : "TP4 (1.618 Fib)", tpColor, true);
-
-      if (setup.fibonacci && !isMarket) {
+      if (setup.fibonacci) {
         const { swingLow, swingHigh } = setup.fibonacci;
         const range = swingHigh - swingLow;
         const ret50 = isLong ? swingHigh - range * 0.5 : swingLow + range * 0.5;
         const ret618 = isLong ? swingHigh - range * 0.618 : swingLow + range * 0.618;
-
+        
         drawLine(ret50, "0.5 Fib", fibColor, true);
         drawLine(ret618, "0.618 Fib", fibColor, true);
       }
@@ -424,10 +422,10 @@ export function LiveChart({
       }
 
       const badge = document.createElement("div");
-      badge.textContent = isMarket ? (isLong ? "▲ PAIRED BUY" : "▼ PAIRED SELL") : (isLong ? "▲ LONG" : "▼ SHORT");
+      badge.textContent = isLong ? "▲ LONG" : "▼ SHORT";
       badge.style.position = "absolute";
       badge.style.right = "8px";
-      badge.style.top = isMarket ? "36px" : "8px";
+      badge.style.top = "8px";
       badge.style.padding = "3px 8px";
       badge.style.borderRadius = "999px";
       badge.style.background = isLong ? "rgba(16,185,129,0.18)" : "rgba(244,63,94,0.18)";
@@ -1114,13 +1112,7 @@ export function LiveChart({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
-        body: JSON.stringify({
-          pair,
-          timeframe: tf,
-          autoExecute: true,
-          // 🚨 send the zones the user actually sees on the chart
-          drawnZones: overlaysRef.current?.sdZones ?? [],
-        }),
+        body: JSON.stringify({ pair, timeframe: tf, autoExecute: true }),
       });
       const text = await res.text();
       const data = text ? (() => { try { return JSON.parse(text); } catch { return null; } })() : null;

@@ -83,7 +83,7 @@ export async function POST(request: Request) {
     if (!result.setup) {
       return NextResponse.json({
         status: "neutral",
-        message: result.reason || "No zone found.",
+        message: result.reason || "No setup found.",
         mtf,
         signal: null,
       });

@@ -133,8 +133,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const h1Candles = input.h1Candles ?? input.candles;
   const h1Structure = input.mtf.h1Structure ?? detectMarketStructure(h1Candles);
   const h1Atr = calcATR(h1Candles, 14);
+  const m5Atr = calcATR(m5Candles, 14);
 
-  // 1. Direction ALWAYS resolves from H1
+  // 1. DIRECTION from H1
   let direction: SignalDirection = "long";
   if (h1Structure.trend === "bearish") direction = "short";
   else if (h1Structure.trend === "neutral") {
@@ -158,7 +159,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   let isFallback = false;
 
-  // FALLBACK: If no unmitigated zones exist, use the nearest H1 zone regardless of mitigation
+  // FALLBACK: If no unmitigated zones exist, use the nearest H1 zone
   if (validZones.length === 0) {
     validZones = h1Zones.filter(z => {
       const isDemand = z.type === "demand" && direction === "long";
@@ -168,7 +169,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     isFallback = true;
   }
 
-  // If absolutely no H1 zones exist at all, generate a synthetic safe zone
+  // If absolutely no H1 zones exist, generate a synthetic safe zone
   let activeZone = validZones[0];
   if (!activeZone) {
     const mid = input.currentPrice;
@@ -182,20 +183,54 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     isFallback = true;
   }
 
-  // 3. Entry: 50% midpoint of the H1 Zone
-  let finalEntry = (activeZone.top + activeZone.bottom) / 2;
+  // 3. ENTRY: Find the M5 structural entry (50% of FVG or OB) inside the H1 Zone
+  const m5Structure = input.mtf.m5Structure;
+  const m5Fvgs = input.mtf.m5Fvgs ?? [];
+  
+  // Find a fresh M5 FVG inside the H1 zone
+  const zoneFvgs = m5Fvgs.filter(f => {
+    const isDir = direction === "long" ? f.type === "bullish" : f.type === "bearish";
+    const insideZone = f.top <= activeZone.top && f.bottom >= activeZone.bottom;
+    const alreadyTouched = m5Candles.slice(f.index + 1).some(c => {
+      return direction === "long" ? c.low <= f.top : c.high >= f.bottom;
+    });
+    return isDir && insideZone && !alreadyTouched;
+  }).sort((a, b) => Math.abs(input.currentPrice - ((a.top + a.bottom)/2)) - Math.abs(input.currentPrice - ((b.top + b.bottom)/2)));
 
-  if (direction === "long" && finalEntry >= input.currentPrice) {
-    finalEntry = activeZone.top;
-  } else if (direction === "short" && finalEntry <= input.currentPrice) {
-    finalEntry = activeZone.bottom;
+  let finalEntry = (activeZone.top + activeZone.bottom) / 2; // Default to H1 midpoint
+  let entrySource = "H1 Zone Midpoint";
+  
+  if (zoneFvgs.length > 0) {
+    finalEntry = (zoneFvgs[0].top + zoneFvgs[0].bottom) / 2;
+    entrySource = "M5 FVG (Inside H1 Zone)";
   }
 
-  // 4. Stop Loss: Behind the zone with a 1.5 ATR buffer
-  const slBuffer = h1Atr * 1.5;
-  const slPrice = direction === "long" 
-    ? activeZone.bottom - slBuffer 
-    : activeZone.top + slBuffer;
+  // 🚨 FORCE LIMIT ORDER TO CORRECT SIDE OF LIVE PRICE
+  const liveBuffer = m5Atr * 0.5;
+  if (direction === "long" && finalEntry >= input.currentPrice) {
+    finalEntry = input.currentPrice - liveBuffer;
+  } else if (direction === "short" && finalEntry <= input.currentPrice) {
+    finalEntry = input.currentPrice + liveBuffer;
+  }
+
+  // 4. STOP LOSS: Behind the M5 Swing/Liquidity + Buffer
+  let slPrice = direction === "long" 
+    ? activeZone.bottom - (h1Atr * 0.5) 
+    : activeZone.top + (h1Atr * 0.5);
+
+  // Find the most recent M5 swing to place the SL safely behind
+  const swings = detectSwingPoints(m5Candles, 2);
+  if (direction === "long") {
+    const lastLow = swings.filter(s => s.kind === "low").at(-1);
+    if (lastLow && lastLow.price < finalEntry) {
+      slPrice = Math.min(slPrice, lastLow.price - (m5Atr * 0.5));
+    }
+  } else {
+    const lastHigh = swings.filter(s => s.kind === "high").at(-1);
+    if (lastHigh && lastHigh.price > finalEntry) {
+      slPrice = Math.max(slPrice, lastHigh.price + (m5Atr * 0.5));
+    }
+  }
 
   const risk = Math.abs(finalEntry - slPrice);
   const pip = pipSize(input.pair);
@@ -240,11 +275,11 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       type: "institutional",
       direction: direction === "long" ? "bullish" : "bearish",
       probability: isFallback ? 70 : 90,
-      reason: isFallback ? "Nearest H1 Zone (Mitigated)" : "Unmitigated H1 Zone",
+      reason: entrySource,
     },
     confluences: {
       roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false,
-      vwapAligned: false, orderBlockNear: true, fvgNear: false, structureAligned: true,
+      vwapAligned: false, orderBlockNear: true, fvgNear: entrySource.includes("FVG"), structureAligned: true,
       premiumDiscountAligned: false, liquiditySweepAligned: false, volumeProfileAligned: !!input.overlays.volumeProfile,
       session: "LONDON", sessionFavorable: true,
     },
@@ -254,12 +289,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     score: isFallback ? 70 : 90,
     setupId: `zone-${Date.now()}`,
     riskTimeframe: "5m",
-    riskBasis: "H1 Zone + ATR Buffer",
+    riskBasis: "M5 Swing + ATR Buffer",
     notes: [
-      `Direction: ${direction.toUpperCase()}`,
+      `Direction: ${direction.toUpperCase()} (H1)`,
       `Source: ${isFallback ? "Fallback" : "Unmitigated"} H1 ${activeZone.type.toUpperCase()} Zone`,
-      `Entry (50% Midpoint): ${finalEntry}`,
-      `SL: ${slPrice} (1.5 ATR Buffer)`,
+      `Entry: ${finalEntry} (${entrySource})`,
+      `SL: ${slPrice} (Behind M5 Swing)`,
     ],
     fibonacci: {
       swingLow: roundTo(input.pair, Math.min(swingLow, swingHigh)),
@@ -277,7 +312,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       orderBlock: null, volumeProfile: input.overlays.volumeProfile, pocEntry: false,
       liquidityLevel: slPrice, atrBuffer: h1Atr, fib: null, fvgRetest: null,
       slSource: "orderblock", tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
-      entrySource: isFallback ? "H1-Zone-Fallback" : "H1-Zone-Midpoint", directionSource: "H1",
+      entrySource: entrySource, directionSource: "H1",
       gates: { institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false, liquiditySweep: false, freshUnmitigated: !isFallback, structureAligned: true, premiumDiscount: false, volumeProfile: false, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true },
     },
     priceVerification: input.verifiedPrice,
