@@ -111,13 +111,13 @@ export async function POST(request: Request) {
       fvgSignal: s.fvgSignal,
       fibonacci: s.fibonacci,
       setupId: s.setupId,
-      zone: s.zone, // 🚨 Explicitly pass the zone
+      zone: s.zone,
     });
 
     const payload = {
       status: "signal",
       analysis:
-        `🎯 INSTITUTIONAL ZONE SETUP\n` +
+        `🎯 SNIPER SETUP\n` +
         `Order: ${primary.signalLabel} @ ${primary.entry}\n` +
         `SL: ${primary.stopLoss}\n` +
         `TP1: ${primary.takeProfit1}\n` +

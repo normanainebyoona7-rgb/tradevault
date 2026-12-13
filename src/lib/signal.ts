@@ -143,9 +143,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction = last.close >= last.open ? "long" : "short";
   }
 
-  // 2. Find the active H1 Supply/Demand Zone
+  // 2. Find the active H1 Supply/Demand Zone (STRICT UNMITIGATED ONLY)
   const h1Zones = input.mtf.h1Zones ?? [];
-  let validZones = h1Zones.filter(z => {
+  const validZones = h1Zones.filter(z => {
     const isDemand = z.type === "demand" && direction === "long";
     const isSupply = z.type === "supply" && direction === "short";
     if (!isDemand && !isSupply) return false;
@@ -157,66 +157,48 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     return !alreadyTouched;
   }).sort((a, b) => Math.abs(input.currentPrice - a.top) - Math.abs(input.currentPrice - b.top));
 
-  let isFallback = false;
-
-  // FALLBACK: If no unmitigated zones exist, use the nearest H1 zone
   if (validZones.length === 0) {
-    validZones = h1Zones.filter(z => {
-      const isDemand = z.type === "demand" && direction === "long";
-      const isSupply = z.type === "supply" && direction === "short";
-      return isDemand || isSupply;
-    }).sort((a, b) => Math.abs(input.currentPrice - a.top) - Math.abs(input.currentPrice - b.top));
-    isFallback = true;
+    return { 
+      setup: null, 
+      setups: [], 
+      reason: `No unmitigated H1 ${direction === "long" ? "Demand" : "Supply"} zone found. Waiting for fresh institutional level.`, 
+      notes: [] 
+    };
   }
 
-  // If absolutely no H1 zones exist, generate a synthetic safe zone
-  let activeZone = validZones[0];
-  if (!activeZone) {
-    const mid = input.currentPrice;
-    activeZone = {
-      type: direction === "long" ? "demand" : "supply",
-      top: mid + (h1Atr * 0.5),
-      bottom: mid - (h1Atr * 0.5),
-      index: h1Candles.length - 1,
-      formedAt: Date.now(),
-    } as any;
-    isFallback = true;
-  }
-
-  // 3. ENTRY: Find the M5 structural entry (50% of FVG or OB) inside the H1 Zone
-  const m5Structure = input.mtf.m5Structure;
-  const m5Fvgs = input.mtf.m5Fvgs ?? [];
+  const activeZone = validZones[0];
   
-  // Find a fresh M5 FVG inside the H1 zone
-  const zoneFvgs = m5Fvgs.filter(f => {
-    const isDir = direction === "long" ? f.type === "bullish" : f.type === "bearish";
-    const insideZone = f.top <= activeZone.top && f.bottom >= activeZone.bottom;
-    const alreadyTouched = m5Candles.slice(f.index + 1).some(c => {
-      return direction === "long" ? c.low <= f.top : c.high >= f.bottom;
-    });
-    return isDir && insideZone && !alreadyTouched;
-  }).sort((a, b) => Math.abs(input.currentPrice - ((a.top + a.bottom)/2)) - Math.abs(input.currentPrice - ((b.top + b.bottom)/2)));
+  // 3. REGIME FILTER: Check Discount (for Long) or Premium (for Short)
+  const zoneMid = (activeZone.top + activeZone.bottom) / 2;
+  const rangeHigh = Math.max(...h1Candles.slice(-50).map(c => c.high));
+  const rangeLow = Math.min(...h1Candles.slice(-50).map(c => c.low));
+  const equilibrium = (rangeHigh + rangeLow) / 2;
 
-  let finalEntry = (activeZone.top + activeZone.bottom) / 2; // Default to H1 midpoint
-  let entrySource = "H1 Zone Midpoint";
-  
-  if (zoneFvgs.length > 0) {
-    finalEntry = (zoneFvgs[0].top + zoneFvgs[0].bottom) / 2;
-    entrySource = "M5 FVG (Inside H1 Zone)";
+  if (direction === "long" && zoneMid > equilibrium) {
+    return { setup: null, setups: [], reason: "Zone is in Premium. Waiting for Discount pricing.", notes: [] };
+  }
+  if (direction === "short" && zoneMid < equilibrium) {
+    return { setup: null, setups: [], reason: "Zone is in Discount. Waiting for Premium pricing.", notes: [] };
   }
 
-  // 🚨 FORCE LIMIT ORDER TO CORRECT SIDE OF LIVE PRICE
-  const liveBuffer = m5Atr * 0.5;
+  // 4. OTE ENTRY: 62% - 79% retracement of the zone
+  const zoneHeight = activeZone.top - activeZone.bottom;
+  let finalEntry = direction === "long" 
+    ? activeZone.top - (zoneHeight * 0.62) // 62% into the demand zone
+    : activeZone.bottom + (zoneHeight * 0.62); // 62% into the supply zone
+
+  // Ensure correct side of live market
   if (direction === "long" && finalEntry >= input.currentPrice) {
-    finalEntry = input.currentPrice - liveBuffer;
+    finalEntry = input.currentPrice - (m5Atr * 0.5);
   } else if (direction === "short" && finalEntry <= input.currentPrice) {
-    finalEntry = input.currentPrice + liveBuffer;
+    finalEntry = input.currentPrice + (m5Atr * 0.5);
   }
 
-  // 4. STOP LOSS: Behind the M5 Swing/Liquidity + Buffer
+  // 5. SL: Behind the zone with a 1.5 ATR buffer
+  const slBuffer = h1Atr * 1.5;
   let slPrice = direction === "long" 
-    ? activeZone.bottom - (h1Atr * 0.5) 
-    : activeZone.top + (h1Atr * 0.5);
+    ? activeZone.bottom - slBuffer 
+    : activeZone.top + slBuffer;
 
   // Find the most recent M5 swing to place the SL safely behind
   const swings = detectSwingPoints(m5Candles, 2);
@@ -236,7 +218,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const pip = pipSize(input.pair);
   const riskPips = Math.round(risk / pip);
 
-  // 5. TPs: Fibonacci Extensions
+  // 6. TPs: Fibonacci Extensions
   const swingHigh = direction === "long" ? finalEntry + (risk * 3) : finalEntry + (risk * 2);
   const swingLow = direction === "long" ? finalEntry - (risk * 2) : finalEntry - (risk * 3);
   const range = Math.abs(swingHigh - swingLow);
@@ -265,7 +247,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       type: activeZone.type,
       top: activeZone.top,
       bottom: activeZone.bottom,
-      strength: isFallback ? 70 : 90,
+      strength: 95,
       distanceToPrice: Math.abs(input.currentPrice - finalEntry),
       formedAt: activeZone.formedAt,
       source: "order-block",
@@ -274,27 +256,28 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     entryCandle: {
       type: "institutional",
       direction: direction === "long" ? "bullish" : "bearish",
-      probability: isFallback ? 70 : 90,
-      reason: entrySource,
+      probability: 95,
+      reason: "Strict Unmitigated H1 Zone + OTE",
     },
     confluences: {
       roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false,
-      vwapAligned: false, orderBlockNear: true, fvgNear: entrySource.includes("FVG"), structureAligned: true,
-      premiumDiscountAligned: false, liquiditySweepAligned: false, volumeProfileAligned: !!input.overlays.volumeProfile,
+      vwapAligned: false, orderBlockNear: true, fvgNear: false, structureAligned: true,
+      premiumDiscountAligned: true, liquiditySweepAligned: false, volumeProfileAligned: !!input.overlays.volumeProfile,
       session: "LONDON", sessionFavorable: true,
     },
     volumeProfile: input.overlays.volumeProfile,
     fvgSignal: null,
-    confidence: isFallback ? "MEDIUM" : "HIGH",
-    score: isFallback ? 70 : 90,
-    setupId: `zone-${Date.now()}`,
+    confidence: "HIGH",
+    score: 95,
+    setupId: `sniper-${Date.now()}`,
     riskTimeframe: "5m",
-    riskBasis: "M5 Swing + ATR Buffer",
+    riskBasis: "H1 Zone + 1.5 ATR Buffer",
     notes: [
       `Direction: ${direction.toUpperCase()} (H1)`,
-      `Source: ${isFallback ? "Fallback" : "Unmitigated"} H1 ${activeZone.type.toUpperCase()} Zone`,
-      `Entry: ${finalEntry} (${entrySource})`,
-      `SL: ${slPrice} (Behind M5 Swing)`,
+      `Unmitigated H1 ${activeZone.type.toUpperCase()} Zone`,
+      `Regime: ${direction === "long" ? "Discount" : "Premium"}`,
+      `Entry (OTE 62%): ${finalEntry}`,
+      `SL: ${slPrice} (1.5 ATR Buffer)`,
     ],
     fibonacci: {
       swingLow: roundTo(input.pair, Math.min(swingLow, swingHigh)),
@@ -305,15 +288,15 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       range: roundTo(input.pair, range),
       direction,
     },
-    confirmation: { status: isFallback ? "partial" : "strong", scoreAdjustment: 0, supporting: 1, opposing: 0, unavailable: 0, checks: [], notes: [] },
+    confirmation: { status: "strong", scoreAdjustment: 0, supporting: 2, opposing: 0, unavailable: 0, checks: [], notes: [] },
     institutional: {
       analysisTimeframe: "1H", setupTimeframe: "1H", entryTimeframe: "5m", liquidityTimeframe: "5m",
       selection: "institutional", missedGates: [], structure: h1Structure, premiumDiscount: null, supplyDemand: activeZone,
       orderBlock: null, volumeProfile: input.overlays.volumeProfile, pocEntry: false,
       liquidityLevel: slPrice, atrBuffer: h1Atr, fib: null, fvgRetest: null,
       slSource: "orderblock", tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
-      entrySource: entrySource, directionSource: "H1",
-      gates: { institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false, liquiditySweep: false, freshUnmitigated: !isFallback, structureAligned: true, premiumDiscount: false, volumeProfile: false, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true },
+      entrySource: "H1-Zone-OTE", directionSource: "H1",
+      gates: { institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false, liquiditySweep: false, freshUnmitigated: true, structureAligned: true, premiumDiscount: true, volumeProfile: false, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true },
     },
     priceVerification: input.verifiedPrice,
   };
@@ -321,7 +304,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   return {
     setup: primary,
     setups: [primary],
-    reason: `Trade generated via ${isFallback ? "fallback" : "unmitigated"} H1 zone.`,
+    reason: `Strict Sniper Setup: Unmitigated H1 Zone + OTE + ${direction === "long" ? "Discount" : "Premium"} Regime.`,
     notes: [],
   };
 }
