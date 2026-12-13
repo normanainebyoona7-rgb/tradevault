@@ -117,13 +117,14 @@ export async function POST(request: Request) {
     const payload = {
       status: "signal",
       analysis:
-        `🎯 SNIPER SETUP\n` +
+        `🎯 PROFESSIONAL INSTITUTIONAL SETUP\n` +
         `Order: ${primary.signalLabel} @ ${primary.entry}\n` +
         `SL: ${primary.stopLoss}\n` +
         `TP1: ${primary.takeProfit1}\n` +
         `TP2: ${primary.takeProfit2}\n` +
         `TP3: ${primary.takeProfit3}\n` +
-        `TP4: ${primary.takeProfit4}`,
+        `TP4: ${primary.takeProfit4}\n` +
+        `Confluence Score: ${primary.score}/7`,
       mtf,
       signal: mapSignal(primary),
       signals: allSetups.map(mapSignal),
