@@ -31,10 +31,10 @@ export interface PremiumDiscount {
   rangeHigh: number;
   rangeLow: number;
   equilibrium: number;
-  position: number; // 0 = range low, 1 = range high
+  position: number;
   zone: "premium" | "discount" | "equilibrium";
-  oteHigh: number; // 0.62 retracement of the range
-  oteLow: number; // 0.79 retracement of the range
+  oteHigh: number;
+  oteLow: number;
 }
 
 export interface LiquiditySweep {
@@ -88,8 +88,6 @@ export function detectMarketStructure(candles: Candle[]): MarketStructure {
   const events: StructureEvent[] = [];
   let trend: "bullish" | "bearish" | "neutral" = "neutral";
 
-  // Walk forward: a swing becomes a broken level once a later candle closes
-  // beyond it. The first break in a direction is CHoCH, continuations are BOS.
   let hi = 0;
   let lo = 0;
   let pendingHigh: StructureSwing | null = null;
@@ -134,6 +132,21 @@ export function detectMarketStructure(candles: Candle[]): MarketStructure {
     }
   }
 
+  // Fallback bias for choppy pairs (BTC, gold) where the BOS walk stays neutral:
+  // use the last two swing highs + lows to decide HH/HL vs LH/LL.
+  if (trend === "neutral" && highs.length >= 2 && lows.length >= 2) {
+    const lastHigh = highs[highs.length - 1];
+    const prevHigh = highs[highs.length - 2];
+    const lastLow = lows[lows.length - 1];
+    const prevLow = lows[lows.length - 2];
+    const hh = lastHigh.price > prevHigh.price;
+    const hl = lastLow.price > prevLow.price;
+    const lh = lastHigh.price < prevHigh.price;
+    const ll = lastLow.price < prevLow.price;
+    if (hh && hl) trend = "bullish";
+    else if (lh && ll) trend = "bearish";
+  }
+
   const lastSwingHigh = highs.length > 0 ? highs[highs.length - 1] : null;
   const lastSwingLow = lows.length > 0 ? lows[lows.length - 1] : null;
 
@@ -156,7 +169,6 @@ export function premiumDiscount(candles: Candle[], lookback: number = 60): Premi
 
   const price = recent[recent.length - 1].close;
   const position = (price - rangeLow) / span;
-  // OTE is the 62–79% retracement of the dealing range.
   const oteHigh = rangeHigh - span * 0.62;
   const oteLow = rangeHigh - span * 0.79;
 
@@ -215,12 +227,7 @@ export function activeKillzone(now: Date = new Date()): Killzone {
   const zones: Killzone[] = [
     { name: "Asian", active: hour >= 0 && hour < 4, startHourUtc: 0, endHourUtc: 4 },
     { name: "London", active: hour >= 7 && hour < 10, startHourUtc: 7, endHourUtc: 10 },
-    {
-      name: "London/NY overlap",
-      active: hour >= 12 && hour < 16,
-      startHourUtc: 12,
-      endHourUtc: 16,
-    },
+    { name: "London/NY overlap", active: hour >= 12 && hour < 16, startHourUtc: 12, endHourUtc: 16 },
     { name: "New York", active: hour >= 13 && hour < 16, startHourUtc: 13, endHourUtc: 16 },
   ];
   return zones.find((z) => z.active) ?? zones[0];
