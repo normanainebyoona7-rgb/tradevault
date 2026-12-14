@@ -40,7 +40,8 @@ export interface InstitutionalMetadata {
   liquidityLevel: number; atrBuffer: number; fib: any | null; fvgRetest: any | null;
   slSource: "liquidity" | "orderblock" | "fvg" | "atr";
   tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio" | "fibonacci")[];
-  entrySource: string; directionSource: "H1" | "D1" | "M5-last"; // Keep type but set to timeframe
+  entrySource: string; 
+  directionSource: string; // ✅ FIXED: accepts any timeframe string
   trendlineData?: any | null;
   horizontalData?: number | null;
   zigzagData?: any | null;
@@ -179,7 +180,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     return { setup: null, setups: [], reason: "Invalid price", notes: [] };
   }
 
-  // 🚨 USE ONLY CURRENT TIMEFRAME (input.candles and input.overlays)
   const candles = input.candles;
   const overlays = input.overlays;
   const currentPrice = input.currentPrice;
@@ -189,13 +189,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const adx = calcADX(candles, 14);
   const kz = getKillzone();
 
-  if (structure.trend === "neutral") {
+  // ✅ FIXED: Safely check neutral
+  if ((structure.trend as string) === "neutral") {
     return { setup: null, setups: [], reason: "Current timeframe trend is neutral. Waiting for direction.", notes: [] };
   }
 
   const direction: SignalDirection = structure.trend === "bullish" ? "long" : "short";
 
-  // 1. Find Zones on CURRENT timeframe
   const zones = overlays.sdZones ?? [];
   const validZones = zones.filter(z => {
     const isDir = direction === "long" ? z.type === "demand" : z.type === "supply";
@@ -212,7 +212,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   let isFallback = false;
   let activeZone = validZones[0];
 
-  // Fallback to nearest zone if no fresh ones
   if (!activeZone) {
     const allZones = zones.filter(z => direction === "long" ? z.type === "demand" : z.type === "supply")
       .sort((a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top));
@@ -220,7 +219,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     isFallback = true;
   }
 
-  // Synthetic zone if chart is empty
   if (!activeZone) {
     activeZone = {
       type: direction === "long" ? "demand" : "supply",
@@ -232,7 +230,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     isFallback = true;
   }
 
-  // 2. Use Current Timeframe ZigZag & Trendlines
   const { points: zigzagPoints, trendlineValue, trendlineData, horizontalValue } = detectZigZag(candles);
 
   const zoneHeight = activeZone.top - activeZone.bottom;
@@ -240,11 +237,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     ? activeZone.top - (zoneHeight * 0.62)
     : activeZone.bottom + (zoneHeight * 0.62);
 
-  // Force correct side of market
   if (direction === "long" && finalEntry >= currentPrice) finalEntry = currentPrice - (atr * 0.5);
   if (direction === "short" && finalEntry <= currentPrice) finalEntry = currentPrice + (atr * 0.5);
 
-  // 3. Stop Loss on Current Timeframe
   const slBuffer = atr * 0.5;
   let slPrice = direction === "long" ? activeZone.bottom - slBuffer : activeZone.top + slBuffer;
   const slPriceAfterSwing = Math.abs(finalEntry - slPrice);
@@ -264,7 +259,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     ? [finalEntry + range * 0.272, finalEntry + range * 0.618, finalEntry + range * 1.0, finalEntry + range * 1.618] 
     : [finalEntry - range * 0.272, finalEntry - range * 0.618, finalEntry - range * 1.0, finalEntry - range * 1.618];
 
-  // 4. Score Based on Current Timeframe
   let score = 0;
   if (structure.trend !== "neutral") score += 2;
   if (!isFallback) score += 2;
@@ -278,7 +272,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const primary: TradingSignal = {
     pair: input.pair,
-    timeframe: input.timeframe, // 🚨 Use selected timeframe
+    timeframe: input.timeframe,
     timestamp: candles.at(-1)!.time,
     direction,
     orderType: "limit",
@@ -346,7 +340,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       orderBlock: null, volumeProfile: overlays.volumeProfile, pocEntry: false,
       liquidityLevel: slPrice, atrBuffer: slBuffer, fib: null, fvgRetest: null,
       slSource: "orderblock", tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
-      entrySource: "Timeframe-Zone-OTE", directionSource: input.timeframe,
+      entrySource: "Timeframe-Zone-OTE", 
+      directionSource: input.timeframe, // ✅ FIXED: type now accepts any string
       trendlineData,
       horizontalData: horizontalValue,
       zigzagData: zigzagPoints,
