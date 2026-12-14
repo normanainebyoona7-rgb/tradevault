@@ -1,3 +1,4 @@
+
 // src/lib/pairs.ts
 // Single source of truth for every tradable instrument in the app.
 
@@ -82,10 +83,11 @@ export function quoteCurrency(pair: string): string {
 }
 
 // Pip size used for risk/reward math across the app.
+// Aligned with Exness MT5 units (BTC = 0.1 pip, XAU = 0.1 pip, XAG = 0.01 pip).
 export function pipSize(pair: string): number {
   if (pair.includes("XAU")) return 0.1;
   if (pair.includes("XAG")) return 0.01;
-  if (pair.includes("BTC")) return 1.0;
+  if (pair.includes("BTC")) return 0.1;   // <-- was 1.0, now matches Exness
   if (pair.includes("ETH")) return 0.1;
   if (quoteCurrency(pair) === "JPY") return 0.01;
   return 0.0001;
