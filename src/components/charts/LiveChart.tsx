@@ -23,6 +23,7 @@ import {
   TrendingDown,
   TrendingUp,
   X,
+  BarChart2,
 } from "lucide-react";
 import { PAIR_GROUPS, formatPrice } from "@/lib/pairs";
 import { computeOverlays, type Overlays } from "@/lib/overlays";
@@ -218,8 +219,8 @@ export function LiveChart({
   const [actionError, setActionError] = useState<string | null>(null);
   const activeSetupRef = useRef<ChartSetup[]>([]);
   
-  // ✅ FULLSCREEN STATE
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [showRsi, setShowRsi] = useState(true); // 🚨 NEW: RSI Toggle
 
   const feedFresh =
     online && networkOnline && tickStatus === "live" && lastTickAt != null &&
@@ -1253,7 +1254,16 @@ export function LiveChart({
           Overlays
         </button>
 
-        {/* ✅ FULLSCREEN BUTTON */}
+        {/* 🚨 NEW: RSI Toggle */}
+        <button
+          onClick={() => setShowRsi((v) => !v)}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${showRsi ? "border-primary/30 bg-accent text-primary" : "border-border text-muted-foreground hover:text-foreground"}`}
+        >
+          <BarChart2 className="h-3.5 w-3.5" />
+          RSI
+        </button>
+
+        {/* FULLSCREEN BUTTON */}
         <button
           onClick={() => setIsFullscreen((v) => !v)}
           className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs font-semibold text-foreground hover:bg-accent"
@@ -1298,7 +1308,7 @@ export function LiveChart({
         </div>
       )}
 
-      {/* ✅ ADJUSTED HEIGHT FOR FULLSCREEN */}
+      {/* ADJUSTED HEIGHT FOR FULLSCREEN & RSI TOGGLE */}
       <div className={`relative flex-1 ${isFullscreen ? "min-h-0" : ""}`}>
         <div ref={containerRef} className={`relative w-full ${isFullscreen ? "h-full" : "h-[380px] md:h-[480px]"}`} />
         <div ref={overlayRef} className="pointer-events-none absolute inset-0 z-10 overflow-hidden" />
@@ -1316,12 +1326,14 @@ export function LiveChart({
         )}
       </div>
 
-      <div className={`relative border-t border-border ${isFullscreen ? "h-[150px]" : "h-[110px] md:h-[120px]"}`}>
-        <div ref={rsiContainerRef} className={`relative h-full w-full transition-opacity ${loading || error ? "invisible opacity-0" : "visible opacity-100"}`} />
-        {!loading && !error && (
-          <span className="pointer-events-none absolute left-2 top-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">RSI 14</span>
-        )}
-      </div>
+      {showRsi && (
+        <div className={`relative border-t border-border ${isFullscreen ? "h-[150px]" : "h-[110px] md:h-[120px]"}`}>
+          <div ref={rsiContainerRef} className={`relative h-full w-full transition-opacity ${loading || error ? "invisible opacity-0" : "visible opacity-100"}`} />
+          {!loading && !error && (
+            <span className="pointer-events-none absolute left-2 top-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">RSI 14</span>
+          )}
+        </div>
+      )}
 
       <div className={`flex flex-wrap items-center gap-2 border-t border-border bg-surface/60 px-3 py-3 ${isFullscreen ? "shrink-0" : ""}`}>
         <button
