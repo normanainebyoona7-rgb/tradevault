@@ -1,18 +1,12 @@
-// src/app/api/analyze-chart/route.ts
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { getCandlesWithSource } from "@/lib/data/candles";
+import { getCandlesWithSource, getClosedCandles } from "@/lib/data/candles";
 import { computeOverlays } from "@/lib/overlays";
-import {
-  buildInstitutionalSignal,
-  type MTFContext,
-  type AnalysisTimeframe,
-  type ZoneSource,
-} from "@/lib/signal";
+import { buildInstitutionalSignal, type MTFContext, type AnalysisTimeframe } from "@/lib/signal";
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
 import { detectMarketStructure } from "@/lib/market-structure";
-import { gateSignal, resolveTierFromDb } from "@/lib/subscription";
+import { gateSignal, resolveTier } from "@/lib/subscription";
 import { isAdminEmail } from "@/lib/admin";
 import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
@@ -36,30 +30,21 @@ export async function POST(request: Request) {
     if (!body) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
 
     const pair = String(body.pair || "EUR/USD");
-    const timeframe = "5m" as AnalysisTimeframe;
-
-    const userId =
-      (session as any)?.userId ||
-      (session as any)?.id ||
-      (session as any)?.user?._id ||
-      (session as any)?._id;
-    const userTier = await resolveTierFromDb(String(userId || ""));
+    const timeframe = "5m" as AnalysisTimeframe; // M5 entry timeframe
+    const userTier = resolveTier(session as any);
 
     if (!PAIRS.includes(pair)) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
-    const [h1Data, m5Data, m15Data, h4Data] = await Promise.all([
+    // Fetch H1 (bias + liquidity) and M5 (zones + entry)
+    const [h1Data, m5Data] = await Promise.all([
       getCandlesWithSource(pair, "1H", 200),
       getCandlesWithSource(pair, timeframe, 300),
-      getCandlesWithSource(pair, "15m", 200),
-      getCandlesWithSource(pair, "4H", 120),
     ]);
 
-    const h1Candles = (h1Data.candles ?? []).slice(-200);
-    const m5Candles = (m5Data.candles ?? []).slice(-300);
-    const m15Candles = (m15Data.candles ?? []).slice(-200);
-    const h4Candles = (h4Data.candles ?? []).slice(-120);
+    const h1Candles = getClosedCandles(h1Data.candles, "1H").slice(-200);
+    const m5Candles = getClosedCandles(m5Data.candles, timeframe).slice(-300);
 
     if (h1Candles.length < 50 || m5Candles.length < 50) {
       return NextResponse.json(
@@ -71,41 +56,9 @@ export async function POST(request: Request) {
     const h1Structure = detectMarketStructure(h1Candles);
     const m5Overlays = computeOverlays(pair, m5Candles);
 
-    const zoneSources: ZoneSource[] = [
-      { tf: "5m", zones: (m5Overlays as any).sdZones ?? [] },
-      {
-        tf: "15m",
-        zones:
-          m15Candles.length >= 50
-            ? ((computeOverlays(pair, m15Candles) as any).sdZones ?? [])
-            : [],
-      },
-      {
-        tf: "1H",
-        zones:
-          h1Candles.length >= 50
-            ? ((computeOverlays(pair, h1Candles) as any).sdZones ?? [])
-            : [],
-      },
-      {
-        tf: "4H",
-        zones:
-          h4Candles.length >= 50
-            ? ((computeOverlays(pair, h4Candles) as any).sdZones ?? [])
-            : [],
-      },
-    ];
-
-    console.log(
-      `[analyze-chart] ${pair} ${timeframe} · M5=${m5Candles.length} · zones: ` +
-        zoneSources.map((s) => `${s.tf}=${s.zones.length}`).join(" · ") +
-        ` · H1=${h1Structure.trend} · tier=${userTier}`,
-    );
-
     const mtf: MTFContext = {
       h1Structure,
-      h1Zones: zoneSources[0].zones,
-      zoneSources,
+      h1Zones: (m5Overlays as any).sdZones ?? [],
     };
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
@@ -147,9 +100,6 @@ export async function POST(request: Request) {
       entryPrice: s.entry,
       stopLossPrice: s.stopLoss,
       takeProfit1Price: s.takeProfit1,
-      takeProfit2Price: s.takeProfit2,
-      takeProfit3Price: s.takeProfit3,
-      takeProfit4Price: s.takeProfit4,
       riskPips: s.riskPips,
       rewardPips: s.rewardPips,
       riskReward: s.riskReward,
@@ -163,7 +113,7 @@ export async function POST(request: Request) {
 
     const payload = {
       status: "signal",
-      analysis: `🎯 ${primary.signalLabel}\nEntry: ${primary.entry}\nSL: ${primary.stopLoss}\nTP1: ${primary.takeProfit1}`,
+      analysis: `🎯 ${primary.signalLabel}\nEntry: ${primary.entry}\nSL: ${primary.stopLoss}\nTP: ${primary.takeProfit1}`,
       mtf,
       signal: mapSignal(primary),
       signals: [mapSignal(primary)],

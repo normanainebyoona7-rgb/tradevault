@@ -49,10 +49,6 @@ interface ChartSetup {
   entryPrice: number;
   stopLossPrice: number;
   takeProfit1Price: number;
-  takeProfit2Price?: number | null;
-  takeProfit3Price?: number | null;
-  takeProfit4Price?: number | null;
-  institutional?: any;
   notes?: string[];
 }
 
@@ -113,7 +109,9 @@ export function LiveChart({
 
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<any> | null>(null);
-  const priceLinesRef = useRef<{ series: ISeriesApi<any>; line: IPriceLine }[]>([]);
+  const priceLinesRef = useRef<{ series: ISeriesApi<any>; line: IPriceLine }[]>(
+    [],
+  );
 
   const candlesRef = useRef<Candle[]>([]);
   const candlesReadyRef = useRef(false);
@@ -204,6 +202,7 @@ export function LiveChart({
     if (overlayRef.current) overlayRef.current.innerHTML = "";
   }, [clearPriceLines]);
 
+  // Draw ONLY S&D zones + setup boxes/lines/arrows
   const drawBoxes = useCallback(() => {
     const host = overlayRef.current;
     if (!host) return;
@@ -251,20 +250,20 @@ export function LiveChart({
       box.style.top = `${Math.min(yTop, yBottom)}px`;
       box.style.height = `${height}px`;
       box.style.background = opts.fill;
-      box.style.border = `1.5px ${opts.dashed ? "dashed" : "solid"} ${opts.border}`;
+      box.style.border = `1px ${opts.dashed ? "dashed" : "solid"} ${opts.border}`;
       box.style.borderRadius = "2px";
       box.style.pointerEvents = "none";
       box.style.overflow = "hidden";
       host.appendChild(box);
 
-      if (height >= 12) {
+      if (height >= 14) {
         const label = document.createElement("span");
         label.textContent = opts.label;
         label.style.position = "absolute";
         label.style.left = "5px";
         label.style.top = "1px";
         label.style.fontSize = "9px";
-        label.style.fontWeight = "800";
+        label.style.fontWeight = "700";
         label.style.letterSpacing = "0.06em";
         label.style.color = opts.labelColor;
         label.style.textShadow = theme.dark
@@ -275,40 +274,26 @@ export function LiveChart({
       }
     };
 
-    const resolveStartTime = (formedAt: number, fallbackIndex: number) => {
-      if (formedAt > 1_000_000_000_000) return Math.floor(formedAt / 1000);
-      if (formedAt > 1_000_000_000) return formedAt;
-      const idx = Math.min(Math.max(Math.floor(fallbackIndex), 0), candles.length - 1);
-      return candles[idx]?.time ?? candles[candles.length - 1].time;
-    };
-
-    // 1. All detected S&D zones from overlays (M5 chart data)
+    // 1. All detected S&D zones (demand = green, supply = red)
     if (ov) {
       for (const zone of ov.sdZones) {
         const demand = zone.type === "demand";
-        const startTime = resolveStartTime(Number(zone.formedAt), zone.index);
-        addBox(startTime, zone.top, zone.bottom, {
-          fill: demand ? "rgba(16,185,129,0.22)" : "rgba(244,63,94,0.22)",
-          border: demand ? "rgba(16,185,129,0.95)" : "rgba(244,63,94,0.95)",
+        addBox(zone.formedAt, zone.top, zone.bottom, {
+          fill: demand ? "rgba(16,185,129,0.10)" : "rgba(244,63,94,0.10)",
+          border: demand ? "rgba(16,185,129,0.75)" : "rgba(244,63,94,0.75)",
           label: demand ? "DEMAND" : "SUPPLY",
           labelColor: demand ? "#059669" : "#e11d48",
         });
       }
     }
 
-    // 2. Active analyzed setup zone (highlighted) + lines + arrow
+    // 2. Active analyzed setup: entry / SL / TP lines + arrow
     for (const setup of activeSetupRef.current) {
       if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
-      const startTime = resolveStartTime(Number(setup.zone.formedAt), candles.length - 20);
-      const zoneTf = String(setup.institutional?.zoneTimeframe ?? "5m").toUpperCase();
-
-      addBox(startTime, setup.zone.top, setup.zone.bottom, {
-        fill: isLong ? "rgba(16,185,129,0.32)" : "rgba(244,63,94,0.32)",
-        border: isLong ? "rgba(5,150,105,1)" : "rgba(225,29,72,1)",
-        label: `${zoneTf} ${isLong ? "DEMAND" : "SUPPLY"}`,
-        labelColor: isLong ? "#059669" : "#e11d48",
-      });
+      const entryColor = isLong ? "#059669" : "#e11d48";
+      const slColor = "#e11d48";
+      const tpColor = "#2563eb";
 
       const drawLine = (
         price: number | null | undefined,
@@ -352,15 +337,9 @@ export function LiveChart({
         host.appendChild(tag);
       };
 
-      // Entry + SL
-      drawLine(setup.entryPrice, isLong ? "BUY LIMIT" : "SELL LIMIT", isLong ? "#059669" : "#e11d48", false, 2);
-      drawLine(setup.stopLossPrice, "SL", "#e11d48", true);
-
-      // TP lines (only if present — gateSignal removes for lower tiers)
-      drawLine(setup.takeProfit1Price, "TP1", "#2563eb", true);
-      drawLine(setup.takeProfit2Price as number, "TP2", "#2563eb", true);
-      drawLine(setup.takeProfit3Price as number, "TP3", "#2563eb", true);
-      drawLine(setup.takeProfit4Price as number, "TP4", "#0ea5e9", true);
+      drawLine(setup.entryPrice, isLong ? "BUY LIMIT" : "SELL LIMIT", entryColor, false, 2);
+      drawLine(setup.stopLossPrice, "SL", slColor, true);
+      drawLine(setup.takeProfit1Price, "TP", tpColor, true);
 
       // Arrow at last candle
       const lastCandle = candles[candles.length - 1];
@@ -382,6 +361,7 @@ export function LiveChart({
     }
   }, []);
 
+  // --- CHARTS INIT ---
   useEffect(() => {
     if (!containerRef.current) return;
     const theme = palette();
@@ -470,6 +450,7 @@ export function LiveChart({
     };
   }, [drawBoxes]);
 
+  // --- DATA LOAD ---
   useEffect(() => {
     let cancelled = false;
 
@@ -577,6 +558,7 @@ export function LiveChart({
     };
   }, [selectedPair, timeframe, drawBoxes, clearChartVisuals]);
 
+  // --- LIVE TICKS ---
   const applyTick = useCallback(
     (price: number, source: string) => {
       const series = candleSeriesRef.current;
@@ -716,6 +698,7 @@ export function LiveChart({
     };
   }, [selectedPair, applyTick, online]);
 
+  // --- ANALYZE ---
   const handleAnalyze = async () => {
     if (!feedFresh || loading || error || candleCount === 0 || analyzing) return;
     analysisControllerRef.current?.abort();
@@ -1069,71 +1052,24 @@ export function LiveChart({
                   value: signal.stopLossPrice,
                   tone: "text-rose-600 dark:text-rose-400",
                 },
-                ...(signal.takeProfit1Price != null
-                  ? [
-                      {
-                        label: "TP1",
-                        value: signal.takeProfit1Price,
-                        tone: "text-emerald-600 dark:text-emerald-400",
-                      },
-                    ]
-                  : []),
-                ...(signal.takeProfit2Price != null
-                  ? [
-                      {
-                        label: "TP2",
-                        value: signal.takeProfit2Price,
-                        tone: "text-emerald-600 dark:text-emerald-400",
-                      },
-                    ]
-                  : []),
-                ...(signal.takeProfit3Price != null
-                  ? [
-                      {
-                        label: "TP3",
-                        value: signal.takeProfit3Price,
-                        tone: "text-emerald-600 dark:text-emerald-400",
-                      },
-                    ]
-                  : []),
-                ...(signal.takeProfit4Price != null
-                  ? [
-                      {
-                        label: "TP4",
-                        value: signal.takeProfit4Price,
-                        tone: "text-sky-600 dark:text-sky-400",
-                      },
-                    ]
-                  : []),
+                {
+                  label: "Take profit",
+                  value: signal.takeProfit1Price,
+                  tone: "text-emerald-600 dark:text-emerald-400",
+                },
                 {
                   label: "Risk",
                   value: signal.riskPips,
                   tone: "text-foreground",
                   suffix: " pips",
                 },
-                ...(signal.rewardPips != null
-                  ? [
-                      {
-                        label: "Reward",
-                        value: Array.isArray(signal.rewardPips)
-                          ? signal.rewardPips.join(" / ")
-                          : signal.rewardPips,
-                        tone: "text-foreground",
-                        suffix: Array.isArray(signal.rewardPips) ? " pips" : " pips",
-                      },
-                    ]
-                  : []),
-                ...(signal.riskReward != null
-                  ? [
-                      {
-                        label: "R:R",
-                        value: Array.isArray(signal.riskReward)
-                          ? signal.riskReward.join(" / ")
-                          : signal.riskReward,
-                        tone: "text-foreground",
-                      },
-                    ]
-                  : []),
+                {
+                  label: "Reward",
+                  value: signal.rewardPips,
+                  tone: "text-foreground",
+                  suffix: " pips",
+                },
+                { label: "R:R", value: signal.riskReward, tone: "text-foreground" },
               ];
 
               return (
@@ -1156,11 +1092,7 @@ export function LiveChart({
                     {rows.map((item) => (
                       <div
                         key={item.label}
-                        className={`rounded-lg border bg-background px-3 py-2 ${
-                          item.label.startsWith("TP4")
-                            ? "border-sky-500/40"
-                            : "border-border"
-                        }`}
+                        className="rounded-lg border border-border bg-background px-3 py-2"
                       >
                         <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                           {item.label}
