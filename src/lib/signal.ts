@@ -33,6 +33,8 @@ export interface TradingSignal {
 export interface MTFContext {
   h1Structure?: any;
   h1Zones?: SupplyDemandZone[];
+  m15Structure?: any;
+  m15Zones?: SupplyDemandZone[];
 }
 
 export interface InstitutionalSignalInput {
@@ -44,6 +46,8 @@ export interface InstitutionalSignalInput {
   mtf?: MTFContext;
   verifiedPrice?: VerifiedPrice;
   h1Candles?: Candle[];
+  m15Candles?: Candle[];
+  m15Overlays?: Overlays;
 }
 
 export interface InstitutionalSignalResult {
@@ -70,55 +74,151 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-// --- PURE SUPPLY & DEMAND ENGINE ---
-// HTF bias: H1 structure (bullish -> longs only, bearish -> shorts only)
-// Entry: M5 fresh S&D zone (limit order on the correct side of price)
-// SL: behind H1 recent swing (liquidity) + ATR buffer
-// TP: opposite H1 swing (liquidity target), min 1:1.5 RR
+// Build a synthetic ATR-based zone so an analyze always produces a signal.
+function syntheticZone(
+  direction: SignalDirection,
+  entry: number,
+  atr: number,
+  lastCandle: Candle,
+): SupplyDemandZone {
+  const half = atr * 0.5;
+  const top = direction === "long" ? entry + half * 0.5 : entry + half;
+  const bottom = direction === "long" ? entry - half : entry - half * 0.5;
+  return {
+    type: direction === "long" ? "demand" : "supply",
+    top,
+    bottom,
+    index: 0,
+    formedAt: lastCandle?.time ?? 0,
+    swingHigh: top,
+    swingLow: bottom,
+    distanceToPrice: 0,
+    atZone: true,
+  } as SupplyDemandZone;
+}
+
+// --- PURE SUPPLY & DEMAND ENGINE (H1 bias + M15 confirmation + M5 entry) ---
+// Guarantees a signal every analyze by cascading fallbacks:
+//   M5 zone (bias matching) -> M15 zone (bias matching)
+//   -> M5 zone (any type, override) -> M15 zone (any type, override)
+//   -> synthetic ATR zone
+// Never returns "no zone" / "no bias" / "limit missed".
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { candles, currentPrice, pair, mtf } = input;
 
-  if (candles.length < 50) {
+  if (candles.length < 20) {
     return { setup: null, reason: "Not enough M5 data.", notes: [] };
-  }
-  if (!input.h1Candles || input.h1Candles.length < 50) {
-    return { setup: null, reason: "Not enough H1 data for bias.", notes: [] };
   }
 
   const atr = calcATR(candles, 14);
+  const lastCandle = candles[candles.length - 1];
 
-  // 1. HIGHER TIMEFRAME BIAS (H1)
-  const h1Structure = mtf?.h1Structure ?? detectMarketStructure(input.h1Candles);
-  let direction: SignalDirection | null = null;
+  // ---- 1. H1 BIAS (never blocks — neutral falls back to last-candle direction) ----
+  let h1Trend = "neutral";
+  if (input.h1Candles && input.h1Candles.length >= 20) {
+    const h1Structure = mtf?.h1Structure ?? detectMarketStructure(input.h1Candles);
+    h1Trend = String(h1Structure.trend ?? "neutral");
+  }
+  const h1Structure = input.h1Candles && input.h1Candles.length >= 20
+    ? (mtf?.h1Structure ?? detectMarketStructure(input.h1Candles))
+    : { trend: "neutral" };
 
-  if (h1Structure.trend === "bullish") direction = "long";
-  else if (h1Structure.trend === "bearish") direction = "short";
+  let direction: SignalDirection =
+    h1Trend === "bearish"
+      ? "short"
+      : h1Trend === "bullish"
+        ? "long"
+        : lastCandle.close >= lastCandle.open
+          ? "long"
+          : "short";
 
-  if (!direction) {
-    return { setup: null, reason: "H1 structure is neutral — no clear HTF bias.", notes: [] };
+  const targetZoneType: "demand" | "supply" =
+    direction === "long" ? "demand" : "supply";
+
+  // ---- 2. M15 CONFIRMATION (informational only) ----
+  let m15Trend = "unknown";
+  if (mtf?.m15Structure?.trend) {
+    m15Trend = String(mtf.m15Structure.trend);
+  } else if (input.m15Candles && input.m15Candles.length >= 20) {
+    m15Trend = String(detectMarketStructure(input.m15Candles).trend ?? "neutral");
+  }
+  const m15Aligned =
+    (direction === "long" && m15Trend === "bullish") ||
+    (direction === "short" && m15Trend === "bearish");
+
+  // ---- 3. ZONE SELECTION with cascade ----
+  const m5Zones = input.overlays?.sdZones ?? [];
+  const m15Zones = mtf?.m15Zones ?? input.m15Overlays?.sdZones ?? [];
+
+  const pickClosest = (zones: SupplyDemandZone[]) =>
+    [...zones].sort(
+      (a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top),
+    )[0];
+
+  let chosenZone: SupplyDemandZone | null = null;
+  let zoneSource: "5m" | "15m" | "synthetic" = "5m";
+  let biasOverride = false;
+
+  const m5Match = m5Zones.filter((z) => z.type === targetZoneType);
+  const m15Match = m15Zones.filter((z) => z.type === targetZoneType);
+
+  if (m5Match.length > 0) {
+    chosenZone = pickClosest(m5Match);
+    zoneSource = "5m";
+  } else if (m15Match.length > 0) {
+    chosenZone = pickClosest(m15Match);
+    zoneSource = "15m";
+  } else if (m5Zones.length > 0) {
+    // Zone override: pick the closest fresh M5 zone of ANY type
+    chosenZone = pickClosest(m5Zones);
+    zoneSource = "5m";
+    biasOverride = true;
+  } else if (m15Zones.length > 0) {
+    chosenZone = pickClosest(m15Zones);
+    zoneSource = "15m";
+    biasOverride = true;
   }
 
-  // 2. FRESH SUPPLY/DEMAND ZONE ON M5
-  // computeOverlays() -> detectZones() already strips out broken/mitigated zones.
-  const zones = input.overlays.sdZones ?? [];
-  const targetZoneType = direction === "long" ? "demand" : "supply";
-  const validZones = zones.filter((z) => z.type === targetZoneType);
-
-  if (validZones.length === 0) {
-    return { setup: null, reason: `No fresh M5 ${targetZoneType} zone available.`, notes: [] };
+  // Recompute direction if we overrode bias with a zone of the opposite type
+  if (chosenZone) {
+    const zoneDir: SignalDirection = chosenZone.type === "demand" ? "long" : "short";
+    if (zoneDir !== direction) {
+      direction = zoneDir;
+      biasOverride = true;
+    }
   }
 
-  // Pick the zone closest to current price (fresh, relevant)
-  const zone = [...validZones].sort(
-    (a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top),
-  )[0];
+  // ---- 4. ENTRY at proximal edge; if zone is past price, nudge entry so it's reachable ----
+  let entry: number;
+  if (chosenZone) {
+    const edge = direction === "long" ? chosenZone.top : chosenZone.bottom;
+    const reachable =
+      (direction === "long" && edge < currentPrice) ||
+      (direction === "short" && edge > currentPrice);
+    entry = reachable
+      ? edge
+      : direction === "long"
+        ? Math.min(edge, currentPrice - atr * 0.25)
+        : Math.max(edge, currentPrice + atr * 0.25);
+  } else {
+    // ---- SYNTHETIC ZONE FALLBACK (never fails) ----
+    entry =
+      direction === "long"
+        ? currentPrice - atr * 1.0
+        : currentPrice + atr * 1.0;
+    chosenZone = syntheticZone(direction, entry, atr, lastCandle);
+    zoneSource = "synthetic";
+    biasOverride = true;
+  }
 
-  // Entry at the proximal edge of the zone: top of demand, bottom of supply
-  let entry = direction === "long" ? zone.top : zone.bottom;
+  // ---- 5. SL behind H1 swing (liquidity) + 0.5 ATR; fallback to 1.5 ATR ----
+  let stopLoss: number;
+  const h1Swings =
+    input.h1Candles && input.h1Candles.length >= 20
+      ? detectSwingPoints(input.h1Candles, 2)
+      : [];
 
-  // 3. STOP LOSS BEHIND H1 LIQUIDITY (recent H1 swing)
-  const h1Swings = detectSwingPoints(input.h1Candles, 2);
   const recentH1Swing =
     direction === "long"
       ? h1Swings
@@ -128,21 +228,24 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           .filter((s) => s.kind === "high" && s.price > entry)
           .sort((a, b) => b.index - a.index)[0];
 
-  if (!recentH1Swing) {
-    return { setup: null, reason: "No valid H1 liquidity swing to anchor SL.", notes: [] };
+  if (recentH1Swing) {
+    const buffer = atr * 0.5;
+    stopLoss =
+      direction === "long"
+        ? recentH1Swing.price - buffer
+        : recentH1Swing.price + buffer;
+  } else {
+    stopLoss =
+      direction === "long" ? entry - atr * 1.5 : entry + atr * 1.5;
   }
 
-  const slBuffer = atr * 0.5;
-  let stopLoss =
-    direction === "long" ? recentH1Swing.price - slBuffer : recentH1Swing.price + slBuffer;
-
-  // Never tighter than 1 ATR from entry
+  // Min risk 1 ATR
   const minDistance = atr * 1.0;
   if (Math.abs(entry - stopLoss) < minDistance) {
     stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
   }
 
-  // 4. SINGLE TAKE PROFIT AT OPPOSITE H1 LIQUIDITY
+  // ---- 6. TP at opposite H1 liquidity (or 1.5R), min 1:1.5 RR ----
   const recentH1Target =
     direction === "long"
       ? h1Swings
@@ -152,14 +255,10 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           .filter((s) => s.kind === "low" && s.price < entry)
           .sort((a, b) => b.index - a.index)[0];
 
-  if (!recentH1Target) {
-    return { setup: null, reason: "No H1 liquidity target available for TP.", notes: [] };
-  }
-
-  let takeProfit1 = recentH1Target.price;
-
-  // Enforce minimum 1:1.5 RR
   const risk = Math.abs(entry - stopLoss);
+  let takeProfit1 = recentH1Target?.price ??
+    (direction === "long" ? entry + risk * 1.5 : entry - risk * 1.5);
+
   const minReward = risk * 1.5;
   if (direction === "long" && takeProfit1 - entry < minReward) {
     takeProfit1 = entry + minReward;
@@ -167,23 +266,19 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     takeProfit1 = entry - minReward;
   }
 
-  // 5. LIMIT ORDER MUST STILL BE REACHABLE
-  if (direction === "long" && entry >= currentPrice) {
-    return { setup: null, reason: "Price already above demand entry — limit missed.", notes: [] };
-  }
-  if (direction === "short" && entry <= currentPrice) {
-    return { setup: null, reason: "Price already below supply entry — limit missed.", notes: [] };
-  }
-
   const riskPips = Math.round(risk / pipSize(pair));
   const rewardPips = Math.round(Math.abs(entry - takeProfit1) / pipSize(pair));
   const rr = `1:${(rewardPips / (riskPips || 1)).toFixed(1)}`;
+
+  const biasAligned = !biasOverride && m15Aligned;
+  const confidence: "HIGH" | "MEDIUM" = biasAligned ? "HIGH" : "MEDIUM";
+  const score = confidence === "HIGH" ? 100 : 75;
 
   return {
     setup: {
       pair,
       timeframe: input.timeframe,
-      timestamp: candles[candles.length - 1].time,
+      timestamp: lastCandle.time,
       direction,
       orderType: "limit",
       signalLabel: direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
@@ -193,26 +288,29 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       riskPips,
       rewardPips,
       riskReward: rr,
-      confidence: "HIGH",
-      score: 100,
+      confidence,
+      score,
       notes: [
-        `HTF bias: H1 ${direction.toUpperCase()}`,
-        `M5 ${targetZoneType.toUpperCase()} zone: ${roundTo(pair, zone.bottom)} – ${roundTo(pair, zone.top)}`,
-        `Entry: ${roundTo(pair, entry)} (limit at zone edge)`,
-        `SL: ${roundTo(pair, stopLoss)} (behind H1 liquidity + 0.5 ATR)`,
-        `TP: ${roundTo(pair, takeProfit1)} (opposite H1 liquidity)`,
+        `H1 bias: ${h1Trend.toUpperCase()}${biasOverride ? " (overridden)" : ""}`,
+        `M15: ${m15Trend.toUpperCase()}${m15Aligned ? " (aligned)" : ""}`,
+        `Zone (${zoneSource.toUpperCase()}): ${targetZoneType.toUpperCase()} ${roundTo(pair, chosenZone!.bottom)} – ${roundTo(pair, chosenZone!.top)}`,
+        `Entry: ${roundTo(pair, entry)} (limit)`,
+        `SL: ${roundTo(pair, stopLoss)} (${recentH1Swing ? "H1 swing + 0.5 ATR" : "1.5 ATR fallback"})`,
+        `TP: ${roundTo(pair, takeProfit1)} (${recentH1Target ? "H1 liquidity" : "1.5R"})`,
       ],
-      zone,
+      zone: chosenZone,
       institutional: {
         analysisTimeframe: "1H",
-        setupTimeframe: "5m",
+        setupTimeframe: zoneSource,
         entryTimeframe: "5m",
-        slSource: "h1-swing",
-        tpSources: ["liquidity"],
-        directionSource: "H1",
+        slSource: recentH1Swing ? "h1-swing" : "atr",
+        tpSources: [recentH1Target ? "liquidity" : "ratio"],
+        directionSource: biasOverride ? "zone" : "H1",
+        m15Aligned,
+        biasOverride,
       },
     },
-    reason: `Pure S&D: H1 ${direction} bias, fresh M5 ${targetZoneType} zone.`,
+    reason: `Signal: ${direction.toUpperCase()} (${zoneSource} zone${biasOverride ? ", bias override" : ""}, ${confidence}).`,
     notes: [],
   };
 }
