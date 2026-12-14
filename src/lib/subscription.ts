@@ -3,7 +3,6 @@ import User from "@/lib/models/user";
 
 export type Tier = "free" | "vip" | "vvip";
 
-// ---- Subscription plans (used by /api/payment) ----
 export interface SubscriptionPlan {
   id: "vip" | "vvip";
   name: string;
@@ -17,7 +16,6 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
   { id: "vvip", name: "VVIP", tier: "vvip", priceUGX: 250000, durationDays: 30 },
 ];
 
-// ---- Server-side tier resolution (reads DB, never trusts the session) ----
 export async function resolveTierFromDb(userId: string): Promise<Tier> {
   if (!userId) return "free";
   try {
@@ -33,7 +31,6 @@ export async function resolveTierFromDb(userId: string): Promise<Tier> {
   }
 }
 
-// ---- Synchronous fallback (kept for compatibility; DO NOT rely on it for security) ----
 export function resolveTier(session: any): Tier {
   const tier = session?.tier ?? session?.user?.tier;
   if (tier === "vip" || tier === "vvip") return tier;
@@ -46,10 +43,9 @@ export function tierRank(tier: Tier): number {
   return 1;
 }
 
-// ---- Signal gating ----
-// free: entry + SL only, TPs removed, risk mgmt removed
-// vip : entry + SL + TP1 + TP2, risk mgmt removed
-// vvip: entry + SL + TP1..TP4, full risk management
+// free -> entry + SL only
+// vip  -> entry + SL + TP1 + TP2
+// vvip -> entry + SL + TP1..TP4 + risk management (if present)
 export function gateSignal(payload: any, tier: Tier): any {
   if (!payload?.signal) return payload;
 

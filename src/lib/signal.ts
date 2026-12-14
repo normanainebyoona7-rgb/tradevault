@@ -79,12 +79,6 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-// --- PURE SUPPLY & DEMAND ENGINE with MTF zone fallback ---
-// Priority: M5 zones -> M15 -> H1 -> H4.
-// H1 aligned => HIGH confidence. H1 neutral/opposing => MEDIUM (zone override).
-// Fallback TF zone => MEDIUM confidence.
-// Entry at zone edge, SL behind H1 swing + 0.5 ATR, TP1 opposite H1 liquidity, TP2-4 R-multiples.
-
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { candles, currentPrice, pair, mtf } = input;
 
@@ -102,13 +96,11 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const preferredType: "demand" | "supply" | null =
     h1Trend === "bullish" ? "demand" : h1Trend === "bearish" ? "supply" : null;
 
-  // Build zone sources: prefer explicit list, else fall back to M5 overlays only
   const sources: ZoneSource[] =
     mtf?.zoneSources && mtf.zoneSources.length > 0
       ? mtf.zoneSources
       : [{ tf: input.timeframe, zones: input.overlays.sdZones ?? [] }];
 
-  // Pick the first TF (in priority order) that has any reachable zone.
   let chosenZone: SupplyDemandZone | null = null;
   let chosenTf: AnalysisTimeframe = input.timeframe;
   let entry = 0;
@@ -142,9 +134,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   }
 
   if (!chosenZone || !direction) {
-    const counts = sources
-      .map((s) => `${s.tf}=${(s.zones || []).length}`)
-      .join(", ");
+    const counts = sources.map((s) => `${s.tf}=${(s.zones || []).length}`).join(", ");
     return {
       setup: null,
       reason: `No reachable S&D zone across timeframes (${counts}) at price ${roundTo(pair, currentPrice)}.`,
@@ -152,7 +142,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     };
   }
 
-  // SL behind recent H1 swing (liquidity)
   const h1Swings = detectSwingPoints(input.h1Candles, 2);
   const recentH1Swing =
     direction === "long"
@@ -176,7 +165,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
   }
 
-  // TP1 at opposite H1 liquidity (or min 1.5R), TP2-4 at R-multiples
   const recentH1Target =
     direction === "long"
       ? h1Swings
@@ -222,8 +210,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     (direction === "long" && h1Trend === "bullish") ||
     (direction === "short" && h1Trend === "bearish");
   const fromM5 = chosenTf === "5m";
-  const confidence: "HIGH" | "MEDIUM" =
-    fromM5 && biasAligned ? "HIGH" : "MEDIUM";
+  const confidence: "HIGH" | "MEDIUM" = fromM5 && biasAligned ? "HIGH" : "MEDIUM";
   const score = confidence === "HIGH" ? 100 : 75;
 
   const signalLabel: SignalLabel = direction === "long" ? "BUY LIMIT" : "SELL LIMIT";

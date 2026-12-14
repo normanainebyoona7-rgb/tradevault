@@ -49,7 +49,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
-    // Fetch all timeframes in parallel: M5 is entry TF, M15/H1/H4 for zone fallbacks
     const [h1Data, m5Data, m15Data, h4Data] = await Promise.all([
       getCandlesWithSource(pair, "1H", 200),
       getCandlesWithSource(pair, timeframe, 300),
@@ -72,7 +71,6 @@ export async function POST(request: Request) {
     const h1Structure = detectMarketStructure(h1Candles);
     const m5Overlays = computeOverlays(pair, m5Candles);
 
-    // Build zone sources in fallback priority order
     const zoneSources: ZoneSource[] = [
       { tf: "5m", zones: (m5Overlays as any).sdZones ?? [] },
       {
@@ -101,7 +99,7 @@ export async function POST(request: Request) {
     console.log(
       `[analyze-chart] ${pair} ${timeframe} · M5=${m5Candles.length} · zones: ` +
         zoneSources.map((s) => `${s.tf}=${s.zones.length}`).join(" · ") +
-        ` · H1=${h1Structure.trend}`,
+        ` · H1=${h1Structure.trend} · tier=${userTier}`,
     );
 
     const mtf: MTFContext = {
