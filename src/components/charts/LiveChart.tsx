@@ -24,11 +24,6 @@ import {
   TrendingUp,
   X,
   BarChart2,
-  PenTool,
-  GitCommit,
-  Minus,
-  Eye,
-  EyeOff
 } from "lucide-react";
 import { PAIR_GROUPS, formatPrice } from "@/lib/pairs";
 import { computeOverlays, type Overlays } from "@/lib/overlays";
@@ -235,6 +230,30 @@ export function LiveChart({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showRsi, setShowRsi] = useState(true);
 
+  // 🚨 Force Landscape Mode on Mobile when Fullscreen
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    
+    const handleOrientationChange = async () => {
+      try {
+        if (isFullscreen) {
+          if (screen.orientation && (screen.orientation as any).lock) {
+            await (screen.orientation as any).lock("landscape");
+          }
+        } else {
+          if (screen.orientation && (screen.orientation as any).unlock) {
+            (screen.orientation as any).unlock();
+          }
+        }
+      } catch (err) {
+        // Ignore errors on iOS Safari or unsupported browsers
+        console.log("Orientation lock not supported on this device.");
+      }
+    };
+
+    handleOrientationChange();
+  }, [isFullscreen]);
+
   const feedFresh =
     online && networkOnline && tickStatus === "live" && lastTickAt != null &&
     Date.now() - lastTickAt.getTime() < 20_000;
@@ -351,7 +370,6 @@ export function LiveChart({
       const tpColor = "#2563eb";
       const fibColor = "#8b5cf6";
 
-      // 1. Shaded AI Zone
       let startTime = Number(setup.zone.formedAt);
       if (startTime < candles[0].time) {
         startTime = candles[Math.max(0, candles.length - 15)].time;
@@ -388,7 +406,6 @@ export function LiveChart({
         zone.appendChild(tag);
       }
 
-      // 2. Trade Lines
       const drawLine = (price: number | null | undefined, label: string, color: string, dashed = true, width = 1) => {
         if (price == null || !Number.isFinite(price)) return;
         const y = series.priceToCoordinate(price);
