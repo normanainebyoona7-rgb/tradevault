@@ -202,7 +202,7 @@ export function LiveChart({
     if (overlayRef.current) overlayRef.current.innerHTML = "";
   }, [clearPriceLines]);
 
-  // Draw ONLY S&D zones + setup boxes/lines/arrows
+  // --- DRAW ONLY S&D ZONES + ACTIVE SETUP ---
   const drawBoxes = useCallback(() => {
     const host = overlayRef.current;
     if (!host) return;
@@ -250,20 +250,20 @@ export function LiveChart({
       box.style.top = `${Math.min(yTop, yBottom)}px`;
       box.style.height = `${height}px`;
       box.style.background = opts.fill;
-      box.style.border = `1px ${opts.dashed ? "dashed" : "solid"} ${opts.border}`;
+      box.style.border = `1.5px ${opts.dashed ? "dashed" : "solid"} ${opts.border}`;
       box.style.borderRadius = "2px";
       box.style.pointerEvents = "none";
       box.style.overflow = "hidden";
       host.appendChild(box);
 
-      if (height >= 14) {
+      if (height >= 12) {
         const label = document.createElement("span");
         label.textContent = opts.label;
         label.style.position = "absolute";
         label.style.left = "5px";
         label.style.top = "1px";
         label.style.fontSize = "9px";
-        label.style.fontWeight = "700";
+        label.style.fontWeight = "800";
         label.style.letterSpacing = "0.06em";
         label.style.color = opts.labelColor;
         label.style.textShadow = theme.dark
@@ -274,20 +274,44 @@ export function LiveChart({
       }
     };
 
-    // 1. All detected S&D zones (demand = green, supply = red)
+    const resolveStartTime = (formedAt: number, fallbackIndex: number) => {
+      // Normalize to Unix seconds
+      if (formedAt > 1_000_000_000_000) return Math.floor(formedAt / 1000);
+      if (formedAt > 1_000_000_000) return formedAt;
+      const idx = Math.min(Math.max(Math.floor(fallbackIndex), 0), candles.length - 1);
+      return candles[idx]?.time ?? candles[candles.length - 1].time;
+    };
+
+    // 1. All detected S&D zones from overlays (Green = Demand, Red = Supply)
     if (ov) {
       for (const zone of ov.sdZones) {
         const demand = zone.type === "demand";
-        addBox(zone.formedAt, zone.top, zone.bottom, {
-          fill: demand ? "rgba(16,185,129,0.10)" : "rgba(244,63,94,0.10)",
-          border: demand ? "rgba(16,185,129,0.75)" : "rgba(244,63,94,0.75)",
+        const startTime = resolveStartTime(Number(zone.formedAt), zone.index);
+
+        addBox(startTime, zone.top, zone.bottom, {
+          fill: demand ? "rgba(16,185,129,0.22)" : "rgba(244,63,94,0.22)",
+          border: demand ? "rgba(16,185,129,0.95)" : "rgba(244,63,94,0.95)",
           label: demand ? "DEMAND" : "SUPPLY",
           labelColor: demand ? "#059669" : "#e11d48",
         });
       }
     }
 
-    // 2. Active analyzed setup: entry / SL / TP lines + arrow
+    // 2. Active analyzed setup zone (highlighted)
+    for (const setup of activeSetupRef.current) {
+      if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
+      const isLong = setup.direction === "long";
+      const startTime = resolveStartTime(Number(setup.zone.formedAt), candles.length - 20);
+
+      addBox(startTime, setup.zone.top, setup.zone.bottom, {
+        fill: isLong ? "rgba(16,185,129,0.32)" : "rgba(244,63,94,0.32)",
+        border: isLong ? "rgba(5,150,105,1)" : "rgba(225,29,72,1)",
+        label: isLong ? "DEMAND ZONE" : "SUPPLY ZONE",
+        labelColor: isLong ? "#059669" : "#e11d48",
+      });
+    }
+
+    // 3. Entry / SL / TP lines + arrow for active setups
     for (const setup of activeSetupRef.current) {
       if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
@@ -341,7 +365,7 @@ export function LiveChart({
       drawLine(setup.stopLossPrice, "SL", slColor, true);
       drawLine(setup.takeProfit1Price, "TP", tpColor, true);
 
-      // Arrow at last candle
+      // Arrow at the last candle
       const lastCandle = candles[candles.length - 1];
       const arrowX = timeScale.timeToCoordinate(lastCandle.time as UTCTimestamp);
       const arrowY = series.priceToCoordinate(setup.entryPrice);
