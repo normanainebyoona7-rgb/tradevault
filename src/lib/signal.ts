@@ -41,6 +41,9 @@ export interface InstitutionalMetadata {
   slSource: "liquidity" | "orderblock" | "fvg" | "atr";
   tpSources: ("liquidity" | "fvg" | "orderblock" | "ratio" | "fibonacci")[];
   entrySource: string; directionSource: "H1" | "D1" | "M5-last";
+  trendlineData?: any | null;
+  horizontalData?: number | null;
+  zigzagData?: any | null;
   gates: {
     institutionalOrderBlock: boolean; displacement: boolean; fvgOverlap: boolean; fvgRetest: boolean;
     liquiditySweep: boolean; freshUnmitigated: boolean; structureAligned: boolean; premiumDiscount: boolean;
@@ -132,38 +135,46 @@ function getKillzone(): { active: boolean; name: string } {
   return { active: false, name: "Outside Killzone" };
 }
 
-// 🚨 NEW: Trendline & Horizontal Line Detection
-function detectTrendLines(candles: Candle[]): { trendline: number | null; horizontal: number | null } {
+// 🚨 NEW: ZigZag & Trendline Detection
+function detectZigZag(candles: Candle[], deviation: number = 0.05) {
   const swings = detectSwingPoints(candles, 3);
-  const highs = swings.filter(s => s.kind === "high").slice(-3);
-  const lows = swings.filter(s => s.kind === "low").slice(-3);
+  if (swings.length < 2) return { points: [], trendlineValue: null, trendlineData: null, horizontalValue: null };
 
-  let trendline = null;
-  let horizontal = null;
+  const points = swings.map(s => ({ index: s.index, price: s.price, kind: s.kind }));
+  
+  let trendlineValue = null;
+  let trendlineData = null;
+  let horizontalValue = null;
 
-  // Horizontal line: Most recent significant swing high/low
+  const highs = points.filter(p => p.kind === "high");
+  const lows = points.filter(p => p.kind === "low");
+
+  // Horizontal level (most recent swing)
   const recentHigh = highs.at(-1);
   const recentLow = lows.at(-1);
   if (recentHigh && recentLow) {
-    // Choose the one closer to current price
     const mid = candles[candles.length - 1].close;
-    horizontal = Math.abs(mid - recentHigh.price) < Math.abs(mid - recentLow.price) 
+    horizontalValue = Math.abs(mid - recentHigh.price) < Math.abs(mid - recentLow.price) 
       ? recentHigh.price 
       : recentLow.price;
   }
 
-  // Trendline: Project the slope of the last 2 swing lows (for uptrend) or highs (for downtrend)
+  // Trendline (last 2 lows or highs)
   if (lows.length >= 2) {
     const [l1, l2] = lows.slice(-2);
     const slope = (l2.price - l1.price) / (l2.index - l1.index);
-    trendline = l2.price + slope * (candles.length - 1 - l2.index);
+    const currentPrice = l2.price + slope * (candles.length - 1 - l2.index);
+    trendlineValue = currentPrice;
+    trendlineData = { startIndex: l1.index, startPrice: l1.price, endIndex: candles.length - 1, endPrice: currentPrice };
   } else if (highs.length >= 2) {
     const [h1, h2] = highs.slice(-2);
     const slope = (h2.price - h1.price) / (h2.index - h1.index);
-    trendline = h2.price + slope * (candles.length - 1 - h2.index);
+    const currentPrice = h2.price + slope * (candles.length - 1 - h2.index);
+    trendlineValue = currentPrice;
+    trendlineData = { startIndex: h1.index, startPrice: h1.price, endIndex: candles.length - 1, endPrice: currentPrice };
   }
 
-  return { trendline, horizontal };
+  return { points, trendlineValue, trendlineData, horizontalValue };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -179,7 +190,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const kz = getKillzone();
   const adx = calcADX(h1Candles, 14);
 
-  // 1. FIXED REGIME RANGE (Prevents zone from moving)
   const rangeHigh = Math.max(...h1Candles.map(c => c.high));
   const rangeLow = Math.min(...h1Candles.map(c => c.low));
   const equilibrium = (rangeHigh + rangeLow) / 2;
@@ -223,12 +233,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     isFallback = true;
   }
 
-  // 2. TRENDLINE & HORIZONTAL CONFLUENCE
-  const { trendline, horizontal } = detectTrendLines(h1Candles);
-  const tlConfluence = (trendline && Math.abs(trendline - (activeZone.top + activeZone.bottom)/2) < h1Atr) ? 1 : 0;
-  const hlConfluence = (horizontal && Math.abs(horizontal - (activeZone.top + activeZone.bottom)/2) < h1Atr) ? 1 : 0;
+  // 🚨 GET ZIGZAG AND TRENDLINES
+  const { points: zigzagPoints, trendlineValue, trendlineData, horizontalValue } = detectZigZag(h1Candles);
 
-  // 3. ENTRY CALCULATION
   const zoneHeight = activeZone.top - activeZone.bottom;
   let finalEntry = direction === "long" 
     ? activeZone.top - (zoneHeight * 0.62)
@@ -264,15 +271,14 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     ? [finalEntry + range * 0.272, finalEntry + range * 0.618, finalEntry + range * 1.0, finalEntry + range * 1.618] 
     : [finalEntry - range * 0.272, finalEntry - range * 0.618, finalEntry - range * 1.0, finalEntry - range * 1.618];
 
-  // 4. SCORING (Including Confluence)
   let score = 0;
   if (h1Structure.trend !== "neutral") score += 2;
   if (!isFallback) score += 2;
   if (kz.active) score += 1;
   if (adx >= 20) score += 1;
   if (input.overlays.volumeProfile) score += 1;
-  if (tlConfluence) score += 1;
-  if (hlConfluence) score += 1;
+  if (trendlineValue && Math.abs(trendlineValue - finalEntry) < h1Atr) score += 1;
+  if (horizontalValue && Math.abs(horizontalValue - finalEntry) < h1Atr) score += 1;
 
   const isSniper = !isFallback && kz.active && adx >= 20;
 
@@ -306,7 +312,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       type: "institutional",
       direction: direction === "long" ? "bullish" : "bearish",
       probability: score * 10,
-      reason: isSniper ? "Professional Sniper (With Trendlines)" : "Fallback Entry",
+      reason: isSniper ? "Professional Sniper (ZigZag)" : "Fallback Entry",
     },
     confluences: {
       roundNumber: false, supertrendAligned: false, rsiAligned: false, smaAligned: false,
@@ -324,8 +330,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     notes: [
       `Direction: ${direction.toUpperCase()} (H1)`,
       `Source: ${isFallback ? "Fallback H1 Zone" : "Unmitigated H1 Zone"}`,
-      `Trendline: ${trendline ? trendline.toFixed(5) : "None"}`,
-      `Horizontal: ${horizontal ? horizontal.toFixed(5) : "None"}`,
+      `ZigZag Trendline: ${trendlineValue ? trendlineValue.toFixed(5) : "None"}`,
+      `Horizontal: ${horizontalValue ? horizontalValue.toFixed(5) : "None"}`,
       `Entry: ${finalEntry}`,
       `SL: ${slPrice} (1.5 ATR)`,
       `Score: ${score}/9 (${isSniper ? "Sniper" : "Fallback"})`,
@@ -347,6 +353,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       liquidityLevel: slPrice, atrBuffer: h1Atr, fib: null, fvgRetest: null,
       slSource: "orderblock", tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
       entrySource: "H1-Zone-OTE", directionSource: "H1",
+      trendlineData,
+      horizontalData: horizontalValue,
+      zigzagData: zigzagPoints,
       gates: { institutionalOrderBlock: true, displacement: true, fvgOverlap: false, fvgRetest: false, liquiditySweep: false, freshUnmitigated: !isFallback, structureAligned: true, premiumDiscount: true, volumeProfile: !!input.overlays.volumeProfile, pocAligned: false, selectedTfLiquidityStop: true, limitStillReachable: true },
     },
     priceVerification: input.verifiedPrice,

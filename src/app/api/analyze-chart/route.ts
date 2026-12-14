@@ -124,7 +124,7 @@ export async function POST(request: Request) {
         `TP2: ${primary.takeProfit2}\n` +
         `TP3: ${primary.takeProfit3}\n` +
         `TP4: ${primary.takeProfit4}\n` +
-        `Confluence Score: ${primary.score}/7`,
+        `Confluence Score: ${primary.score}/9`,
       mtf,
       signal: mapSignal(primary),
       signals: allSetups.map(mapSignal),

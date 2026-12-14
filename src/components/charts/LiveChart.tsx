@@ -24,6 +24,11 @@ import {
   TrendingUp,
   X,
   BarChart2,
+  PenTool,
+  GitCommit,
+  Minus,
+  Eye,
+  EyeOff
 } from "lucide-react";
 import { PAIR_GROUPS, formatPrice } from "@/lib/pairs";
 import { computeOverlays, type Overlays } from "@/lib/overlays";
@@ -41,10 +46,12 @@ export type ViewerRole = "admin" | "vvip" | "vip" | "free";
 
 interface LayerFlags {
   sd: boolean; ob: boolean; fvg: boolean; liq: boolean; ma: boolean; vp: boolean; levels: boolean; setup: boolean;
+  zigzag: boolean; trendline: boolean; horizontal: boolean;
 }
 
 const DEFAULT_LAYERS: LayerFlags = {
   sd: true, ob: true, fvg: true, liq: true, ma: true, vp: true, levels: true, setup: true,
+  zigzag: true, trendline: true, horizontal: true,
 };
 
 const LAYER_LABELS: { key: keyof LayerFlags; label: string }[] = [
@@ -56,6 +63,9 @@ const LAYER_LABELS: { key: keyof LayerFlags; label: string }[] = [
   { key: "vp", label: "Volume" },
   { key: "levels", label: "Levels" },
   { key: "setup", label: "AI setup" },
+  { key: "zigzag", label: "ZigZag" },
+  { key: "trendline", label: "Trendline" },
+  { key: "horizontal", label: "Horizontal" },
 ];
 
 function isDark(): boolean {
@@ -116,6 +126,9 @@ interface ChartSetup {
     atrBuffer?: number;
     liquidityLevel?: number;
     signalRole?: "primary-limit" | "paired-market";
+    zigzagData?: { index: number; price: number; kind: string }[] | null;
+    trendlineData?: { startIndex: number; startPrice: number; endIndex: number; endPrice: number } | null;
+    horizontalData?: number | null;
   } | null;
   notes?: string[];
 }
@@ -220,7 +233,7 @@ export function LiveChart({
   const activeSetupRef = useRef<ChartSetup[]>([]);
   
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [showRsi, setShowRsi] = useState(true); // 🚨 NEW: RSI Toggle
+  const [showRsi, setShowRsi] = useState(true);
 
   const feedFresh =
     online && networkOnline && tickStatus === "live" && lastTickAt != null &&
@@ -327,6 +340,7 @@ export function LiveChart({
     const timeScale = chart.timeScale();
     const chartWidth = timeScale.width();
     const theme = palette();
+    const ns = "http://www.w3.org/2000/svg";
 
     for (const setup of setups) {
       if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
@@ -337,6 +351,7 @@ export function LiveChart({
       const tpColor = "#2563eb";
       const fibColor = "#8b5cf6";
 
+      // 1. Shaded AI Zone
       let startTime = Number(setup.zone.formedAt);
       if (startTime < candles[0].time) {
         startTime = candles[Math.max(0, candles.length - 15)].time;
@@ -373,6 +388,7 @@ export function LiveChart({
         zone.appendChild(tag);
       }
 
+      // 2. Trade Lines
       const drawLine = (price: number | null | undefined, label: string, color: string, dashed = true, width = 1) => {
         if (price == null || !Number.isFinite(price)) return;
         const y = series.priceToCoordinate(price);
@@ -427,6 +443,66 @@ export function LiveChart({
         drawLine(ret618, "0.618 Fib", fibColor, true);
       }
 
+      // 3. ZigZag Lines (Amber)
+      if (setup.institutional?.zigzagData && Array.isArray(setup.institutional.zigzagData) && layersRef.current.zigzag) {
+        const zigzagPoints = setup.institutional.zigzagData;
+        const svg = fibSvgRef.current;
+        
+        if (svg) {
+          for (let i = 0; i < zigzagPoints.length - 1; i++) {
+            const p1 = zigzagPoints[i];
+            const p2 = zigzagPoints[i + 1];
+            
+            const x1 = timeScale.timeToCoordinate(candles[p1.index]?.time as UTCTimestamp);
+            const x2 = timeScale.timeToCoordinate(candles[p2.index]?.time as UTCTimestamp);
+            const y1 = series.priceToCoordinate(p1.price);
+            const y2 = series.priceToCoordinate(p2.price);
+
+            if (x1 != null && x2 != null && y1 != null && y2 != null) {
+              const line = document.createElementNS(ns, "line");
+              line.setAttribute("x1", String(x1));
+              line.setAttribute("y1", String(y1));
+              line.setAttribute("x2", String(x2));
+              line.setAttribute("y2", String(y2));
+              line.setAttribute("stroke", "#fbbf24");
+              line.setAttribute("stroke-width", "2");
+              svg.appendChild(line);
+            }
+          }
+        }
+      }
+
+      // 4. Trendline (Sky Blue)
+      if (setup.institutional?.trendlineData && layersRef.current.trendline) {
+        const { startIndex, startPrice, endIndex, endPrice } = setup.institutional.trendlineData;
+        const svg = fibSvgRef.current;
+        
+        if (svg) {
+          const x1 = timeScale.timeToCoordinate(candles[startIndex]?.time as UTCTimestamp);
+          const x2 = timeScale.timeToCoordinate(candles[endIndex]?.time as UTCTimestamp);
+          const y1 = series.priceToCoordinate(startPrice);
+          const y2 = series.priceToCoordinate(endPrice);
+
+          if (x1 != null && x2 != null && y1 != null && y2 != null) {
+            const line = document.createElementNS(ns, "line");
+            line.setAttribute("x1", String(x1));
+            line.setAttribute("y1", String(y1));
+            line.setAttribute("x2", String(x2));
+            line.setAttribute("y2", String(y2));
+            line.setAttribute("stroke", "#38bdf8");
+            line.setAttribute("stroke-width", "1.5");
+            line.setAttribute("stroke-dasharray", "5 5");
+            svg.appendChild(line);
+          }
+        }
+      }
+
+      // 5. Horizontal Line (Purple)
+      if (setup.institutional?.horizontalData && layersRef.current.horizontal) {
+        drawLine(setup.institutional.horizontalData, "Horizontal", "#a855f7", true);
+      }
+
+      // 6. Badge
       const badge = document.createElement("div");
       badge.textContent = isLong ? "▲ LONG" : "▼ SHORT";
       badge.style.position = "absolute";
@@ -1254,7 +1330,6 @@ export function LiveChart({
           Overlays
         </button>
 
-        {/* 🚨 NEW: RSI Toggle */}
         <button
           onClick={() => setShowRsi((v) => !v)}
           className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${showRsi ? "border-primary/30 bg-accent text-primary" : "border-border text-muted-foreground hover:text-foreground"}`}
@@ -1263,13 +1338,12 @@ export function LiveChart({
           RSI
         </button>
 
-        {/* FULLSCREEN BUTTON */}
         <button
           onClick={() => setIsFullscreen((v) => !v)}
           className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs font-semibold text-foreground hover:bg-accent"
         >
           {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-          {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+          {isFullscreen ? "Exit" : "Fullscreen"}
         </button>
 
         <div className="ml-auto flex items-center gap-3">
@@ -1308,7 +1382,6 @@ export function LiveChart({
         </div>
       )}
 
-      {/* ADJUSTED HEIGHT FOR FULLSCREEN & RSI TOGGLE */}
       <div className={`relative flex-1 ${isFullscreen ? "min-h-0" : ""}`}>
         <div ref={containerRef} className={`relative w-full ${isFullscreen ? "h-full" : "h-[380px] md:h-[480px]"}`} />
         <div ref={overlayRef} className="pointer-events-none absolute inset-0 z-10 overflow-hidden" />
