@@ -3,12 +3,7 @@ import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
 import { getCandlesWithSource } from "@/lib/data/candles";
 import { computeOverlays } from "@/lib/overlays";
-import {
-  buildInstitutionalSignal,
-  type MTFContext,
-  type AnalysisTimeframe,
-  type ZoneSource,
-} from "@/lib/signal";
+import { buildInstitutionalSignal, type MTFContext, type AnalysisTimeframe } from "@/lib/signal";
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
 import { detectMarketStructure } from "@/lib/market-structure";
@@ -49,17 +44,14 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
-    const [h1Data, m5Data, m15Data, h4Data] = await Promise.all([
+    // M5 entry + H1 bias/liquidity only
+    const [h1Data, m5Data] = await Promise.all([
       getCandlesWithSource(pair, "1H", 200),
       getCandlesWithSource(pair, timeframe, 300),
-      getCandlesWithSource(pair, "15m", 200),
-      getCandlesWithSource(pair, "4H", 120),
     ]);
 
     const h1Candles = (h1Data.candles ?? []).slice(-200);
     const m5Candles = (m5Data.candles ?? []).slice(-300);
-    const m15Candles = (m15Data.candles ?? []).slice(-200);
-    const h4Candles = (h4Data.candles ?? []).slice(-120);
 
     if (h1Candles.length < 50 || m5Candles.length < 50) {
       return NextResponse.json(
@@ -71,41 +63,14 @@ export async function POST(request: Request) {
     const h1Structure = detectMarketStructure(h1Candles);
     const m5Overlays = computeOverlays(pair, m5Candles);
 
-    const zoneSources: ZoneSource[] = [
-      { tf: "5m", zones: (m5Overlays as any).sdZones ?? [] },
-      {
-        tf: "15m",
-        zones:
-          m15Candles.length >= 50
-            ? ((computeOverlays(pair, m15Candles) as any).sdZones ?? [])
-            : [],
-      },
-      {
-        tf: "1H",
-        zones:
-          h1Candles.length >= 50
-            ? ((computeOverlays(pair, h1Candles) as any).sdZones ?? [])
-            : [],
-      },
-      {
-        tf: "4H",
-        zones:
-          h4Candles.length >= 50
-            ? ((computeOverlays(pair, h4Candles) as any).sdZones ?? [])
-            : [],
-      },
-    ];
-
+    const sdZones = (m5Overlays as any).sdZones ?? [];
     console.log(
-      `[analyze-chart] ${pair} ${timeframe} · M5=${m5Candles.length} · zones: ` +
-        zoneSources.map((s) => `${s.tf}=${s.zones.length}`).join(" · ") +
-        ` · H1=${h1Structure.trend} · tier=${userTier}`,
+      `[analyze-chart] ${pair} ${timeframe} · M5=${m5Candles.length} · zones=${sdZones.length} (${sdZones.map((z: any) => z.type).join(",")}) · H1=${h1Structure.trend} · tier=${userTier}`,
     );
 
     const mtf: MTFContext = {
       h1Structure,
-      h1Zones: zoneSources[0].zones,
-      zoneSources,
+      h1Zones: sdZones,
     };
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
