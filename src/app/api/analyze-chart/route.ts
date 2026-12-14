@@ -27,67 +27,75 @@ export async function POST(request: Request) {
     if (!body) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
 
     const pair = String(body.pair || "EUR/USD");
-    const timeframe = String(body.timeframe || "5m") as AnalysisTimeframe; // 🚨 Use user's timeframe
     const userTier = resolveTier(session as any);
     if (!PAIRS.includes(pair)) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
-    // 🚨 Fetch ONLY the selected timeframe
-    const data = await getCandlesWithSource(pair, timeframe, 300);
-    const candles = getClosedCandles(data.candles, timeframe);
+    // Fetch H1, M15, M5
+    const [h1Data, m15Data, m5Data] = await Promise.all([
+      getCandlesWithSource(pair, "1H", 200),
+      getCandlesWithSource(pair, "15m", 300),
+      getCandlesWithSource(pair, "5m", 300),
+    ]);
 
-    if (candles.length < 50) {
-      return NextResponse.json({ error: "Insufficient data for this timeframe" }, { status: 409 });
+    const h1Candles = getClosedCandles(h1Data.candles, "1H");
+    const m15Candles = getClosedCandles(m15Data.candles, "15m");
+    const m5Candles = getClosedCandles(m5Data.candles, "5m");
+
+    if (h1Candles.length < 50 || m15Candles.length < 50 || m5Candles.length < 100) {
+      return NextResponse.json({ error: "Insufficient data across timeframes" }, { status: 409 });
     }
 
-    const structure = detectMarketStructure(candles);
-    const overlays = computeOverlays(pair, candles);
+    const h1Structure = detectMarketStructure(h1Candles);
+    const h1Overlays = computeOverlays(pair, h1Candles);
+    const m15Overlays = computeOverlays(pair, m15Candles);
+    const m5Overlays = computeOverlays(pair, m5Candles);
 
     const mtf: MTFContext = {
       d1Trend: "neutral",
       h4Zone: null,
-      h1Liquidity: [],
-      h1Poc: null,
-      m5Structure: structure, // Keep type but pass current structure
-      m5Sweeps: detectLiquiditySweeps(candles),
-      m5Fvgs: (overlays as any).fvgs ?? [],
-      h1Structure: structure,
-      h1Zones: (overlays as any).sdZones ?? [],
+      h1Liquidity: (h1Overlays as any).liquidityZones ?? [],
+      h1Poc: (h1Overlays as any).volumeProfile?.poc ?? null,
+      m5Structure: (m5Overlays as any).structure ?? detectMarketStructure(m5Candles),
+      m5Sweeps: detectLiquiditySweeps(m5Candles),
+      m5Fvgs: (m5Overlays as any).fvgs ?? [],
+      h1Structure,
+      h1Zones: (h1Overlays as any).sdZones ?? [],
     };
 
-    const currentPrice = candles[candles.length - 1].close;
+    const currentPrice = m5Candles[m5Candles.length - 1].close;
     const verifiedPrice = await getVerifiedPrice(pair, {
       price: currentPrice,
-      source: data.source,
-      timeframe,
-      time: candles[candles.length - 1].time,
+      source: m5Data.source,
+      timeframe: "5m",
+      time: m5Candles[m5Candles.length - 1].time,
     });
 
     const result = buildInstitutionalSignal({
       pair,
-      timeframe,
-      candles,
-      overlays,
+      timeframe: "5m",
+      candles: m5Candles,
+      overlays: m5Overlays,
       verifiedPrice,
       currentPrice,
       mtf,
-      h1Candles: candles, // Fallback to current
-      h1Overlays: overlays,
+      h1Candles,
+      h1Overlays,
+      m15Candles,
+      m15Overlays,
     });
 
     if (!result.setup) {
       return NextResponse.json({
         status: "neutral",
-        message: result.reason || "No valid setup found.",
+        message: result.reason || "No valid setup.",
         mtf,
         signal: null,
       });
     }
 
     const primary = result.setup;
-    const allSetups = [primary];
-
     const mapSignal = (s: any) => ({
       direction: s.direction,
       orderType: s.orderType,
@@ -104,7 +112,6 @@ export async function POST(request: Request) {
       confidenceScore: s.score,
       notes: s.notes,
       institutional: s.institutional,
-      fvgSignal: s.fvgSignal,
       fibonacci: s.fibonacci,
       setupId: s.setupId,
       zone: s.zone,
@@ -113,25 +120,23 @@ export async function POST(request: Request) {
     const payload = {
       status: "signal",
       analysis:
-        `🎯 SNIPER SETUP (${timeframe})\n` +
+        `🎯 MTF SETUP\n` +
         `Order: ${primary.signalLabel} @ ${primary.entry}\n` +
         `SL: ${primary.stopLoss}\n` +
         `TP1: ${primary.takeProfit1}\n` +
         `TP2: ${primary.takeProfit2}\n` +
         `TP3: ${primary.takeProfit3}\n` +
-        `TP4: ${primary.takeProfit4}\n` +
-        `Score: ${primary.score}/9`,
+        `TP4: ${primary.takeProfit4}`,
       mtf,
       signal: mapSignal(primary),
-      signals: allSetups.map(mapSignal),
+      signals: [primary].map(mapSignal),
     };
 
     try {
       await AnalysisEvent.create({
         userEmail: String((session as any)?.email ?? "unknown"),
         userName: String((session as any)?.name ?? ""),
-        pair, 
-        timeframe,
+        pair, timeframe: "5m",
         direction: primary.direction,
         tierAtTime: userTier,
       });
@@ -140,13 +145,10 @@ export async function POST(request: Request) {
     const email = String((session as any)?.email ?? "");
     const sessionIsAdmin = (session as any)?.isAdmin === true || (email && isAdminEmail(email));
 
-    if (sessionIsAdmin) {
-      return NextResponse.json(payload);
-    }
-
+    if (sessionIsAdmin) return NextResponse.json(payload);
     return NextResponse.json(gateSignal(payload, userTier));
   } catch (error: any) {
-    console.error("MTF Analysis error:", error);
+    console.error("Analysis error:", error);
     return NextResponse.json({ error: "Analysis failed", message: error?.message ?? String(error) }, { status: 500 });
   }
 }
