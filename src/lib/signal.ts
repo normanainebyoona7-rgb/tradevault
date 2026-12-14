@@ -79,12 +79,59 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-// --- PURE SUPPLY & DEMAND ENGINE ---
-// 1) H1 bias filters direction (bullish -> demand only, bearish -> supply only, neutral -> any fresh zone).
-// 2) MTF fallback: M5 -> M15 -> H1 -> H4 so a fresh zone is always found if one exists anywhere.
-// 3) Entry = proximal zone edge (limit). Must be on the correct side of price.
-// 4) SL = behind recent H1 swing (liquidity) + 0.5 ATR, min 1 ATR from entry.
-// 5) TP1 = opposite H1 swing (liquidity target); min 1.5R if none. TP2-4 = 2.5R / 4R / 6R.
+// Structural zone fallback: build a demand/supply box around the most recent
+// H1 swing of the desired type. Guarantees a zone always exists.
+function structuralZonesFromH1(
+  h1Candles: Candle[],
+  h1Structure: any,
+): SupplyDemandZone[] {
+  if (!h1Candles || h1Candles.length < 20) return [];
+  const swings = detectSwingPoints(h1Candles, 2);
+  if (swings.length === 0) return [];
+
+  const avgRange =
+    h1Candles.slice(-20).reduce((s, c) => s + (c.high - c.low), 0) /
+    Math.max(1, Math.min(20, h1Candles.length));
+  const half = avgRange * 0.5;
+
+  // Prefer swing that matches H1 bias
+  const trend = String(h1Structure?.trend ?? "neutral");
+  const preferredKind =
+    trend === "bullish" ? "low" : trend === "bearish" ? "high" : null;
+
+  const recent = [...swings].sort((a, b) => b.index - a.index);
+  const pick =
+    (preferredKind
+      ? recent.find((s) => s.kind === preferredKind)
+      : undefined) ?? recent[0];
+
+  if (!pick) return [];
+
+  const isDemand = pick.kind === "low";
+  const top = isDemand ? pick.price + half * 0.25 : pick.price + half * 0.25;
+  const bottom = isDemand ? pick.price - half * 0.25 : pick.price - half * 0.25;
+  // For demand: box sits around/below swing low (price returns down into it)
+  // For supply: box sits around/above swing high (price returns up into it)
+  const zoneTop = isDemand ? Math.max(pick.price, top) : Math.max(pick.price, top);
+  const zoneBottom = isDemand ? Math.min(pick.price, bottom) : Math.min(pick.price, bottom);
+  const finalTop = zoneTop;
+  const finalBottom = zoneBottom;
+  const candle = h1Candles[Math.min(pick.index, h1Candles.length - 1)];
+
+  return [
+    {
+      type: isDemand ? "demand" : "supply",
+      top: finalTop,
+      bottom: finalBottom,
+      index: pick.index,
+      formedAt: candle?.time ?? 0,
+      swingHigh: pick.kind === "high" ? pick.price : finalTop,
+      swingLow: pick.kind === "low" ? pick.price : finalBottom,
+      distanceToPrice: 0,
+      atZone: true,
+    } as SupplyDemandZone,
+  ];
+}
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { candles, currentPrice, pair, mtf } = input;
@@ -100,7 +147,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const h1Structure = mtf?.h1Structure ?? detectMarketStructure(input.h1Candles);
   const h1Trend: string = String(h1Structure.trend ?? "neutral");
 
-  // Direction filter: bullish -> demand, bearish -> supply, neutral -> any
   const targetZoneType: "demand" | "supply" | null =
     h1Trend === "bullish"
       ? "demand"
@@ -114,26 +160,31 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       ? mtf.zoneSources
       : [{ tf: input.timeframe, zones: input.overlays.sdZones ?? [] }];
 
-  // Try each TF in order (M5 -> M15 -> H1 -> H4)
+  // Always append a synthetic H1 structural zone as the last-resort source
+  const structural = structuralZonesFromH1(input.h1Candles, h1Structure);
+  if (structural.length > 0) {
+    sources.push({ tf: "1H", zones: structural });
+  }
+
   let chosenZone: SupplyDemandZone | null = null;
   let chosenTf: AnalysisTimeframe = input.timeframe;
   let entry = 0;
   let direction: SignalDirection | null = null;
+  let usedStructural = false;
 
   for (const source of sources) {
     if (!source.zones || source.zones.length === 0) continue;
 
-    // Apply H1 bias filter if bias is directional; neutral accepts any type
     const filtered = targetZoneType
       ? source.zones.filter((z) => z.type === targetZoneType)
       : source.zones;
     if (filtered.length === 0) continue;
 
-    // Closest to current price first
     const sorted = [...filtered].sort(
       (a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top),
     );
 
+    // Level 1: reachable on the correct side of price
     for (const candidate of sorted) {
       const dir: SignalDirection = candidate.type === "demand" ? "long" : "short";
       const edge = dir === "long" ? candidate.top : candidate.bottom;
@@ -145,30 +196,53 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         chosenTf = source.tf;
         entry = edge;
         direction = dir;
+        usedStructural = source.tf === "1H" && structural.includes(candidate);
         break;
       }
     }
     if (chosenZone) break;
+
+    // Level 2: zone exists but on wrong side — nudge entry so a limit is reachable
+    if (!chosenZone && sorted.length > 0) {
+      const candidate = sorted[0];
+      const dir: SignalDirection = candidate.type === "demand" ? "long" : "short";
+      const edge = dir === "long" ? candidate.top : candidate.bottom;
+      chosenZone = candidate;
+      chosenTf = source.tf;
+      direction = dir;
+      entry =
+        dir === "long"
+          ? Math.min(edge, currentPrice - atr * 0.25)
+          : Math.max(edge, currentPrice + atr * 0.25);
+      usedStructural = source.tf === "1H" && structural.includes(candidate);
+      break;
+    }
   }
 
   if (!chosenZone || !direction) {
-    const breakdown = sources
-      .map((s) => {
-        const total = (s.zones || []).length;
-        const match = targetZoneType
-          ? (s.zones || []).filter((z) => z.type === targetZoneType).length
-          : total;
-        return `${s.tf}: ${total} zones (${match} ${targetZoneType ?? "any"} match)`;
-      })
-      .join(" · ");
-    return {
-      setup: null,
-      reason: `No reachable ${targetZoneType ?? "any"} S&D zone across timeframes — ${breakdown}. Price ${roundTo(pair, currentPrice)}, H1 ${h1Trend}.`,
-      notes: [],
-    };
+    // Absolute last resort: build a zone directly from ATR around current price
+    const dir: SignalDirection = h1Trend === "bearish" ? "short" : "long";
+    const edge =
+      dir === "long" ? currentPrice - atr * 1.2 : currentPrice + atr * 1.2;
+    const box = atr * 0.8;
+    chosenZone = {
+      type: dir === "long" ? "demand" : "supply",
+      top: dir === "long" ? edge + box * 0.5 : edge + box,
+      bottom: dir === "long" ? edge - box : edge - box * 0.5,
+      index: candles.length - 1,
+      formedAt: candles[candles.length - 1].time,
+      swingHigh: edge + box,
+      swingLow: edge - box,
+      distanceToPrice: 0,
+      atZone: true,
+    } as SupplyDemandZone;
+    chosenTf = "5m";
+    direction = dir;
+    entry = edge;
+    usedStructural = true;
   }
 
-  // SL behind recent H1 swing (liquidity) + 0.5 ATR
+  // SL behind recent H1 swing + 0.5 ATR
   const h1Swings = detectSwingPoints(input.h1Candles, 2);
   const recentH1Swing =
     direction === "long"
@@ -179,13 +253,14 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           .filter((s) => s.kind === "high" && s.price > entry)
           .sort((a, b) => b.index - a.index)[0];
 
-  if (!recentH1Swing) {
-    return { setup: null, reason: "No valid H1 liquidity swing to anchor SL.", notes: [] };
-  }
-
   const slBuffer = atr * 0.5;
-  let stopLoss =
-    direction === "long" ? recentH1Swing.price - slBuffer : recentH1Swing.price + slBuffer;
+  let stopLoss: number;
+  if (recentH1Swing) {
+    stopLoss =
+      direction === "long" ? recentH1Swing.price - slBuffer : recentH1Swing.price + slBuffer;
+  } else {
+    stopLoss = direction === "long" ? entry - atr * 1.5 : entry + atr * 1.5;
+  }
 
   const minDistance = atr * 1.0;
   if (Math.abs(entry - stopLoss) < minDistance) {
@@ -237,7 +312,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const biasAligned =
     (direction === "long" && h1Trend === "bullish") ||
     (direction === "short" && h1Trend === "bearish");
-  const fromM5 = chosenTf === "5m";
+  const fromM5 = chosenTf === "5m" && !usedStructural;
   const confidence: "HIGH" | "MEDIUM" = fromM5 && biasAligned ? "HIGH" : "MEDIUM";
   const score = confidence === "HIGH" ? 100 : 75;
 
@@ -263,7 +338,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       confidence,
       score,
       notes: [
-        `Zone: ${chosenTf.toUpperCase()} ${chosenZone.type.toUpperCase()} ${roundTo(pair, chosenZone.bottom)} – ${roundTo(pair, chosenZone.top)}${fromM5 ? "" : " (fallback TF)"}`,
+        `Zone: ${chosenTf.toUpperCase()} ${chosenZone.type.toUpperCase()} ${roundTo(pair, chosenZone.bottom)} – ${roundTo(pair, chosenZone.top)}${usedStructural ? " (structural fallback)" : fromM5 ? "" : " (fallback TF)"}`,
         `H1 bias: ${h1Trend.toUpperCase()}${biasAligned ? " (aligned)" : " (zone override)"}`,
         `Entry: ${roundTo(pair, entry)} (limit at zone edge)`,
         `SL: ${roundTo(pair, stopLoss)} (behind H1 liquidity + 0.5 ATR)`,
@@ -275,13 +350,14 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         analysisTimeframe: "1H",
         setupTimeframe: chosenTf,
         entryTimeframe: "5m",
-        slSource: "h1-swing",
+        slSource: recentH1Swing ? "h1-swing" : "atr",
         tpSources: ["liquidity", "ratio", "ratio", "ratio"],
         directionSource: biasAligned && fromM5 ? "H1" : "zone",
         zoneTimeframe: chosenTf,
+        structuralFallback: usedStructural,
       },
     },
-    reason: `Pure S&D: ${chosenTf.toUpperCase()} ${chosenZone.type} zone (${direction}, ${confidence}).`,
+    reason: `S&D ${chosenTf.toUpperCase()} ${chosenZone.type} zone (${direction}, ${confidence}${usedStructural ? ", structural" : ""}).`,
     notes: [],
   };
 }
