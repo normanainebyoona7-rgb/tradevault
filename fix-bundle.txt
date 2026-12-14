@@ -1,0 +1,384 @@
+﻿===== src/app/layout.tsx =====
+import type { Metadata } from "next";
+// import { Inter } from "next/font/google"; // Temporarily removed to fix build
+import "./globals.css";
+
+// const inter = Inter({ subsets: ["latin"] }); // Temporarily removed
+
+export const metadata: Metadata = {
+  title: "TradeVault",
+  description: "AI-powered trading signals",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html lang="en">
+      <body className="antialiased">
+        {children}
+      </body>
+    </html>
+  );
+}
+
+
+===== src/app/globals.css =====
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ==========================================================
+   TRADEVAULT DESIGN SYSTEM
+   Emerald primary Â· white surfaces Â· light + dark
+   ========================================================== */
+
+@layer base {
+  :root {
+    color-scheme: light;
+
+    --background: 150 25% 98%;
+    --foreground: 165 35% 9%;
+
+    --surface: 150 25% 98%;
+    --card: 0 0% 100%;
+    --card-foreground: 165 35% 9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 165 35% 9%;
+
+    --primary: 160 84% 30%;
+    --primary-hover: 162 88% 25%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 150 20% 96%;
+    --secondary-foreground: 165 30% 12%;
+
+    --muted: 150 18% 96%;
+    --muted-foreground: 160 9% 42%;
+
+    --accent: 152 76% 94%;
+    --accent-foreground: 162 88% 22%;
+
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 100%;
+
+    --success: 160 84% 39%;
+    --warning: 32 95% 44%;
+
+    --border: 150 12% 89%;
+    --input: 150 12% 86%;
+    --ring: 160 84% 30%;
+
+    --radius: 0.75rem;
+  }
+
+  .dark {
+    color-scheme: dark;
+
+    --background: 168 26% 5%;
+    --foreground: 150 20% 96%;
+
+    --surface: 168 26% 5%;
+    --card: 165 22% 8%;
+    --card-foreground: 150 20% 96%;
+    --popover: 165 22% 8%;
+    --popover-foreground: 150 20% 96%;
+
+    --primary: 158 74% 45%;
+    --primary-hover: 158 74% 52%;
+    --primary-foreground: 165 40% 6%;
+
+    --secondary: 165 20% 13%;
+    --secondary-foreground: 150 20% 94%;
+
+    --muted: 165 18% 12%;
+    --muted-foreground: 155 10% 62%;
+
+    --accent: 163 40% 14%;
+    --accent-foreground: 152 70% 72%;
+
+    --destructive: 0 65% 55%;
+    --destructive-foreground: 0 0% 100%;
+
+    --success: 158 74% 45%;
+    --warning: 38 92% 55%;
+
+    --border: 165 15% 16%;
+    --input: 165 15% 19%;
+    --ring: 158 74% 45%;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-background font-sans text-foreground antialiased;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    @apply font-heading tracking-tight;
+  }
+
+  ::selection {
+    background: hsl(var(--primary) / 0.18);
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: hsl(var(--muted-foreground) / 0.28);
+    border-radius: 999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--muted-foreground) / 0.45);
+  }
+}
+
+@layer components {
+  .text-gradient {
+    background-image: linear-gradient(100deg, #047857 0%, #059669 45%, #10b981 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    color: transparent;
+  }
+
+  .dark .text-gradient {
+    background-image: linear-gradient(100deg, #34d399 0%, #10b981 55%, #6ee7b7 100%);
+  }
+
+  .hover-lift {
+    transition:
+      transform 200ms ease,
+      box-shadow 200ms ease,
+      border-color 200ms ease;
+  }
+
+  .hover-lift:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 18px 40px -20px rgb(5 150 105 / 0.28);
+  }
+}
+
+@layer utilities {
+  .bg-grid-emerald {
+    background-image:
+      linear-gradient(to right, hsl(var(--primary) / 0.07) 1px, transparent 1px),
+      linear-gradient(to bottom, hsl(var(--primary) / 0.07) 1px, transparent 1px);
+    background-size: 44px 44px;
+  }
+}
+
+
+
+===== tailwind.config.js =====
+/** @type {import('tailwindcss').Config} */
+module.exports = {
+  content: [
+    "./src/app/**/*.{js,ts,jsx,tsx,mdx}",
+    "./src/components/**/*.{js,ts,jsx,tsx,mdx}",
+    "./src/lib/**/*.{js,ts,jsx,tsx,mdx}",
+    "./src/**/*.{js,ts,jsx,tsx,mdx}",
+  ],
+  darkMode: "class",
+  theme: {
+    extend: {
+      fontFamily: {
+        sans: ["var(--font-inter)", "ui-sans-serif", "system-ui", "sans-serif"],
+        heading: ["var(--font-inter)", "ui-sans-serif", "system-ui", "sans-serif"],
+      },
+      colors: {
+        border: "hsl(var(--border) / <alpha-value>)",
+        input: "hsl(var(--input) / <alpha-value>)",
+        ring: "hsl(var(--ring) / <alpha-value>)",
+        background: "hsl(var(--background) / <alpha-value>)",
+        foreground: "hsl(var(--foreground) / <alpha-value>)",
+        surface: "hsl(var(--surface) / <alpha-value>)",
+        primary: {
+          DEFAULT: "hsl(var(--primary) / <alpha-value>)",
+          foreground: "hsl(var(--primary-foreground) / <alpha-value>)",
+          hover: "hsl(var(--primary-hover) / <alpha-value>)",
+        },
+        secondary: {
+          DEFAULT: "hsl(var(--secondary) / <alpha-value>)",
+          foreground: "hsl(var(--secondary-foreground) / <alpha-value>)",
+        },
+        muted: {
+          DEFAULT: "hsl(var(--muted) / <alpha-value>)",
+          foreground: "hsl(var(--muted-foreground) / <alpha-value>)",
+        },
+        accent: {
+          DEFAULT: "hsl(var(--accent) / <alpha-value>)",
+          foreground: "hsl(var(--accent-foreground) / <alpha-value>)",
+        },
+        destructive: {
+          DEFAULT: "hsl(var(--destructive) / <alpha-value>)",
+          foreground: "hsl(var(--destructive-foreground) / <alpha-value>)",
+        },
+        card: {
+          DEFAULT: "hsl(var(--card) / <alpha-value>)",
+          foreground: "hsl(var(--card-foreground) / <alpha-value>)",
+        },
+        popover: {
+          DEFAULT: "hsl(var(--popover) / <alpha-value>)",
+          foreground: "hsl(var(--popover-foreground) / <alpha-value>)",
+        },
+        success: "hsl(var(--success) / <alpha-value>)",
+        warning: "hsl(var(--warning) / <alpha-value>)",
+      },
+      borderRadius: {
+        lg: "var(--radius)",
+        md: "calc(var(--radius) - 4px)",
+        sm: "calc(var(--radius) - 8px)",
+        xl: "calc(var(--radius) + 4px)",
+      },
+      boxShadow: {
+        card: "0 1px 2px 0 rgb(16 24 20 / 0.04), 0 1px 3px 0 rgb(16 24 20 / 0.06)",
+        "card-hover":
+          "0 18px 40px -20px rgb(5 150 105 / 0.28), 0 4px 12px -4px rgb(16 24 20 / 0.08)",
+        glow: "0 12px 32px -12px rgb(5 150 105 / 0.55)",
+      },
+      backgroundImage: {
+        "brand-gradient":
+          "linear-gradient(135deg, #047857 0%, #059669 48%, #10b981 100%)",
+        "brand-gradient-deep":
+          "linear-gradient(135deg, #022c22 0%, #064e3b 55%, #065f46 100%)",
+        "hero-radial":
+          "radial-gradient(75% 65% at 50% 0%, hsl(var(--primary) / 0.16), transparent 72%)",
+      },
+    },
+  },
+  plugins: [],
+};
+
+
+
+===== src/components/providers/theme-provider.tsx =====
+"use client";
+
+import { createContext, useContext, useEffect, useState, useCallback } from "react";
+
+type Theme = "light" | "dark";
+
+interface ThemeContextType {
+  theme: Theme;
+  toggleTheme: () => void;
+}
+
+const ThemeContext = createContext<ThemeContextType>({
+  theme: "light",
+  toggleTheme: () => {},
+});
+
+export function ThemeProvider({ children }: { children: React.ReactNode }) {
+  const [theme, setTheme] = useState<Theme>("light");
+
+  useEffect(() => {
+    const saved = localStorage.getItem("tradevault_theme");
+    if (saved === "dark" || saved === "light") {
+      setTheme(saved);
+    }
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next = prev === "light" ? "dark" : "light";
+      localStorage.setItem("tradevault_theme", next);
+      return next;
+    });
+  }, []);
+
+  return (
+    <ThemeContext.Provider value={{ theme, toggleTheme }}>
+      {children}
+    </ThemeContext.Provider>
+  );
+}
+
+export function useTheme() {
+  return useContext(ThemeContext);
+}
+
+
+
+===== src/components/layout/theme-toggle.tsx =====
+"use client";
+
+import { useTheme } from "@/components/providers/theme-provider";
+import { Moon, Sun } from "lucide-react";
+
+export function ThemeToggle() {
+  const { theme, toggleTheme } = useTheme();
+  const isDark = theme === "dark";
+
+  return (
+    <button
+      type="button"
+      onClick={toggleTheme}
+      aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+      title={isDark ? "Light mode" : "Dark mode"}
+      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+    >
+      {isDark ? <Sun className="h-[18px] w-[18px]" /> : <Moon className="h-[18px] w-[18px]" />}
+    </button>
+  );
+}
+
+
+
+===== src/app/(auth)/layout.tsx =====
+"use client";
+
+import { Header } from "@/components/layout/header";
+import { Sidebar } from "@/components/layout/sidebar";
+import { MobileNav } from "@/components/layout/mobile-nav";
+import { useState } from "react";
+
+export default function AuthLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  return (
+    <div className="min-h-screen bg-background text-foreground">
+      <Header onMenuClick={() => setSidebarOpen(true)} />
+      <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
+
+      <main className="min-h-screen pb-24 pt-16 md:pb-10 lg:pl-64">
+        <div className="w-full px-4 py-6 sm:px-6 lg:px-8">{children}</div>
+      </main>
+
+      <MobileNav />
+    </div>
+  );
+}
+

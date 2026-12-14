@@ -47,17 +47,13 @@ export function LiveChart() {
       symbol: symbol,
       interval: timeframe,
       theme: "dark",
-      style: "1",
+      style: "1", // Candlesticks
       toolbar_bg: "f1f3f6",
       save_image: "false",
       details: "true",
       hotlist: "true",
       calendar: "true",
-      studies: JSON.stringify([
-        "MASimple@tv-basicstudies",
-        "RSI@tv-basicstudies",
-        "MACD@tv-basicstudies",
-      ]),
+      // REMOVED STUDIES HERE
     });
     return `https://s.tradingview.com/widgetembed/?${params.toString()}`;
   }, [symbol, timeframe]);

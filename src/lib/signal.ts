@@ -1,20 +1,32 @@
 import type { Candle } from "@/lib/data/candles";
-import type { Overlays, VolumeProfile } from "@/lib/overlays";
+import type { Overlays } from "@/lib/overlays";
 import type { VerifiedPrice } from "@/lib/analysis";
 import { pipSize, priceDecimals } from "@/lib/pairs";
+import { detectMarketStructure, detectSwingPoints } from "@/lib/market-structure";
 import type { SupplyDemandZone } from "@/lib/zone-strategy";
 
 export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
-export type SignalLabel = "BUY LIMIT" | "SELL LIMIT" | "MARKET BUY" | "MARKET SELL";
-export type OrderType = "limit" | "market";
+export type SignalLabel = "BUY LIMIT" | "SELL LIMIT";
+export type OrderType = "limit";
 
 export interface TradingSignal {
-  pair: string; timeframe: AnalysisTimeframe; timestamp: number; direction: SignalDirection;
-  orderType: OrderType; signalLabel: SignalLabel; entry: number; stopLoss: number;
-  takeProfit1: number; takeProfit2: number; takeProfit3: number; takeProfit4: number;
-  riskPips: number; confidence: "HIGH" | "MEDIUM"; score: number; notes: string[];
-  zone: any; 
+  pair: string;
+  timeframe: AnalysisTimeframe;
+  timestamp: number;
+  direction: SignalDirection;
+  orderType: OrderType;
+  signalLabel: SignalLabel;
+  entry: number;
+  stopLoss: number;
+  takeProfit1: number;
+  riskPips: number;
+  rewardPips: number;
+  riskReward: string;
+  confidence: "HIGH" | "MEDIUM";
+  score: number;
+  notes: string[];
+  zone: SupplyDemandZone | null;
   institutional: any;
 }
 
@@ -24,172 +36,183 @@ export interface MTFContext {
 }
 
 export interface InstitutionalSignalInput {
-  pair: string; timeframe: AnalysisTimeframe; candles: Candle[]; overlays: Overlays;
-  currentPrice: number; mtf: MTFContext; verifiedPrice?: VerifiedPrice;
+  pair: string;
+  timeframe: AnalysisTimeframe;
+  candles: Candle[];
+  overlays: Overlays;
+  currentPrice: number;
+  mtf?: MTFContext;
+  verifiedPrice?: VerifiedPrice;
+  h1Candles?: Candle[];
 }
 
 export interface InstitutionalSignalResult {
-  setup: TradingSignal | null; reason: string; notes: string[];
+  setup: TradingSignal | null;
+  reason: string;
+  notes: string[];
 }
-
-// --- Helper Functions ---
 
 function calcATR(candles: Candle[], period = 14): number {
   if (candles.length < period + 1) return 0;
   const sample = candles.slice(-(period + 1));
   let total = 0;
   for (let i = 1; i < sample.length; i++) {
-    total += Math.max(sample[i].high - sample[i].low, Math.abs(sample[i].high - sample[i-1].close), Math.abs(sample[i].low - sample[i-1].close));
+    total += Math.max(
+      sample[i].high - sample[i].low,
+      Math.abs(sample[i].high - sample[i - 1].close),
+      Math.abs(sample[i].low - sample[i - 1].close),
+    );
   }
   return total / period;
-}
-
-function calcEMA(candles: Candle[], period: number): number[] {
-  const k = 2 / (period + 1);
-  const emaArray: number[] = [];
-  if (candles.length === 0) return [];
-  let sum = 0;
-  for (let i = 0; i < Math.min(period, candles.length); i++) sum += candles[i].close;
-  let ema = sum / Math.min(period, candles.length);
-  emaArray.push(ema);
-  for (let i = period; i < candles.length; i++) {
-    ema = (candles[i].close - ema) * k + ema;
-    emaArray.push(ema);
-  }
-  return emaArray;
-}
-
-function calcRSI(candles: Candle[], period = 14): number[] {
-  const rsiArray: number[] = [];
-  if (candles.length < period + 1) return [];
-  let gains = 0, losses = 0;
-  for (let i = 1; i <= period; i++) {
-    const diff = candles[i].close - candles[i-1].close;
-    if (diff >= 0) gains += diff; else losses -= diff;
-  }
-  let avgGain = gains / period;
-  let avgLoss = losses / period;
-  rsiArray.push(100 - (100 / (1 + (avgGain / (avgLoss || 0.0001)))));
-  for (let i = period + 1; i < candles.length; i++) {
-    const diff = candles[i].close - candles[i-1].close;
-    const gain = diff >= 0 ? diff : 0;
-    const loss = diff < 0 ? -diff : 0;
-    avgGain = (avgGain * (period - 1) + gain) / period;
-    avgLoss = (avgLoss * (period - 1) + loss) / period;
-    rsiArray.push(100 - (100 / (1 + (avgGain / (avgLoss || 0.0001)))));
-  }
-  return rsiArray;
 }
 
 function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-function getKillzone(): { active: boolean; name: string } {
-  const hour = new Date().getUTCHours();
-  if (hour >= 7 && hour < 10) return { active: true, name: "London Killzone" };
-  if (hour >= 12 && hour < 15) return { active: true, name: "NY AM Killzone" };
-  return { active: false, name: "Outside Killzone" };
-}
-
-// --- The Engine ---
+// --- PURE SUPPLY & DEMAND ENGINE ---
+// HTF bias: H1 structure (bullish -> longs only, bearish -> shorts only)
+// Entry: M5 fresh S&D zone (limit order on the correct side of price)
+// SL: behind H1 recent swing (liquidity) + ATR buffer
+// TP: opposite H1 swing (liquidity target), min 1:1.5 RR
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
-  const { candles, currentPrice, pair } = input;
-  if (candles.length < 50) return { setup: null, reason: "Not enough data.", notes: [] };
+  const { candles, currentPrice, pair, mtf } = input;
 
-  const kz = getKillzone();
-  if (!kz.active) return { setup: null, reason: `Outside Killzone (${kz.name}).`, notes: [] };
-
-  // 1. CALCULATE INDICATORS
-  const ema200 = calcEMA(candles, 200);
-  const currentEma200 = ema200[ema200.length - 1];
-  const rsi = calcRSI(candles, 14);
-  
-  if (rsi.length < 5 || !currentEma200) return { setup: null, reason: "Indicators not ready.", notes: [] };
-
-  const currentRsi = rsi[rsi.length - 1];
-  const prevRsi = rsi[rsi.length - 2];
-  const prevCandle = candles[candles.length - 2];
-  const currentCandle = candles[candles.length - 1];
-
-  // 2. DETERMINE DIRECTION (INDIBOT LOGIC)
-  const wasOversold = rsi.slice(-5, -1).some(v => v < 40);
-  const isBullishMomentum = currentRsi > 40 && currentRsi > prevRsi && currentCandle.close > currentCandle.open && currentCandle.close > prevCandle.high;
-  
-  const wasOverbought = rsi.slice(-5, -1).some(v => v > 60);
-  const isBearishMomentum = currentRsi < 60 && currentRsi < prevRsi && currentCandle.close < currentCandle.open && currentCandle.close < prevCandle.low;
-
-  const isBullishTrend = currentPrice > currentEma200;
-  const isBearishTrend = currentPrice < currentEma200;
-
-  let direction: SignalDirection | null = null;
-  if (isBullishTrend && wasOversold && isBullishMomentum) direction = "long";
-  else if (isBearishTrend && wasOverbought && isBearishMomentum) direction = "short";
-
-  const atr = calcATR(candles, 14);
-  let entry = currentPrice;
-  let stopLoss = 0;
-  let orderType: OrderType = "market";
-  let signalLabel: SignalLabel = direction === "long" ? "MARKET BUY" : "MARKET SELL";
-  let zoneData = null;
-  let score = 60;
-
-  if (direction) {
-    // Valid INDIBOT Setup Found -> Try to find Zone
-    const zones = input.overlays.sdZones ?? [];
-    const activeZone = zones
-      .filter(z => direction === "long" ? z.type === "demand" : z.type === "supply")
-      .sort((a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top))[0];
-
-    if (activeZone) {
-      const zoneHeight = activeZone.top - activeZone.bottom;
-      entry = direction === "long" ? activeZone.top - (zoneHeight * 0.5) : activeZone.bottom + (zoneHeight * 0.5);
-      stopLoss = direction === "long" ? activeZone.bottom - (atr * 1.5) : activeZone.top + (atr * 1.5);
-      orderType = "limit";
-      signalLabel = direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
-      zoneData = activeZone;
-      score = 90;
-    } else {
-      // Momentum found but no zone -> Immediate Market Entry
-      stopLoss = direction === "long" ? entry - (atr * 1.5) : entry + (atr * 1.5);
-    }
-  } else {
-    // 🚨 IMMEDIATE ENTRY FALLBACK: No INDIBOT setup, but user wants a trade.
-    // We use the EMA 200 trend to determine direction.
-    direction = currentPrice > currentEma200 ? "long" : "short";
-    stopLoss = direction === "long" ? currentPrice - (atr * 1.5) : currentPrice + (atr * 1.5);
-    orderType = "market";
-    signalLabel = direction === "long" ? "MARKET BUY" : "MARKET SELL";
-    score = 50; // Lower score for fallback
+  if (candles.length < 50) {
+    return { setup: null, reason: "Not enough M5 data.", notes: [] };
+  }
+  if (!input.h1Candles || input.h1Candles.length < 50) {
+    return { setup: null, reason: "Not enough H1 data for bias.", notes: [] };
   }
 
-  // Ensure entry is on correct side
-  if (direction === "long" && entry >= currentPrice) entry = currentPrice - (atr * 0.2);
-  if (direction === "short" && entry <= currentPrice) entry = currentPrice + (atr * 0.2);
+  const atr = calcATR(candles, 14);
 
+  // 1. HIGHER TIMEFRAME BIAS (H1)
+  const h1Structure = mtf?.h1Structure ?? detectMarketStructure(input.h1Candles);
+  let direction: SignalDirection | null = null;
+
+  if (h1Structure.trend === "bullish") direction = "long";
+  else if (h1Structure.trend === "bearish") direction = "short";
+
+  if (!direction) {
+    return { setup: null, reason: "H1 structure is neutral — no clear HTF bias.", notes: [] };
+  }
+
+  // 2. FRESH SUPPLY/DEMAND ZONE ON M5
+  // computeOverlays() -> detectZones() already strips out broken/mitigated zones.
+  const zones = input.overlays.sdZones ?? [];
+  const targetZoneType = direction === "long" ? "demand" : "supply";
+  const validZones = zones.filter((z) => z.type === targetZoneType);
+
+  if (validZones.length === 0) {
+    return { setup: null, reason: `No fresh M5 ${targetZoneType} zone available.`, notes: [] };
+  }
+
+  // Pick the zone closest to current price (fresh, relevant)
+  const zone = [...validZones].sort(
+    (a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top),
+  )[0];
+
+  // Entry at the proximal edge of the zone: top of demand, bottom of supply
+  let entry = direction === "long" ? zone.top : zone.bottom;
+
+  // 3. STOP LOSS BEHIND H1 LIQUIDITY (recent H1 swing)
+  const h1Swings = detectSwingPoints(input.h1Candles, 2);
+  const recentH1Swing =
+    direction === "long"
+      ? h1Swings
+          .filter((s) => s.kind === "low" && s.price < entry)
+          .sort((a, b) => b.index - a.index)[0]
+      : h1Swings
+          .filter((s) => s.kind === "high" && s.price > entry)
+          .sort((a, b) => b.index - a.index)[0];
+
+  if (!recentH1Swing) {
+    return { setup: null, reason: "No valid H1 liquidity swing to anchor SL.", notes: [] };
+  }
+
+  const slBuffer = atr * 0.5;
+  let stopLoss =
+    direction === "long" ? recentH1Swing.price - slBuffer : recentH1Swing.price + slBuffer;
+
+  // Never tighter than 1 ATR from entry
+  const minDistance = atr * 1.0;
+  if (Math.abs(entry - stopLoss) < minDistance) {
+    stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
+  }
+
+  // 4. SINGLE TAKE PROFIT AT OPPOSITE H1 LIQUIDITY
+  const recentH1Target =
+    direction === "long"
+      ? h1Swings
+          .filter((s) => s.kind === "high" && s.price > entry)
+          .sort((a, b) => b.index - a.index)[0]
+      : h1Swings
+          .filter((s) => s.kind === "low" && s.price < entry)
+          .sort((a, b) => b.index - a.index)[0];
+
+  if (!recentH1Target) {
+    return { setup: null, reason: "No H1 liquidity target available for TP.", notes: [] };
+  }
+
+  let takeProfit1 = recentH1Target.price;
+
+  // Enforce minimum 1:1.5 RR
   const risk = Math.abs(entry - stopLoss);
-  const sign = direction === "long" ? 1 : -1;
-  const tp1 = entry + (sign * risk * 2);
-  const tp2 = entry + (sign * risk * 3);
-  const tp3 = entry + (sign * risk * 4);
+  const minReward = risk * 1.5;
+  if (direction === "long" && takeProfit1 - entry < minReward) {
+    takeProfit1 = entry + minReward;
+  } else if (direction === "short" && entry - takeProfit1 < minReward) {
+    takeProfit1 = entry - minReward;
+  }
+
+  // 5. LIMIT ORDER MUST STILL BE REACHABLE
+  if (direction === "long" && entry >= currentPrice) {
+    return { setup: null, reason: "Price already above demand entry — limit missed.", notes: [] };
+  }
+  if (direction === "short" && entry <= currentPrice) {
+    return { setup: null, reason: "Price already below supply entry — limit missed.", notes: [] };
+  }
+
+  const riskPips = Math.round(risk / pipSize(pair));
+  const rewardPips = Math.round(Math.abs(entry - takeProfit1) / pipSize(pair));
+  const rr = `1:${(rewardPips / (riskPips || 1)).toFixed(1)}`;
 
   return {
     setup: {
-      pair, timeframe: input.timeframe, timestamp: candles[candles.length-1].time, direction,
-      orderType: orderType, signalLabel: signalLabel,
-      entry: roundTo(pair, entry), stopLoss: roundTo(pair, stopLoss),
-      takeProfit1: roundTo(pair, tp1), takeProfit2: roundTo(pair, tp2), takeProfit3: roundTo(pair, tp3), takeProfit4: roundTo(pair, tp3),
-      riskPips: Math.round(risk / pipSize(pair)),
-      confidence: score >= 80 ? "HIGH" : "MEDIUM", score: score,
+      pair,
+      timeframe: input.timeframe,
+      timestamp: candles[candles.length - 1].time,
+      direction,
+      orderType: "limit",
+      signalLabel: direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
+      entry: roundTo(pair, entry),
+      stopLoss: roundTo(pair, stopLoss),
+      takeProfit1: roundTo(pair, takeProfit1),
+      riskPips,
+      rewardPips,
+      riskReward: rr,
+      confidence: "HIGH",
+      score: 100,
       notes: [
-        `Trend: EMA200 ${isBullishTrend ? "Bullish" : "Bearish"}`,
-        `Momentum: RSI ${currentRsi.toFixed(1)}`,
-        zoneData ? `Zone: ${zoneData.type.toUpperCase()}` : "Entry: Market (No Zone)",
+        `HTF bias: H1 ${direction.toUpperCase()}`,
+        `M5 ${targetZoneType.toUpperCase()} zone: ${roundTo(pair, zone.bottom)} – ${roundTo(pair, zone.top)}`,
+        `Entry: ${roundTo(pair, entry)} (limit at zone edge)`,
+        `SL: ${roundTo(pair, stopLoss)} (behind H1 liquidity + 0.5 ATR)`,
+        `TP: ${roundTo(pair, takeProfit1)} (opposite H1 liquidity)`,
       ],
-      zone: zoneData, institutional: {}
+      zone,
+      institutional: {
+        analysisTimeframe: "1H",
+        setupTimeframe: "5m",
+        entryTimeframe: "5m",
+        slSource: "h1-swing",
+        tpSources: ["liquidity"],
+        directionSource: "H1",
+      },
     },
-    reason: score >= 80 ? "Sniper Setup Found" : "Fallback Market Entry",
-    notes: []
+    reason: `Pure S&D: H1 ${direction} bias, fresh M5 ${targetZoneType} zone.`,
+    notes: [],
   };
 }

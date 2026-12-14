@@ -1,0 +1,1974 @@
+﻿===== DEBUG BUNDLE =====
+
+
+===== FILE: src\lib\smc-analysis.ts =====
+// src/lib/smc-analysis.ts
+// Pure SMC signal builder with SMA 9/21/200 direction filter + MTF (M5/M15) confluence.
+
+import { formatPrice } from "@/lib/pairs";
+
+export interface SMCCandle {
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  is_green: boolean;
+}
+
+export interface SMCLiquidity {
+  type: "buy_side" | "sell_side";
+  price: number;
+  touches: number;
+  index: number;
+}
+
+export interface SMCOrderBlock {
+  type: "bullish" | "bearish";
+  top: number;
+  bottom: number;
+  index: number;
+}
+
+export interface SMCFVG {
+  type: "bullish" | "bearish";
+  top: number;
+  bottom: number;
+  index: number;
+}
+
+export interface SMCSupplyDemand {
+  type: "supply" | "demand";
+  top: number;
+  bottom: number;
+  index: number;
+}
+
+export interface MTFCheck {
+  timeframe: string;
+  liquiditySweep: "bullish" | "bearish" | "none";
+  reversal: "bullish" | "bearish" | "none";
+  score: number;
+  notes: string[];
+}
+
+export interface SMCSignal {
+  direction: "long" | "short" | "neutral";
+  entry: number;
+  stopLoss: number;
+  takeProfit1: number;
+  takeProfit2: number;
+  takeProfit3: number;
+  riskPips: number;
+  rewardPips1: number;
+  rewardPips2: number;
+  rewardPips3: number;
+  riskReward1: string;
+  riskReward2: string;
+  riskReward3: string;
+  confidence: "HIGH" | "MEDIUM" | "LOW" | "NEUTRAL";
+  score: number;
+  confluences: string[];
+  smcSource: string;
+  liquidityZones: SMCLiquidity[];
+  orderBlocks: SMCOrderBlock[];
+  fvgs: SMCFVG[];
+  supplyDemandZones: SMCSupplyDemand[];
+  sma9: number;
+  sma21: number;
+  sma200: number | null;
+  candleCount: number;
+  mtf5: MTFCheck | null;
+  mtf15: MTFCheck | null;
+  mtfAlignment: string;
+}
+
+// ===== HELPERS =====
+
+function calcPipSize(pair: string): number {
+  if (pair.includes("XAU")) return 0.10;
+  if (pair.includes("XAG")) return 0.01;
+  if (pair.includes("BTC")) return 1.00;
+  if (pair.includes("ETH")) return 0.10;
+  const [, quote] = pair.split("/");
+  if (quote === "JPY") return 0.01;
+  return 0.0001;
+}
+
+function avgCandleRange(candles: SMCCandle[]): number {
+  const sample = candles.slice(-30);
+  const total = sample.reduce((sum, c) => sum + (c.high - c.low), 0);
+  return total / sample.length;
+}
+
+export function sma(candles: SMCCandle[], period: number): number | null {
+  if (candles.length === 0 || candles.length < period) return null;
+  const slice = candles.slice(-period);
+  const sum = slice.reduce((s, c) => s + c.close, 0);
+  return sum / period;
+}
+
+// ===== SWINGS =====
+
+function detectSwings(candles: SMCCandle[], lookback: number = 3) {
+  const swingHighs: { price: number; index: number }[] = [];
+  const swingLows: { price: number; index: number }[] = [];
+
+  for (let i = lookback; i < candles.length - lookback; i++) {
+    const c = candles[i];
+    let isHigh = true;
+    let isLow = true;
+
+    for (let j = 1; j <= lookback; j++) {
+      if (c.high <= candles[i - j].high || c.high <= candles[i + j].high) isHigh = false;
+      if (c.low >= candles[i - j].low || c.low >= candles[i + j].low) isLow = false;
+    }
+
+    if (isHigh) swingHighs.push({ price: c.high, index: i });
+    if (isLow) swingLows.push({ price: c.low, index: i });
+  }
+
+  return { swingHighs, swingLows };
+}
+
+// ===== LIQUIDITY =====
+
+export function detectLiquidity(candles: SMCCandle[]): SMCLiquidity[] {
+  if (candles.length < 10) return [];
+
+  const swings = detectSwings(candles, 3);
+  const avgPrice = candles.reduce((s, c) => s + c.close, 0) / candles.length;
+  const tolerance = avgPrice * 0.0015;
+
+  const liquidity: SMCLiquidity[] = [];
+
+  for (let i = 0; i < swings.swingHighs.length; i++) {
+    const h1 = swings.swingHighs[i];
+    let touches = 1;
+    let highest = h1.price;
+
+    for (let j = i + 1; j < swings.swingHighs.length; j++) {
+      if (Math.abs(swings.swingHighs[j].price - h1.price) <= tolerance) {
+        touches++;
+        highest = Math.max(highest, swings.swingHighs[j].price);
+      }
+    }
+
+    const swept = candles.slice(h1.index + 1).some(c => c.high > highest + tolerance);
+    if (!swept) liquidity.push({ type: "buy_side", price: highest, touches, index: h1.index });
+  }
+
+  for (let i = 0; i < swings.swingLows.length; i++) {
+    const l1 = swings.swingLows[i];
+    let touches = 1;
+    let lowest = l1.price;
+
+    for (let j = i + 1; j < swings.swingLows.length; j++) {
+      if (Math.abs(swings.swingLows[j].price - l1.price) <= tolerance) {
+        touches++;
+        lowest = Math.min(lowest, swings.swingLows[j].price);
+      }
+    }
+
+    const swept = candles.slice(l1.index + 1).some(c => c.low < lowest - tolerance);
+    if (!swept) liquidity.push({ type: "sell_side", price: lowest, touches, index: l1.index });
+  }
+
+  return liquidity;
+}
+
+// ===== ORDER BLOCKS =====
+
+export function detectOrderBlocks(candles: SMCCandle[]): SMCOrderBlock[] {
+  if (candles.length < 5) return [];
+
+  const obs: SMCOrderBlock[] = [];
+  const avgRange = avgCandleRange(candles);
+
+  for (let i = 1; i < candles.length - 2; i++) {
+    const prev = candles[i - 1];
+    const curr = candles[i];
+    const next = candles[i + 1];
+
+    if (!prev.is_green && next.close > curr.high) {
+      const move = next.close - next.open;
+      if (move > avgRange * 1.2) {
+        obs.push({
+          type: "bullish",
+          top: Math.max(prev.high, curr.high),
+          bottom: Math.min(prev.low, curr.low),
+          index: i,
+        });
+      }
+    }
+
+    if (prev.is_green && next.close < curr.low) {
+      const move = next.open - next.close;
+      if (move > avgRange * 1.2) {
+        obs.push({
+          type: "bearish",
+          top: Math.max(prev.high, curr.high),
+          bottom: Math.min(prev.low, curr.low),
+          index: i,
+        });
+      }
+    }
+  }
+
+  return obs.slice(-10);
+}
+
+// ===== FVG =====
+
+export function detectFVGs(candles: SMCCandle[]): SMCFVG[] {
+  if (candles.length < 3) return [];
+
+  const fvgs: SMCFVG[] = [];
+  const avgRange = avgCandleRange(candles);
+
+  for (let i = 2; i < candles.length; i++) {
+    const c1 = candles[i - 2];
+    const c3 = candles[i];
+
+    if (c3.low > c1.high) {
+      const gap = c3.low - c1.high;
+      if (gap > avgRange * 0.3) {
+        fvgs.push({ type: "bullish", top: c3.low, bottom: c1.high, index: i });
+      }
+    }
+
+    if (c3.high < c1.low) {
+      const gap = c1.low - c3.high;
+      if (gap > avgRange * 0.3) {
+        fvgs.push({ type: "bearish", top: c1.low, bottom: c3.high, index: i });
+      }
+    }
+  }
+
+  return fvgs.slice(-10);
+}
+
+// ===== SUPPLY / DEMAND =====
+
+export function detectSupplyDemand(candles: SMCCandle[]): SMCSupplyDemand[] {
+  if (candles.length < 5) return [];
+
+  const zones: SMCSupplyDemand[] = [];
+  const avgRange = avgCandleRange(candles);
+
+  for (let i = 1; i < candles.length - 2; i++) {
+    const base = candles[i];
+    const baseBody = Math.abs(base.close - base.open);
+    const next = candles[i + 1];
+    const nextBody = Math.abs(next.close - next.open);
+
+    if (baseBody > avgRange * 0.5) continue;
+    if (nextBody < avgRange * 1.5) continue;
+
+    if (next.close > next.open && next.close > base.high) {
+      zones.push({ type: "demand", top: base.high, bottom: base.low, index: i });
+    }
+
+    if (next.close < next.open && next.close < base.low) {
+      zones.push({ type: "supply", top: base.high, bottom: base.low, index: i });
+    }
+  }
+
+  return zones.slice(-10);
+}
+
+// ===== MTF LIQUIDITY + REVERSAL DETECTION =====
+
+export function analyzeMTF(
+  candles: SMCCandle[],
+  label: string,
+  lookback: number = 3,
+): MTFCheck {
+  const notes: string[] = [];
+  let score = 0;
+  let liquiditySweep: "bullish" | "bearish" | "none" = "none";
+  let reversal: "bullish" | "bearish" | "none" = "none";
+
+  if (!candles || candles.length < lookback + 5) {
+    return { timeframe: label, liquiditySweep: "none", reversal: "none", score: 0, notes };
+  }
+
+  const recent = candles.slice(-lookback);
+  const beforeRecent = candles.slice(-(lookback * 2), -lookback);
+
+  if (beforeRecent.length === 0) {
+    return { timeframe: label, liquiditySweep: "none", reversal: "none", score: 0, notes };
+  }
+
+  // ===== LIQUIDITY SWEEP =====
+  const priorLow = Math.min(...beforeRecent.map(c => c.low));
+  const priorHigh = Math.max(...beforeRecent.map(c => c.high));
+
+  for (const c of recent) {
+    if (c.low < priorLow && c.close > priorLow) {
+      liquiditySweep = "bullish";
+      score += 15;
+      notes.push(`âœ… ${label}: Bullish liquidity sweep (wick below ${priorLow.toFixed(5)}, closed above)`);
+      break;
+    }
+
+    if (c.high > priorHigh && c.close < priorHigh) {
+      liquiditySweep = "bearish";
+      score += 15;
+      notes.push(`âœ… ${label}: Bearish liquidity sweep (wick above ${priorHigh.toFixed(5)}, closed below)`);
+      break;
+    }
+  }
+
+  // ===== REVERSAL =====
+  const lastCandle = recent[recent.length - 1];
+  const prevCandle = beforeRecent[beforeRecent.length - 1];
+  const bodySize = Math.abs(lastCandle.close - lastCandle.open);
+  const avgBodySize = recent.reduce((s, c) => s + Math.abs(c.close - c.open), 0) / recent.length;
+
+  if (lastCandle.is_green && !prevCandle.is_green && lastCandle.close > prevCandle.high) {
+    reversal = "bullish";
+    score += 12;
+    notes.push(`âœ… ${label}: Bullish reversal (green closed above prior high)`);
+  } else if (!lastCandle.is_green && prevCandle.is_green && lastCandle.close < prevCandle.low) {
+    reversal = "bearish";
+    score += 12;
+    notes.push(`âœ… ${label}: Bearish reversal (red closed below prior low)`);
+  } else if (lastCandle.is_green && bodySize > avgBodySize * 1.8) {
+    reversal = "bullish";
+    score += 8;
+    notes.push(`âœ… ${label}: Strong bullish candle (${(bodySize / avgBodySize).toFixed(1)}x avg body)`);
+  } else if (!lastCandle.is_green && bodySize > avgBodySize * 1.8) {
+    reversal = "bearish";
+    score += 8;
+    notes.push(`âœ… ${label}: Strong bearish candle (${(bodySize / avgBodySize).toFixed(1)}x avg body)`);
+  }
+
+  // ===== ENGULFING =====
+  if (
+    lastCandle.is_green &&
+    !prevCandle.is_green &&
+    lastCandle.close > prevCandle.open &&
+    lastCandle.open < prevCandle.close
+  ) {
+    reversal = "bullish";
+    score += 10;
+    notes.push(`âœ… ${label}: Bullish engulfing`);
+  } else if (
+    !lastCandle.is_green &&
+    prevCandle.is_green &&
+    lastCandle.close < prevCandle.open &&
+    lastCandle.open > prevCandle.close
+  ) {
+    reversal = "bearish";
+    score += 10;
+    notes.push(`âœ… ${label}: Bearish engulfing`);
+  }
+
+  return {
+    timeframe: label,
+    liquiditySweep,
+    reversal,
+    score: Math.min(score, 30),
+    notes,
+  };
+}
+
+// ===== DIRECTION =====
+
+function determineDirection(
+  pair: string,
+  candles: SMCCandle[],
+  liquidity: SMCLiquidity[],
+  obs: SMCOrderBlock[],
+  fvgs: SMCFVG[],
+  sdZones: SMCSupplyDemand[],
+  currentPrice: number,
+): { direction: "long" | "short" | "neutral"; score: number; confluences: string[] } {
+  const confluences: string[] = [];
+  let longScore = 0;
+  let shortScore = 0;
+
+  const sma9 = sma(candles, 9);
+  const sma21 = sma(candles, 21);
+  const sma200 = sma(candles, 200);
+
+  if (sma9 == null || sma21 == null) {
+    return { direction: "neutral", score: 0, confluences: ["Not enough candles for SMA direction"] };
+  }
+
+  if (sma9 > sma21) {
+    longScore += 25;
+    confluences.push(`âœ… SMA9 (${formatPrice(pair, sma9)}) > SMA21 (${formatPrice(pair, sma21)}) â€” short-term bullish`);
+  } else {
+    shortScore += 25;
+    confluences.push(`âœ… SMA9 (${formatPrice(pair, sma9)}) < SMA21 (${formatPrice(pair, sma21)}) â€” short-term bearish`);
+  }
+
+  if (sma200 != null && currentPrice > sma200) {
+    longScore += 20;
+    confluences.push(`âœ… Price above SMA200 (${formatPrice(pair, sma200)}) â€” bullish bias`);
+  } else if (sma200 != null) {
+    shortScore += 20;
+    confluences.push(`âœ… Price below SMA200 (${formatPrice(pair, sma200)}) â€” bearish bias`);
+  } else {
+    confluences.push("SMA200 unavailable â€” fewer than 200 closed candles");
+  }
+
+  const buyAbove = liquidity
+    .filter(l => l.type === "buy_side" && l.price > currentPrice)
+    .sort((a, b) => a.price - b.price);
+  const sellBelow = liquidity
+    .filter(l => l.type === "sell_side" && l.price < currentPrice)
+    .sort((a, b) => b.price - a.price);
+
+  const nearestBuy = buyAbove[0];
+  const nearestSell = sellBelow[0];
+
+  const distBuy = nearestBuy ? Math.abs(nearestBuy.price - currentPrice) : Infinity;
+  const distSell = nearestSell ? Math.abs(nearestSell.price - currentPrice) : Infinity;
+
+  if (distBuy < distSell) {
+    longScore += 15;
+    confluences.push(`âœ… Buy-side liquidity closer (${nearestBuy!.price.toFixed(5)})`);
+  } else if (distSell < distBuy) {
+    shortScore += 15;
+    confluences.push(`âœ… Sell-side liquidity closer (${nearestSell!.price.toFixed(5)})`);
+  }
+
+  const demandBelow = sdZones.filter(z => z.type === "demand" && z.top < currentPrice);
+  const supplyAbove = sdZones.filter(z => z.type === "supply" && z.bottom > currentPrice);
+
+  if (demandBelow.length > 0) {
+    longScore += 10;
+    confluences.push(`âœ… Demand zone below (${demandBelow.length})`);
+  }
+  if (supplyAbove.length > 0) {
+    shortScore += 10;
+    confluences.push(`âœ… Supply zone above (${supplyAbove.length})`);
+  }
+
+  const bullishOBs = obs.filter(o => o.type === "bullish" && o.top < currentPrice);
+  const bearishOBs = obs.filter(o => o.type === "bearish" && o.bottom > currentPrice);
+
+  if (bullishOBs.length > 0) {
+    longScore += 8;
+    confluences.push(`âœ… Bullish OB below price (${bullishOBs.length})`);
+  }
+  if (bearishOBs.length > 0) {
+    shortScore += 8;
+    confluences.push(`âœ… Bearish OB above price (${bearishOBs.length})`);
+  }
+
+  const bullishFVGs = fvgs.filter(f => f.type === "bullish" && f.bottom < currentPrice);
+  const bearishFVGs = fvgs.filter(f => f.type === "bearish" && f.top > currentPrice);
+
+  if (bullishFVGs.length > 0) {
+    longScore += 5;
+    confluences.push(`âœ… Bullish FVG below price (${bullishFVGs.length})`);
+  }
+  if (bearishFVGs.length > 0) {
+    shortScore += 5;
+    confluences.push(`âœ… Bearish FVG above price (${bearishFVGs.length})`);
+  }
+
+  const recent = candles.slice(-5);
+  const greenCount = recent.filter(c => c.is_green).length;
+  if (greenCount >= 4) {
+    longScore += 5;
+    confluences.push(`âœ… Recent candles bullish (${greenCount}/${recent.length})`);
+  } else if (greenCount <= 1) {
+    shortScore += 5;
+    confluences.push(`âœ… Recent candles bearish (${recent.length - greenCount}/${recent.length})`);
+  }
+
+  const longTotal = Math.min(longScore, 100);
+  const shortTotal = Math.min(shortScore, 100);
+  const winningScore = Math.max(longTotal, shortTotal);
+  const margin = Math.abs(longTotal - shortTotal);
+  const direction =
+    winningScore < 50 || margin < 10
+      ? "neutral"
+      : longTotal > shortTotal
+        ? "long"
+        : "short";
+  const score = direction === "neutral" ? Math.min(winningScore, 49) : winningScore;
+
+  return { direction, score, confluences };
+}
+
+// ===== SL / TP =====
+
+function placeSLTP(
+  direction: "long" | "short",
+  entry: number,
+  liquidity: SMCLiquidity[],
+  obs: SMCOrderBlock[],
+  sdZones: SMCSupplyDemand[],
+  candles: SMCCandle[],
+): { stopLoss: number; tp1: number; tp2: number; tp3: number; notes: string[] } {
+  const notes: string[] = [];
+  const atrRange = avgCandleRange(candles);
+  const buffer = atrRange * 0.5;
+
+  let stopLoss: number;
+  let tp1: number, tp2: number, tp3: number;
+
+  if (direction === "long") {
+    const sellBelow = liquidity
+      .filter(l => l.type === "sell_side" && l.price < entry)
+      .sort((a, b) => b.price - a.price);
+    const demandBelow = sdZones
+      .filter(z => z.type === "demand" && z.bottom < entry)
+      .sort((a, b) => b.bottom - a.bottom);
+    const bullishOBs = obs
+      .filter(o => o.type === "bullish" && o.bottom < entry)
+      .sort((a, b) => b.bottom - a.bottom);
+
+    if (sellBelow.length > 0) {
+      stopLoss = sellBelow[0].price - buffer;
+      notes.push(`SL below sell-side liquidity at ${sellBelow[0].price.toFixed(5)}`);
+    } else if (demandBelow.length > 0) {
+      stopLoss = demandBelow[0].bottom - buffer;
+      notes.push(`SL below demand zone at ${demandBelow[0].bottom.toFixed(5)}`);
+    } else if (bullishOBs.length > 0) {
+      stopLoss = bullishOBs[0].bottom - buffer;
+      notes.push(`SL below bullish OB at ${bullishOBs[0].bottom.toFixed(5)}`);
+    } else {
+      stopLoss = entry - atrRange * 2;
+      notes.push(`SL from ATR (no structural level below)`);
+    }
+
+    const buyAbove = liquidity
+      .filter(l => l.type === "buy_side" && l.price > entry)
+      .sort((a, b) => a.price - b.price);
+
+    if (buyAbove.length >= 3) {
+      tp1 = buyAbove[0].price;
+      tp2 = buyAbove[1].price;
+      tp3 = buyAbove[2].price;
+      notes.push(`TPs at 3 buy-side liquidity zones`);
+    } else if (buyAbove.length === 2) {
+      tp1 = buyAbove[0].price;
+      tp2 = buyAbove[1].price;
+      tp3 = entry + (entry - stopLoss) * 4;
+      notes.push(`TP1/TP2 at liquidity, TP3 at 4R`);
+    } else if (buyAbove.length === 1) {
+      tp1 = buyAbove[0].price;
+      tp2 = entry + (entry - stopLoss) * 2.5;
+      tp3 = entry + (entry - stopLoss) * 4;
+      notes.push(`TP1 at liquidity, TP2/TP3 at ratio`);
+    } else {
+      const risk = entry - stopLoss;
+      tp1 = entry + risk * 1.5;
+      tp2 = entry + risk * 2.5;
+      tp3 = entry + risk * 4;
+      notes.push(`TPs from R:R ratio (no liquidity above)`);
+    }
+  } else {
+    const buyAbove = liquidity
+      .filter(l => l.type === "buy_side" && l.price > entry)
+      .sort((a, b) => a.price - b.price);
+    const supplyAbove = sdZones
+      .filter(z => z.type === "supply" && z.top > entry)
+      .sort((a, b) => a.top - b.top);
+    const bearishOBs = obs
+      .filter(o => o.type === "bearish" && o.top > entry)
+      .sort((a, b) => a.top - b.top);
+
+    if (buyAbove.length > 0) {
+      stopLoss = buyAbove[0].price + buffer;
+      notes.push(`SL above buy-side liquidity at ${buyAbove[0].price.toFixed(5)}`);
+    } else if (supplyAbove.length > 0) {
+      stopLoss = supplyAbove[0].top + buffer;
+      notes.push(`SL above supply zone at ${supplyAbove[0].top.toFixed(5)}`);
+    } else if (bearishOBs.length > 0) {
+      stopLoss = bearishOBs[0].top + buffer;
+      notes.push(`SL above bearish OB at ${bearishOBs[0].top.toFixed(5)}`);
+    } else {
+      stopLoss = entry + atrRange * 2;
+      notes.push(`SL from ATR (no structural level above)`);
+    }
+
+    const sellBelow = liquidity
+      .filter(l => l.type === "sell_side" && l.price < entry)
+      .sort((a, b) => b.price - a.price);
+
+    if (sellBelow.length >= 3) {
+      tp1 = sellBelow[0].price;
+      tp2 = sellBelow[1].price;
+      tp3 = sellBelow[2].price;
+      notes.push(`TPs at 3 sell-side liquidity zones`);
+    } else if (sellBelow.length === 2) {
+      tp1 = sellBelow[0].price;
+      tp2 = sellBelow[1].price;
+      tp3 = entry - (stopLoss - entry) * 4;
+      notes.push(`TP1/TP2 at liquidity, TP3 at 4R`);
+    } else if (sellBelow.length === 1) {
+      tp1 = sellBelow[0].price;
+      tp2 = entry - (stopLoss - entry) * 2.5;
+      tp3 = entry - (stopLoss - entry) * 4;
+      notes.push(`TP1 at liquidity, TP2/TP3 at ratio`);
+    } else {
+      const risk = stopLoss - entry;
+      tp1 = entry - risk * 1.5;
+      tp2 = entry - risk * 2.5;
+      tp3 = entry - risk * 4;
+      notes.push(`TPs from R:R ratio (no liquidity below)`);
+    }
+  }
+
+  if (direction === "long") {
+    if (tp1 <= entry || tp2 <= tp1 || tp3 <= tp2) {
+      const risk = entry - stopLoss;
+      tp1 = entry + risk * 1.5;
+      tp2 = entry + risk * 2.5;
+      tp3 = entry + risk * 4;
+      notes.push("TPs reset â€” invalid order");
+    }
+  } else {
+    if (tp1 >= entry || tp2 >= tp1 || tp3 >= tp2) {
+      const risk = stopLoss - entry;
+      tp1 = entry - risk * 1.5;
+      tp2 = entry - risk * 2.5;
+      tp3 = entry - risk * 4;
+      notes.push("TPs reset â€” invalid order");
+    }
+  }
+
+  return { stopLoss, tp1, tp2, tp3, notes };
+}
+
+// ===== MAIN =====
+
+export function buildSMCSignal(
+  pair: string,
+  candles: SMCCandle[],
+  mtf5Candles: SMCCandle[] | null = null,
+  mtf15Candles: SMCCandle[] | null = null,
+): SMCSignal | null {
+  if (!candles || candles.length < 50) return null;
+
+  const currentPrice = candles[candles.length - 1].close;
+  const pipSize = calcPipSize(pair);
+
+  const liquidity = detectLiquidity(candles);
+  const obs = detectOrderBlocks(candles);
+  const fvgs = detectFVGs(candles);
+  const sdZones = detectSupplyDemand(candles);
+
+  const sma9 = sma(candles, 9);
+  const sma21 = sma(candles, 21);
+  const sma200 = sma(candles, 200);
+
+  const decision = determineDirection(pair, candles, liquidity, obs, fvgs, sdZones, currentPrice);
+
+  const levels =
+    decision.direction === "neutral"
+      ? {
+          stopLoss: currentPrice,
+          tp1: currentPrice,
+          tp2: currentPrice,
+          tp3: currentPrice,
+          notes: ["No executable SMC levels while bias is neutral"],
+        }
+      : placeSLTP(decision.direction, currentPrice, liquidity, obs, sdZones, candles);
+
+  const riskPips = Math.round(Math.abs(currentPrice - levels.stopLoss) / pipSize);
+  const rewardPips1 = Math.round(Math.abs(levels.tp1 - currentPrice) / pipSize);
+  const rewardPips2 = Math.round(Math.abs(levels.tp2 - currentPrice) / pipSize);
+  const rewardPips3 = Math.round(Math.abs(levels.tp3 - currentPrice) / pipSize);
+
+  const rr1 = riskPips > 0 ? (rewardPips1 / riskPips).toFixed(1) : "0";
+  const rr2 = riskPips > 0 ? (rewardPips2 / riskPips).toFixed(1) : "0";
+  const rr3 = riskPips > 0 ? (rewardPips3 / riskPips).toFixed(1) : "0";
+
+  // ===== MTF ANALYSIS =====
+  const mtf5 = mtf5Candles ? analyzeMTF(mtf5Candles, "M5", 3) : null;
+  const mtf15 = mtf15Candles ? analyzeMTF(mtf15Candles, "M15", 3) : null;
+
+  let mtfScoreAdjustment = 0;
+  let mtfAlignment = "none";
+
+  if (decision.direction === "neutral") {
+    mtfAlignment = "neutral";
+  } else if (mtf5 && mtf15) {
+    const mtf5Bullish = mtf5.liquiditySweep === "bullish" || mtf5.reversal === "bullish";
+    const mtf5Bearish = mtf5.liquiditySweep === "bearish" || mtf5.reversal === "bearish";
+    const mtf15Bullish = mtf15.liquiditySweep === "bullish" || mtf15.reversal === "bullish";
+    const mtf15Bearish = mtf15.liquiditySweep === "bearish" || mtf15.reversal === "bearish";
+
+    const signalDirection = decision.direction;
+
+    if (signalDirection === "long") {
+      if (mtf5Bullish && mtf15Bullish) {
+        mtfScoreAdjustment = +15;
+        mtfAlignment = "strong_confirmation";
+      } else if (mtf5Bullish || mtf15Bullish) {
+        mtfScoreAdjustment = +8;
+        mtfAlignment = "partial_confirmation";
+      } else if (mtf5Bearish && mtf15Bearish) {
+        mtfScoreAdjustment = -20;
+        mtfAlignment = "conflict";
+      } else if (mtf5Bearish || mtf15Bearish) {
+        mtfScoreAdjustment = -10;
+        mtfAlignment = "weak_conflict";
+      }
+    } else {
+      if (mtf5Bearish && mtf15Bearish) {
+        mtfScoreAdjustment = +15;
+        mtfAlignment = "strong_confirmation";
+      } else if (mtf5Bearish || mtf15Bearish) {
+        mtfScoreAdjustment = +8;
+        mtfAlignment = "partial_confirmation";
+      } else if (mtf5Bullish && mtf15Bullish) {
+        mtfScoreAdjustment = -20;
+        mtfAlignment = "conflict";
+      } else if (mtf5Bullish || mtf15Bullish) {
+        mtfScoreAdjustment = -10;
+        mtfAlignment = "weak_conflict";
+      }
+    }
+  }
+
+  const finalScore = Math.min(Math.max(decision.score + mtfScoreAdjustment, 0), 100);
+
+  const allConfluences = [
+    ...decision.confluences,
+    `ðŸ“Š SMA9: ${formatPrice(pair, sma9)} | SMA21: ${formatPrice(pair, sma21)} | SMA200: ${formatPrice(pair, sma200)}`,
+    ...(mtf5 ? mtf5.notes : []),
+    ...(mtf15 ? mtf15.notes : []),
+    `MTF alignment: ${mtfAlignment}`,
+    ...levels.notes.map(n => `ðŸŽ¯ ${n}`),
+  ];
+
+  const confidence =
+    decision.direction === "neutral"
+      ? "NEUTRAL"
+      : finalScore >= 70
+        ? "HIGH"
+        : finalScore >= 50
+          ? "MEDIUM"
+          : "LOW";
+
+  return {
+    direction: decision.direction,
+    entry: currentPrice,
+    stopLoss: levels.stopLoss,
+    takeProfit1: levels.tp1,
+    takeProfit2: levels.tp2,
+    takeProfit3: levels.tp3,
+    riskPips,
+    rewardPips1,
+    rewardPips2,
+    rewardPips3,
+    riskReward1: rr1,
+    riskReward2: rr2,
+    riskReward3: rr3,
+    confidence,
+    score: finalScore,
+    confluences: allConfluences,
+    smcSource: "live_data",
+    liquidityZones: liquidity,
+    orderBlocks: obs,
+    fvgs,
+    supplyDemandZones: sdZones,
+    sma9: sma9 ?? currentPrice,
+    sma21: sma21 ?? currentPrice,
+    sma200,
+    candleCount: candles.length,
+    mtf5,
+    mtf15,
+    mtfAlignment,
+  };
+}
+
+
+===== FILE: src\lib\market-structure.ts =====
+// src/lib/market-structure.ts
+// ICT market structure: BOS / CHoCH, premium & discount, liquidity sweeps,
+// and the active killzone. Pure functions â€” safe to run on the client.
+
+import type { Candle } from "@/lib/data/candles";
+
+export interface StructureEvent {
+  type: "BOS" | "CHoCH";
+  direction: "bullish" | "bearish";
+  level: number;
+  index: number;
+  time: number;
+}
+
+export interface StructureSwing {
+  kind: "high" | "low";
+  price: number;
+  index: number;
+  time: number;
+}
+
+export interface MarketStructure {
+  trend: "bullish" | "bearish" | "neutral";
+  lastEvent: StructureEvent | null;
+  events: StructureEvent[];
+  lastSwingHigh: StructureSwing | null;
+  lastSwingLow: StructureSwing | null;
+}
+
+export interface PremiumDiscount {
+  rangeHigh: number;
+  rangeLow: number;
+  equilibrium: number;
+  position: number; // 0 = range low, 1 = range high
+  zone: "premium" | "discount" | "equilibrium";
+  oteHigh: number; // 0.62 retracement of the range
+  oteLow: number; // 0.79 retracement of the range
+}
+
+export interface LiquiditySweep {
+  side: "buy_side" | "sell_side";
+  level: number;
+  index: number;
+  time: number;
+  reclaimed: boolean;
+}
+
+export interface Killzone {
+  name: "Asian" | "London" | "London/NY overlap" | "New York";
+  active: boolean;
+  startHourUtc: number;
+  endHourUtc: number;
+}
+
+export function detectSwingPoints(
+  candles: Candle[],
+  lookback: number = 2
+): StructureSwing[] {
+  const points: StructureSwing[] = [];
+  for (let i = lookback; i < candles.length - lookback; i++) {
+    const c = candles[i];
+    let isHigh = true;
+    let isLow = true;
+    for (let j = 1; j <= lookback; j++) {
+      if (c.high <= candles[i - j].high || c.high <= candles[i + j].high) isHigh = false;
+      if (c.low >= candles[i - j].low || c.low >= candles[i + j].low) isLow = false;
+    }
+    if (isHigh) points.push({ kind: "high", price: c.high, index: i, time: c.time });
+    if (isLow) points.push({ kind: "low", price: c.low, index: i, time: c.time });
+  }
+  return points;
+}
+
+export function detectMarketStructure(candles: Candle[]): MarketStructure {
+  const empty: MarketStructure = {
+    trend: "neutral",
+    lastEvent: null,
+    events: [],
+    lastSwingHigh: null,
+    lastSwingLow: null,
+  };
+  if (candles.length < 20) return empty;
+
+  const swings = detectSwingPoints(candles, 2);
+  const highs = swings.filter((s) => s.kind === "high");
+  const lows = swings.filter((s) => s.kind === "low");
+
+  const events: StructureEvent[] = [];
+  let trend: "bullish" | "bearish" | "neutral" = "neutral";
+
+  // Walk forward: a swing becomes a broken level once a later candle closes
+  // beyond it. The first break in a direction is CHoCH, continuations are BOS.
+  let hi = 0;
+  let lo = 0;
+  let pendingHigh: StructureSwing | null = null;
+  let pendingLow: StructureSwing | null = null;
+
+  for (let i = 0; i < candles.length; i++) {
+    while (hi < highs.length && highs[hi].index + 2 <= i) {
+      if (!pendingHigh || highs[hi].index > pendingHigh.index) pendingHigh = highs[hi];
+      hi++;
+    }
+    while (lo < lows.length && lows[lo].index + 2 <= i) {
+      if (!pendingLow || lows[lo].index > pendingLow.index) pendingLow = lows[lo];
+      lo++;
+    }
+
+    const close = candles[i].close;
+
+    if (pendingHigh && close > pendingHigh.price) {
+      const event: StructureEvent = {
+        type: trend === "bullish" ? "BOS" : "CHoCH",
+        direction: "bullish",
+        level: pendingHigh.price,
+        index: i,
+        time: candles[i].time,
+      };
+      events.push(event);
+      trend = "bullish";
+      pendingHigh = null;
+    }
+
+    if (pendingLow && close < pendingLow.price) {
+      const event: StructureEvent = {
+        type: trend === "bearish" ? "BOS" : "CHoCH",
+        direction: "bearish",
+        level: pendingLow.price,
+        index: i,
+        time: candles[i].time,
+      };
+      events.push(event);
+      trend = "bearish";
+      pendingLow = null;
+    }
+  }
+
+  const lastSwingHigh = highs.length > 0 ? highs[highs.length - 1] : null;
+  const lastSwingLow = lows.length > 0 ? lows[lows.length - 1] : null;
+
+  return {
+    trend,
+    lastEvent: events.length > 0 ? events[events.length - 1] : null,
+    events: events.slice(-6),
+    lastSwingHigh,
+    lastSwingLow,
+  };
+}
+
+export function premiumDiscount(candles: Candle[], lookback: number = 60): PremiumDiscount | null {
+  if (candles.length < 10) return null;
+  const recent = candles.slice(-lookback);
+  const rangeHigh = Math.max(...recent.map((c) => c.high));
+  const rangeLow = Math.min(...recent.map((c) => c.low));
+  const span = rangeHigh - rangeLow;
+  if (span <= 0) return null;
+
+  const price = recent[recent.length - 1].close;
+  const position = (price - rangeLow) / span;
+  // OTE is the 62â€“79% retracement of the dealing range.
+  const oteHigh = rangeHigh - span * 0.62;
+  const oteLow = rangeHigh - span * 0.79;
+
+  let zone: PremiumDiscount["zone"] = "equilibrium";
+  if (position > 0.55) zone = "premium";
+  else if (position < 0.45) zone = "discount";
+
+  return {
+    rangeHigh,
+    rangeLow,
+    equilibrium: rangeLow + span / 2,
+    position: Number(position.toFixed(3)),
+    zone,
+    oteHigh,
+    oteLow,
+  };
+}
+
+export function detectLiquiditySweeps(candles: Candle[], lookback: number = 40): LiquiditySweep[] {
+  if (candles.length < lookback + 2) return [];
+  const sweeps: LiquiditySweep[] = [];
+  const start = candles.length - lookback;
+
+  for (let i = start; i < candles.length; i++) {
+    const window = candles.slice(Math.max(0, i - 20), i);
+    if (window.length < 5) continue;
+    const priorHigh = Math.max(...window.map((c) => c.high));
+    const priorLow = Math.min(...window.map((c) => c.low));
+    const c = candles[i];
+
+    if (c.high > priorHigh && c.close < priorHigh) {
+      sweeps.push({
+        side: "buy_side",
+        level: priorHigh,
+        index: i,
+        time: c.time,
+        reclaimed: true,
+      });
+    }
+    if (c.low < priorLow && c.close > priorLow) {
+      sweeps.push({
+        side: "sell_side",
+        level: priorLow,
+        index: i,
+        time: c.time,
+        reclaimed: true,
+      });
+    }
+  }
+
+  return sweeps.slice(-4);
+}
+
+export function activeKillzone(now: Date = new Date()): Killzone {
+  const hour = now.getUTCHours();
+  const zones: Killzone[] = [
+    { name: "Asian", active: hour >= 0 && hour < 4, startHourUtc: 0, endHourUtc: 4 },
+    { name: "London", active: hour >= 7 && hour < 10, startHourUtc: 7, endHourUtc: 10 },
+    {
+      name: "London/NY overlap",
+      active: hour >= 12 && hour < 16,
+      startHourUtc: 12,
+      endHourUtc: 16,
+    },
+    { name: "New York", active: hour >= 13 && hour < 16, startHourUtc: 13, endHourUtc: 16 },
+  ];
+  return zones.find((z) => z.active) ?? zones[0];
+}
+
+export function structureSummary(structure: MarketStructure): string {
+  const event = structure.lastEvent;
+  if (!event) return `No confirmed break (${structure.trend})`;
+  return `${event.type} ${event.direction} at ${event.level}`;
+}
+
+
+
+===== FILE: src\lib\pairs.ts =====
+// src/lib/pairs.ts
+// Single source of truth for every tradable instrument in the app.
+
+export interface PairGroup {
+  label: string;
+  pairs: string[];
+}
+
+export const PAIR_GROUPS: PairGroup[] = [
+  {
+    label: "Majors",
+    pairs: [
+      "EUR/USD",
+      "GBP/USD",
+      "USD/JPY",
+      "USD/CHF",
+      "USD/CAD",
+      "AUD/USD",
+      "NZD/USD",
+    ],
+  },
+  {
+    label: "EUR crosses",
+    pairs: [
+      "EUR/GBP",
+      "EUR/JPY",
+      "EUR/CHF",
+      "EUR/AUD",
+      "EUR/CAD",
+      "EUR/NZD",
+    ],
+  },
+  {
+    label: "GBP crosses",
+    pairs: [
+      "GBP/JPY",
+      "GBP/CHF",
+      "GBP/AUD",
+      "GBP/CAD",
+      "GBP/NZD",
+    ],
+  },
+  {
+    label: "JPY crosses",
+    pairs: ["AUD/JPY", "NZD/JPY", "CAD/JPY", "CHF/JPY"],
+  },
+  {
+    label: "Other crosses",
+    pairs: [
+      "AUD/CAD",
+      "AUD/NZD",
+      "AUD/CHF",
+      "NZD/CAD",
+      "NZD/CHF",
+      "CAD/CHF",
+    ],
+  },
+  {
+    label: "Metals",
+    pairs: ["XAU/USD", "XAG/USD"],
+  },
+  {
+    label: "Crypto",
+    pairs: ["BTC/USD", "ETH/USD"],
+  },
+];
+
+export const PAIRS: string[] = PAIR_GROUPS.flatMap((g) => g.pairs);
+
+export function isMetal(pair: string): boolean {
+  const upper = pair.toUpperCase();
+  return upper.includes("XAU") || upper.includes("XAG");
+}
+
+export function isCrypto(pair: string): boolean {
+  const upper = pair.toUpperCase();
+  return upper.startsWith("BTC") || upper.startsWith("ETH");
+}
+
+export function quoteCurrency(pair: string): string {
+  return pair.split("/")[1] ?? "";
+}
+
+// Pip size used for risk/reward math across the app.
+export function pipSize(pair: string): number {
+  if (pair.includes("XAU")) return 0.1;
+  if (pair.includes("XAG")) return 0.01;
+  if (pair.includes("BTC")) return 1.0;
+  if (pair.includes("ETH")) return 0.1;
+  if (quoteCurrency(pair) === "JPY") return 0.01;
+  return 0.0001;
+}
+
+export function pipValuePerLot(pair: string): number {
+  if (pair.includes("XAU")) return 10;
+  if (pair.includes("XAG")) return 50;
+  if (pair.includes("BTC")) return 1;
+  if (pair.includes("ETH")) return 1;
+  if (quoteCurrency(pair) === "JPY") return 9.5;
+  return 10;
+}
+
+export function priceDecimals(pair: string): number {
+  if (pair.includes("XAU")) return 2;
+  if (pair.includes("XAG")) return 3;
+  if (pair.includes("BTC")) return 2;
+  if (pair.includes("ETH")) return 2;
+  if (quoteCurrency(pair) === "JPY") return 3;
+  return 5;
+}
+
+export function formatPrice(pair: string, value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "â€”";
+  return value.toFixed(priceDecimals(pair));
+}
+
+
+
+===== FILE: src\lib\data\candles.ts =====
+// src/lib/data/candles.ts
+// Hybrid candle source:
+//   - Dukascopy for forex + crypto (free, no API key, real institutional data)
+//   - Yahoo Finance fallback for metals (XAU, XAG) and anything Dukascopy doesn't cover
+// Single source of truth for OHLC candles.
+// Used by BOTH the chart widget AND the AI signal engine.
+
+import { getHistoricalRates } from "dukascopy-node";
+import { getSwissquoteQuote } from "@/lib/data/quotes";
+
+export interface Candle {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  is_green: boolean;
+}
+
+export type CandleSource = "dukascopy" | "yahoo";
+
+export interface CandleDataset {
+  candles: Candle[];
+  source: CandleSource;
+  fetchedAt: number;
+  basisAdjustment?: {
+    source: "swissquote";
+    rawPrice: number;
+    quotePrice: number;
+    basis: number;
+  };
+}
+
+export const TIMEFRAME_SECONDS: Record<string, number> = {
+  "1m": 60,
+  "5m": 300,
+  "15m": 900,
+  "30m": 1800,
+  "1H": 3600,
+  "4H": 14400,
+  "1D": 86400,
+};
+
+export function getClosedCandles(
+  candles: Candle[],
+  timeframe: string,
+  now: number = Date.now()
+): Candle[] {
+  const seconds = TIMEFRAME_SECONDS[timeframe];
+  if (!seconds) return [];
+
+  const seen = new Set<number>();
+  return candles.filter((candle) => {
+    if (
+      !Number.isFinite(candle.time) ||
+      !Number.isFinite(candle.open) ||
+      !Number.isFinite(candle.high) ||
+      !Number.isFinite(candle.low) ||
+      !Number.isFinite(candle.close) ||
+      candle.time % seconds !== 0 ||
+      candle.open <= 0 ||
+      candle.close <= 0 ||
+      candle.low <= 0 ||
+      candle.high < Math.max(candle.open, candle.close) ||
+      candle.low > Math.min(candle.open, candle.close) ||
+      (candle.time + seconds) * 1000 > now ||
+      seen.has(candle.time)
+    ) {
+      return false;
+    }
+    seen.add(candle.time);
+    return true;
+  });
+}
+
+// ===== SYMBOL MAPPING =====
+
+// Dukascopy's free feed covers forex + crypto but NOT spot metals.
+// Metals go to Yahoo.
+const YAHOO_ONLY = ["XAU", "XAG"];
+
+function isYahooOnly(pair: string): boolean {
+  const upper = pair.toUpperCase();
+  return YAHOO_ONLY.some((m) => upper.includes(m));
+}
+
+function toDukascopySymbol(pair: string): string {
+  return pair.replace("/", "").toLowerCase();
+}
+
+export function toYahooSymbol(pair: string): string {
+  const upper = pair.toUpperCase();
+
+  if (upper.includes("XAU")) return "GC=F";
+  if (upper.includes("XAG")) return "SI=F";
+  if (upper.startsWith("BTC")) return "BTC-USD";
+  if (upper.startsWith("ETH")) return "ETH-USD";
+
+  const [base, quote] = upper.split("/");
+  if (base && quote) return `${base}${quote}=X`;
+
+  return "EURUSD=X";
+}
+
+// ===== TIMEFRAME MAPPING =====
+
+type DukascopyTimeframe =
+  | "m1"
+  | "m5"
+  | "m15"
+  | "m30"
+  | "h1"
+  | "h4"
+  | "d1"
+  | "mn1";
+
+interface DukascopyTfConfig {
+  dukascopyTimeframe: DukascopyTimeframe;
+  lookbackHours: number;
+}
+
+function timeframeToDukascopyConfig(timeframe: string): DukascopyTfConfig {
+  const map: Record<string, DukascopyTfConfig> = {
+    "1m": { dukascopyTimeframe: "m1", lookbackHours: 300 },
+    "5m": { dukascopyTimeframe: "m5", lookbackHours: 1500 },
+    "15m": { dukascopyTimeframe: "m15", lookbackHours: 4500 },
+    "30m": { dukascopyTimeframe: "m30", lookbackHours: 9000 },
+    "1H": { dukascopyTimeframe: "h1", lookbackHours: 18000 },
+    "4H": { dukascopyTimeframe: "h4", lookbackHours: 72000 },
+    "1D": { dukascopyTimeframe: "d1", lookbackHours: 7200 },
+    "1W": { dukascopyTimeframe: "mn1", lookbackHours: 86400 },
+  };
+  return map[timeframe] || map["1H"];
+}
+
+type YahooInterval = "1m" | "5m" | "15m" | "30m" | "60m" | "1d" | "1wk";
+
+interface YahooTfConfig {
+  yahooInterval: YahooInterval;
+  resampleFactor: number;
+  range: string;
+}
+
+function timeframeToYahooConfig(timeframe: string): YahooTfConfig {
+  const map: Record<string, YahooTfConfig> = {
+    "1m": { yahooInterval: "1m", resampleFactor: 1, range: "5d" },
+    "5m": { yahooInterval: "5m", resampleFactor: 1, range: "1mo" },
+    "15m": { yahooInterval: "15m", resampleFactor: 1, range: "1mo" },
+    "30m": { yahooInterval: "30m", resampleFactor: 1, range: "1mo" },
+    "1H": { yahooInterval: "60m", resampleFactor: 1, range: "3mo" },
+    "4H": { yahooInterval: "60m", resampleFactor: 4, range: "6mo" },
+    "1D": { yahooInterval: "1d", resampleFactor: 1, range: "2y" },
+    "1W": { yahooInterval: "1wk", resampleFactor: 1, range: "5y" },
+  };
+  return map[timeframe] || map["1H"];
+}
+
+// ===== RESAMPLE (4H from 60m) =====
+
+function resampleCandles(candles: Candle[], factor: number): Candle[] {
+  if (factor <= 1) return candles;
+
+  const bucketSeconds = 3600 * factor;
+  const groups = new Map<number, Candle[]>();
+  for (const candle of candles) {
+    const bucket = Math.floor(candle.time / bucketSeconds) * bucketSeconds;
+    const group = groups.get(bucket);
+    if (group) group.push(candle);
+    else groups.set(bucket, [candle]);
+  }
+
+  return [...groups.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([time, group]) => ({
+      time,
+      open: group[0].open,
+      close: group[group.length - 1].close,
+      high: Math.max(...group.map((c) => c.high)),
+      low: Math.min(...group.map((c) => c.low)),
+      volume: group.reduce((sum, c) => sum + c.volume, 0),
+      is_green: group[group.length - 1].close >= group[0].open,
+    }));
+}
+
+// ===== DUKASCOPY FETCH =====
+
+async function getCandlesFromDukascopy(
+  pair: string,
+  timeframe: string,
+  count: number
+): Promise<Candle[]> {
+  const config = timeframeToDukascopyConfig(timeframe);
+  const instrument = toDukascopySymbol(pair);
+
+  const now = new Date();
+  const from = new Date(now.getTime() - config.lookbackHours * 60 * 60 * 1000);
+
+  try {
+    const rawData: any = await Promise.race([
+      getHistoricalRates({
+        instrument: instrument as any,
+        dates: { from, to: now },
+        timeframe: config.dukascopyTimeframe as any,
+        format: "json",
+      }),
+      new Promise((_, reject) =>
+        setTimeout(
+          () => reject(new Error("Dukascopy fetch timeout (8s)")),
+          8000
+        )
+      ),
+    ]);
+
+    if (!rawData || !Array.isArray(rawData) || rawData.length === 0) {
+      console.error(`[candles] Dukascopy: no data for ${pair} ${timeframe}`);
+      return [];
+    }
+
+    const candles: Candle[] = rawData
+      .filter(
+        (d: any) =>
+          d.open != null && d.high != null && d.low != null && d.close != null
+      )
+      .map((d: any) => {
+        const open = Number(d.open);
+        const close = Number(d.close);
+        return {
+          time: Math.floor(Number(d.timestamp) / 1000),
+          open,
+          high: Number(d.high),
+          low: Number(d.low),
+          close,
+          volume: Number(d.volume ?? 0),
+          is_green: close > open,
+        };
+      });
+
+    if (candles.length === 0) {
+      console.error(`[candles] Dukascopy: zero valid candles ${pair} ${timeframe}`);
+      return [];
+    }
+
+    return candles.slice(-count);
+  } catch (e: any) {
+    console.error(
+      `[candles] Dukascopy fetch failed ${pair} ${timeframe}: ${e?.message}`
+    );
+    return [];
+  }
+}
+
+// ===== YAHOO FETCH =====
+
+export async function getCandlesFromYahoo(
+  pair: string,
+  timeframe: string,
+  count: number
+): Promise<Candle[]> {
+  const config = timeframeToYahooConfig(timeframe);
+  const symbol = toYahooSymbol(pair);
+
+  const url =
+    `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}` +
+    `?interval=${config.yahooInterval}&range=${config.range}`;
+
+  try {
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+        Accept: "application/json",
+      },
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!res.ok) {
+      console.error(`[candles] Yahoo HTTP ${res.status} for ${pair} ${timeframe}`);
+      return [];
+    }
+
+    const json: any = await res.json();
+    const result = json?.chart?.result?.[0];
+    if (!result) {
+      console.error(`[candles] Yahoo: no chart result for ${pair} ${timeframe}`);
+      return [];
+    }
+
+    const timestamps: number[] = result.timestamp ?? [];
+    const quote = result.indicators?.quote?.[0] ?? {};
+
+    const opens: (number | null)[] = quote.open ?? [];
+    const highs: (number | null)[] = quote.high ?? [];
+    const lows: (number | null)[] = quote.low ?? [];
+    const closes: (number | null)[] = quote.close ?? [];
+    const volumes: (number | null)[] = quote.volume ?? [];
+
+    if (timestamps.length === 0) {
+      console.error(`[candles] Yahoo: empty timestamps ${pair} ${timeframe}`);
+      return [];
+    }
+
+    const candles: Candle[] = [];
+    const bucketSeconds = TIMEFRAME_SECONDS[timeframe] ?? 604800;
+    for (let i = 0; i < timestamps.length; i++) {
+      const o = opens[i];
+      const h = highs[i];
+      const l = lows[i];
+      const c = closes[i];
+      if (o == null || h == null || l == null || c == null) continue;
+
+      const open = Number(o);
+      const close = Number(c);
+      candles.push({
+        time: Math.floor(Number(timestamps[i]) / bucketSeconds) * bucketSeconds,
+        open,
+        high: Number(h),
+        low: Number(l),
+        close,
+        volume: Number(volumes[i] ?? 0),
+        is_green: close > open,
+      });
+    }
+
+    if (candles.length === 0) {
+      console.error(`[candles] Yahoo: zero valid candles ${pair} ${timeframe}`);
+      return [];
+    }
+
+    const resampled = resampleCandles(candles, config.resampleFactor);
+    return resampled.slice(-count);
+  } catch (e: any) {
+    console.error(
+      `[candles] Yahoo fetch failed ${pair} ${timeframe}: ${e?.message}`
+    );
+    return [];
+  }
+}
+
+// ===== MAIN FETCH =====
+
+export async function getCandlesWithSource(
+  pair: string,
+  timeframe: string,
+  count: number = 300
+): Promise<CandleDataset> {
+  if (!TIMEFRAME_SECONDS[timeframe]) {
+    throw new Error("Unsupported timeframe");
+  }
+
+  if (!isYahooOnly(pair)) {
+    const duka = await getCandlesFromDukascopy(pair, timeframe, count);
+    if (duka.length > 0) {
+      return { candles: duka, source: "dukascopy", fetchedAt: Date.now() };
+    }
+    console.log(`[candles] ${pair} Dukascopy empty â†’ Yahoo fallback`);
+  }
+
+  const yahoo = await getCandlesFromYahoo(pair, timeframe, count);
+  if (yahoo.length > 0 && isYahooOnly(pair)) {
+    const quote = await getSwissquoteQuote(pair);
+    const rawPrice = yahoo[yahoo.length - 1].close;
+    if (quote && Number.isFinite(rawPrice) && rawPrice > 0) {
+      const basis = quote.price - rawPrice;
+      if (Math.abs(basis / quote.price) <= 0.05) {
+        return {
+          candles: yahoo.map((candle) => ({
+            ...candle,
+            open: candle.open + basis,
+            high: candle.high + basis,
+            low: candle.low + basis,
+            close: candle.close + basis,
+            is_green: candle.close >= candle.open,
+          })),
+          source: "yahoo",
+          fetchedAt: Date.now(),
+          basisAdjustment: {
+            source: "swissquote",
+            rawPrice,
+            quotePrice: quote.price,
+            basis,
+          },
+        };
+      }
+    }
+  }
+  return { candles: yahoo, source: "yahoo", fetchedAt: Date.now() };
+}
+
+export async function getCandles(
+  pair: string,
+  timeframe: string,
+  count: number = 300
+): Promise<Candle[]> {
+  const dataset = await getCandlesWithSource(pair, timeframe, count);
+  return dataset.candles;
+}
+
+// ===== HELPER: latest price only =====
+
+export async function getLatestPrice(pair: string): Promise<number | null> {
+  const candles = await getCandles(pair, "1H", 1);
+  if (candles.length === 0) return null;
+  return candles[candles.length - 1].close;
+}
+
+
+===== FILE: test-institutional-signal.cjs =====
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const Module = require("node:module");
+const path = require("node:path");
+const test = require("node:test");
+const ts = require("typescript");
+
+const root = path.resolve(__dirname);
+const originalResolve = Module._resolveFilename;
+Module._resolveFilename = function (request, parent, isMain, options) {
+  if (request.startsWith("@/")) {
+    request = path.join(root, "src", request.slice(2));
+  }
+  return originalResolve.call(this, request, parent, isMain, options);
+};
+require.extensions[".ts"] = function (module, filename) {
+  const source = fs.readFileSync(filename, "utf8");
+  const output = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+    },
+    fileName: filename,
+  }).outputText;
+  module._compile(output, filename);
+};
+
+const { buildInstitutionalSignal } = require(path.join(root, "src", "lib", "signal.ts"));
+const { detectMarketStructure, premiumDiscount } = require(path.join(root, "src", "lib", "market-structure.ts"));
+const { gateSignal } = require(path.join(root, "src", "lib", "subscription.ts"));
+
+const START = Math.floor(Date.UTC(2026, 0, 1) / 1000);
+const H1 = 60 * 60;
+
+function candle(time, open, high, low, close, volume = 100) {
+  return {
+    time,
+    open,
+    high,
+    low,
+    close,
+    volume,
+    is_green: close >= open,
+  };
+}
+
+function makeCandles() {
+  const candles = Array.from({ length: 120 }, (_, i) => {
+    const time = START + i * H1;
+    const base = 1.0918 + Math.sin(i / 5) * 0.0004;
+    return candle(time, base, base + 0.0005, base - 0.0005, base + 0.0001);
+  });
+  for (let i = 69; i <= 79; i++) {
+    candles[i] = candle(START + i * H1, 1.0930, 1.0935, 1.0928, 1.0932);
+  }
+  candles[80] = candle(START + 80 * H1, 1.0920, 1.0942, 1.0930, 1.0935);
+  for (let i = 81; i <= 88; i++) {
+    const high = i === 88 ? 1.0932 : 1.0934;
+    candles[i] = candle(START + i * H1, 1.0929, high, 1.0930, 1.0931);
+  }
+  candles[89] = candle(START + 89 * H1, 1.0940, 1.0942, 1.0925, 1.0932);
+  candles[90] = candle(START + 90 * H1, 1.0933, 1.0970, 1.0936, 1.0965, 900);
+  for (let i = 91; i < candles.length; i++) {
+    const close = 1.0964 + (i - 91) * 0.00008;
+    candles[i] = candle(START + i * H1, close - 0.0002, close + 0.0003, close - 0.0004, close);
+  }
+  return candles;
+}
+
+function mirrorCandle(value) {
+  return {
+    ...value,
+    open: 2.2 - value.open,
+    high: 2.2 - value.low,
+    low: 2.2 - value.high,
+    close: 2.2 - value.close,
+    is_green: value.close < value.open,
+  };
+}
+
+function makeFixture(timeframe = "1H") {
+  const candles = makeCandles();
+  const zone = {
+    type: "demand",
+    top: 1.0950,
+    bottom: 1.0920,
+    index: 10,
+    formedAt: candles[10].time,
+    swingHigh: 1.0950,
+    swingLow: 1.0920,
+    distanceToPrice: 0.0030,
+    atZone: false,
+  };
+  const profile = {
+    bins: [],
+    poc: 1.0940,
+    vah: 1.0970,
+    val: 1.0910,
+    totalVolume: 1000,
+    valueAreaPercent: 70,
+    source: "feed-volume",
+  };
+  return {
+    pair: "EUR/USD",
+    timeframe,
+    candles,
+    overlays: {
+      sdZones: [zone],
+      volumeProfile: profile,
+      structure: detectMarketStructure(candles),
+      premiumDiscount: premiumDiscount(candles, 60),
+    },
+    currentPrice: 1.0980,
+  };
+}
+
+function mirrorFixture(fixture) {
+  const candles = fixture.candles.map(mirrorCandle);
+  const zone = fixture.overlays.sdZones[0];
+  const profile = fixture.overlays.volumeProfile;
+  return {
+    pair: fixture.pair,
+    timeframe: fixture.timeframe,
+    candles,
+    overlays: {
+      sdZones: [{
+        ...zone,
+        type: "supply",
+        top: 2.2 - zone.bottom,
+        bottom: 2.2 - zone.top,
+        swingHigh: 2.2 - zone.swingLow,
+        swingLow: 2.2 - zone.swingHigh,
+      }],
+      volumeProfile: {
+        ...profile,
+        poc: 2.2 - profile.poc,
+        vah: 2.2 - profile.val,
+        val: 2.2 - profile.vah,
+      },
+      structure: detectMarketStructure(candles),
+      premiumDiscount: premiumDiscount(candles, 60),
+    },
+    currentPrice: 2.2 - fixture.currentPrice,
+  };
+}
+
+function makeDualFixture() {
+  const input = makeFixture("5m");
+  const candles = input.candles;
+  candles[106] = candle(START + 106 * H1, 1.0990, 1.1005, 1.0988, 1.1000);
+  candles[107] = candle(START + 107 * H1, 1.0996, 1.0999, 1.0993, 1.0995);
+  candles[108] = candle(START + 108 * H1, 1.0994, 1.0997, 1.0980, 1.0986);
+  candles[109] = candle(START + 109 * H1, 1.0988, 1.0992, 1.0984, 1.0990);
+  candles[110] = candle(START + 110 * H1, 1.1001, 1.1006, 1.1000, 1.1003);
+  candles[111] = candle(START + 111 * H1, 1.0992, 1.1001, 1.0991, 1.0998);
+  candles[112] = candle(START + 112 * H1, 1.0990, 1.0992, 1.0970, 1.0972);
+  for (let i = 113; i < candles.length; i++) {
+    const close = 1.0974 + (i - 113) * 0.00002;
+    candles[i] = candle(START + i * H1, close + 0.00005, close + 0.00015, close - 0.0001, close);
+  }
+  input.currentPrice = 1.0976;
+  input.overlays.structure = {
+    trend: "bullish",
+    lastEvent: {
+      type: "BOS",
+      direction: "bearish",
+      level: 1.0980,
+      index: 108,
+      time: candles[108].time,
+    },
+    events: [
+      {
+        type: "BOS",
+        direction: "bullish",
+        level: 1.0900,
+        index: 60,
+        time: candles[60].time,
+      },
+      {
+        type: "BOS",
+        direction: "bearish",
+        level: 1.0980,
+        index: 108,
+        time: candles[108].time,
+      },
+    ],
+    lastSwingHigh: {
+      kind: "high",
+      price: 1.1005,
+      index: 106,
+      time: candles[106].time,
+    },
+    lastSwingLow: {
+      kind: "low",
+      price: 1.0980,
+      index: 108,
+      time: candles[108].time,
+    },
+  };
+  input.overlays.premiumDiscount = premiumDiscount(candles, 60);
+  input.overlays.volumeProfile = {
+    ...input.overlays.volumeProfile,
+    poc: 1.0975,
+    vah: 1.1015,
+    val: 1.0935,
+  };
+  return input;
+}
+
+function expectNoSetup(input, reasonPattern) {
+  const result = buildInstitutionalSignal(input);
+  assert.equal(result.setup, null);
+  assert.deepEqual(result.setups, []);
+  if (reasonPattern) assert.match(result.reason, reasonPattern);
+}
+
+test("validated bullish setup emits a reachable POC BUY_LIMIT with exact R targets", () => {
+  const input = makeFixture();
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  const signal = result.setup;
+  assert.equal(signal.orderType, "limit");
+  assert.equal(signal.signalLabel, "BUY LIMIT");
+  assert.equal(signal.institutional.selection, "institutional");
+  assert.equal(signal.institutional.pocEntry, true);
+  assert.equal(signal.institutional.gates.fvgOverlap, true);
+  assert.equal(signal.entry, input.overlays.volumeProfile.poc);
+  assert.ok(signal.entry < input.currentPrice);
+  assert.ok(signal.stopLoss < signal.institutional.liquidityLevel);
+  assert.ok(signal.institutional.atrBuffer > 0);
+  const risk = signal.entry - signal.stopLoss;
+  assert.ok(Math.abs(signal.takeProfit1 - (signal.entry + risk)) < 1e-10);
+  assert.ok(Math.abs(signal.takeProfit2 - (signal.entry + risk * 1.5)) < 1e-10);
+  assert.ok(Math.abs(signal.takeProfit3 - (signal.entry + risk * 3)) < 1e-10);
+  assert.doesNotMatch(JSON.stringify(signal), /MARKET_(?:BUY|SELL)|"orderType":"market"/i);
+});
+
+test("mirrored validated bearish setup emits a reachable POC SELL_LIMIT", () => {
+  const input = mirrorFixture(makeFixture());
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.signalLabel, "SELL LIMIT");
+  assert.equal(result.setup.orderType, "limit");
+  assert.equal(result.setup.institutional.pocEntry, true);
+  assert.ok(result.setup.entry > input.currentPrice);
+});
+
+test("estimated range-proxy volume falls back without claiming feed-volume confirmation", () => {
+  const input = makeFixture();
+  input.overlays.volumeProfile.source = "range-proxy";
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.institutional.selection, "best-valid");
+  assert.equal(result.setup.institutional.gates.volumeProfile, false);
+  assert.equal(result.setup.orderType, "limit");
+});
+
+test("a fresh displaced order block without FVG uses a disclosed best-valid fallback", () => {
+  const input = makeFixture();
+  input.candles[88].high = 1.0940;
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.institutional.selection, "best-valid");
+  assert.equal(result.setup.institutional.gates.fvgOverlap, false);
+  assert.ok(result.setup.institutional.missedGates.includes("FVG overlap"));
+  assert.equal(result.setup.orderType, "limit");
+});
+
+test("a mitigated selected-timeframe order block is rejected", () => {
+  const input = makeFixture();
+  input.candles[105].low = input.overlays.sdZones[0].bottom;
+  expectNoSetup(input, /No fresh|No reachable/);
+});
+
+test("a limit that price has already crossed is never converted to market", () => {
+  const input = makeFixture();
+  input.currentPrice = 1.0900;
+  expectNoSetup(input, /No reachable/);
+});
+
+test("missing supply/demand overlap keeps a valid order-block signal", () => {
+  const input = makeFixture();
+  input.overlays.sdZones = [];
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.institutional.supplyDemand, null);
+  assert.ok(result.setup.institutional.missedGates.includes("supply/demand overlap"));
+});
+
+test("SMC disagreement selects a clearly labeled best-valid fallback", () => {
+  const input = makeFixture();
+  input.overlays.structure = {
+    trend: "neutral",
+    lastEvent: null,
+    events: [],
+    lastSwingHigh: null,
+    lastSwingLow: null,
+  };
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.institutional.selection, "best-valid");
+  assert.equal(result.setup.institutional.gates.structureAligned, false);
+  assert.equal(result.setup.confirmation.status, "partial");
+});
+
+test("selected timeframe controls analysis, entry, risk, and setup identity", () => {
+  const input = makeFixture("15m");
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.timeframe, "15m");
+  assert.equal(result.setup.riskTimeframe, "15m");
+  assert.equal(result.setup.institutional.analysisTimeframe, "15m");
+  assert.equal(result.setup.institutional.entryTimeframe, "15m");
+  assert.equal(result.setup.institutional.liquidityTimeframe, "15m");
+  assert.match(result.setup.setupId, /:15m:/);
+});
+
+test("the same selected-timeframe order block keeps a stable setup identity", () => {
+  const first = buildInstitutionalSignal(makeFixture()).setup;
+  const moved = makeFixture();
+  moved.currentPrice += 0.0002;
+  const second = buildInstitutionalSignal(moved).setup;
+  assert.ok(first && second);
+  assert.equal(first.setupId, second.setupId);
+});
+
+test("POC outside the block uses a 25% order-block entry", () => {
+  const input = makeFixture();
+  input.overlays.volumeProfile.poc = 1.0970;
+  const result = buildInstitutionalSignal(input);
+  assert.ok(result.setup, result.reason);
+  assert.equal(result.setup.institutional.pocEntry, false);
+  assert.notEqual(result.setup.entry, input.overlays.volumeProfile.poc);
+  assert.ok(result.setup.entry >= result.setup.zone.bottom);
+  assert.ok(result.setup.entry <= result.setup.zone.top);
+});
+
+test("no valid order block is fabricated when the chart has none", () => {
+  const input = makeFixture();
+  input.candles = Array.from({ length: 120 }, (_, i) =>
+    candle(START + i * H1, 1.0995, 1.1000, 1.0990, 1.0996),
+  );
+  input.overlays.structure = detectMarketStructure(input.candles);
+  input.overlays.premiumDiscount = premiumDiscount(input.candles, 60);
+  expectNoSetup(input, /No fresh, unmitigated/);
+});
+
+test("independent bullish and bearish blocks return two strict limit setups", () => {
+  const input = makeDualFixture();
+  const result = buildInstitutionalSignal(input);
+  assert.equal(result.setups.length, 2, result.reason);
+  assert.equal(result.setup, result.setups[0]);
+  assert.deepEqual(result.setups.map((setup) => setup.signalLabel).sort(), ["BUY LIMIT", "SELL LIMIT"]);
+  assert.equal(new Set(result.setups.map((setup) => setup.setupId)).size, 2);
+  for (const setup of result.setups) {
+    assert.equal(setup.orderType, "limit");
+    assert.equal(setup.timeframe, "5m");
+    assert.equal(setup.riskTimeframe, "5m");
+    assert.equal(setup.institutional.analysisTimeframe, "5m");
+    assert.equal(setup.institutional.entryTimeframe, "5m");
+    assert.equal(setup.institutional.liquidityTimeframe, "5m");
+    assert.equal(setup.institutional.selection, "institutional");
+    assert.equal(setup.institutional.gates.fvgOverlap, true);
+    assert.equal(setup.institutional.gates.structureAligned, true);
+    assert.equal(setup.institutional.gates.volumeProfile, true);
+    const risk = Math.abs(setup.entry - setup.stopLoss);
+    assert.ok(Math.abs(setup.takeProfit1 - (setup.entry + (setup.direction === "long" ? 1 : -1) * risk)) < 1e-10);
+    assert.ok(Math.abs(setup.takeProfit2 - (setup.entry + (setup.direction === "long" ? 1 : -1) * risk * 1.5)) < 1e-10);
+    assert.ok(Math.abs(setup.takeProfit3 - (setup.entry + (setup.direction === "long" ? 1 : -1) * risk * 3)) < 1e-10);
+  }
+  assert.doesNotMatch(JSON.stringify(result.setups), /"orderType":"market"/i);
+});
+
+test("an opposite block without institutional FVG confirmation cannot create a dual order", () => {
+  const input = makeDualFixture();
+  input.candles[110].low = 1.0990;
+  const result = buildInstitutionalSignal(input);
+  assert.equal(result.setups.length, 1, result.reason);
+  assert.equal(result.setup?.direction, "long");
+  assert.equal(result.setup?.institutional.gates.fvgOverlap, true);
+});
+
+test("a mitigated opposite block leaves only the valid side", () => {
+  const input = makeDualFixture();
+  input.candles[116].high = 1.1000;
+  const result = buildInstitutionalSignal(input);
+  assert.equal(result.setups.length, 1, result.reason);
+  assert.equal(result.setup?.direction, "long");
+  assert.equal(result.setup?.signalLabel, "BUY LIMIT");
+});
+
+test("subscription gating applies to both returned signals", () => {
+  const setups = buildInstitutionalSignal(makeDualFixture()).setups;
+  const payload = {
+    signal: {
+      takeProfit1Price: 1,
+      takeProfit2Price: 2,
+      takeProfit3Price: 3,
+      rewardPips2: 20,
+      riskReward3: "3.0",
+      tradeManagement: ["hidden"],
+    },
+    signals: setups.map(() => ({
+      takeProfit1Price: 1,
+      takeProfit2Price: 2,
+      takeProfit3Price: 3,
+      rewardPips2: 20,
+      riskReward3: "3.0",
+      tradeManagement: ["hidden"],
+    })),
+  };
+  const gated = gateSignal(payload, "free");
+  for (const signal of [gated.signal, ...gated.signals]) {
+    assert.equal(signal.takeProfit1Price, 1);
+    assert.equal(signal.takeProfit2Price, null);
+    assert.equal(signal.takeProfit3Price, null);
+    assert.equal(signal.rewardPips2, null);
+    assert.equal(signal.riskReward3, null);
+    assert.deepEqual(signal.tradeManagement, []);
+  }
+});
+
