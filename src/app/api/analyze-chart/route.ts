@@ -44,13 +44,15 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
+    // ---- SAME CANDLE WINDOW as /api/test-candles (no extra re-slice) ----
     const [h1Data, m5Data] = await Promise.all([
       getCandlesWithSource(pair, "1H", 200),
       getCandlesWithSource(pair, timeframe, 300),
     ]);
 
-    const h1Candles = getClosedCandles(h1Data.candles, "1H").slice(-200);
-    const m5Candles = getClosedCandles(m5Data.candles, timeframe).slice(-300);
+    // Use the raw arrays as-is (getCandlesWithSource already returns closed candles).
+    const h1Candles = (h1Data.candles ?? []).slice(-200);
+    const m5Candles = (m5Data.candles ?? []).slice(-300);
 
     if (h1Candles.length < 50 || m5Candles.length < 50) {
       return NextResponse.json(
@@ -62,9 +64,14 @@ export async function POST(request: Request) {
     const h1Structure = detectMarketStructure(h1Candles);
     const m5Overlays = computeOverlays(pair, m5Candles);
 
+    const sdZones = (m5Overlays as any).sdZones ?? [];
+    console.log(
+      `[analyze-chart] ${pair} ${timeframe} · candles=${m5Candles.length} · sdZones=${sdZones.length} (${sdZones.map((z: any) => z.type).join(",")}) · H1=${h1Structure.trend}`,
+    );
+
     const mtf: MTFContext = {
       h1Structure,
-      h1Zones: (m5Overlays as any).sdZones ?? [],
+      h1Zones: sdZones,
     };
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
