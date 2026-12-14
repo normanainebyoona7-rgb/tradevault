@@ -41,8 +41,6 @@ const PAIRS = [
   "XAU/USD", "XAG/USD", "BTC/USD", "ETH/USD", "GBP/JPY",
 ];
 
-/* ---------- presentational helpers ---------- */
-
 const PANEL = "rounded-2xl border border-border bg-card p-5 shadow-card";
 const ROW = "rounded-xl border border-border bg-card p-4";
 const INPUT =
@@ -161,18 +159,15 @@ export default function AdminPage() {
   const [analyticsData, setAnalyticsData] = useState<any>(null);
   const [loadingAnalytics, setLoadingAnalytics] = useState(false);
 
-  /* ---- Kill switch state ---- */
   const [aiEnabled, setAiEnabled] = useState(true);
   const [aiDisabledMessage, setAiDisabledMessage] = useState("");
   const [aiSaving, setAiSaving] = useState(false);
   const [aiNotice, setAiNotice] = useState("");
 
-  /* ---- Activity state ---- */
   const [activityData, setActivityData] = useState<any>(null);
   const [loadingActivity, setLoadingActivity] = useState(false);
   const [activityError, setActivityError] = useState("");
 
-  /* ---- Broker state ---- */
   const [broker, setBroker] = useState<any>(null);
   const [brokerExecutions, setBrokerExecutions] = useState<any[]>([]);
   const [executorConfigured, setExecutorConfigured] = useState(false);
@@ -199,7 +194,6 @@ export default function AdminPage() {
     symbolSuffix: "",
   });
 
-  /* ---- Manual trade form ---- */
   const [manualTrade, setManualTrade] = useState({
     pair: "EUR/USD",
     direction: "long",
@@ -682,7 +676,6 @@ export default function AdminPage() {
     }
   };
 
-  /* --- UPDATED: all user actions now go through POST /api/admin/users --- */
   const adminUserAction = async (payload: any) => {
     setUserActionNotice("");
     try {
@@ -720,7 +713,6 @@ export default function AdminPage() {
     }
   };
 
-  /* --- NEW: approve/reject upgrade requests --- */
   const handleUpgradeAction = async (requestId: string, action: "approve" | "reject") => {
     setUserActionNotice("");
     try {
@@ -849,7 +841,6 @@ export default function AdminPage() {
         </div>
       </div>
 
-      {/* ======= GLOBAL AI KILL SWITCH ======= */}
       <div
         className={`${PANEL} ${
           aiEnabled
@@ -923,7 +914,6 @@ export default function AdminPage() {
         })}
       </div>
 
-      {/* ======= AUTO ======= */}
       {activeTab === "auto" && (
         <div className={PANEL}>
           <div className="mb-1 flex items-center gap-2">
@@ -1036,15 +1026,11 @@ export default function AdminPage() {
                       <p>SL: <strong className="text-rose-600 dark:text-rose-400">{fmtPrice(signal.stopLossPrice)}</strong></p>
                       <p>Risk: <strong>{signal.riskPips} pips</strong></p>
                       <p>TP1 · 1.5R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit1Price)}</strong></p>
-                      <p>R:R1: <strong className="text-emerald-600 dark:text-emerald-400">1:1.5</strong></p>
-                      <p>TP2 · 2.5R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit2Price)}</strong></p>
-                      <p>R:R2: <strong className="text-emerald-600 dark:text-emerald-400">1:2.5</strong></p>
-                      <p>TP3 · 4.0R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit3Price)}</strong></p>
-                      <p>R:R3: <strong className="text-emerald-600 dark:text-emerald-400">1:4</strong></p>
+                      <p>TP2 · 2R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit2Price)}</strong></p>
+                      <p>TP3 · 3R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit3Price)}</strong></p>
                       <p className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1">
-                        TP4 · 6.0R · FINAL: <strong className="text-sky-600 dark:text-sky-400">{fmtPrice(signal.takeProfit4Price)}</strong>
+                        TP4 · 3.5R · FINAL: <strong className="text-sky-600 dark:text-sky-400">{fmtPrice(signal.takeProfit4Price)}</strong>
                       </p>
-                      <p>R:R4: <strong className="text-sky-600 dark:text-sky-400">1:6</strong></p>
                     </div>
                   </Section>
 
@@ -1071,7 +1057,6 @@ export default function AdminPage() {
         </div>
       )}
 
-      {/* ======= SIGNALS ======= */}
       {activeTab === "signals" && (
         <div className="space-y-4">
           <button onClick={() => setShowAddSignal(true)} className={BTN_PRIMARY}>
@@ -1159,10 +1144,8 @@ export default function AdminPage() {
         </div>
       )}
 
-      {/* ======= USERS ======= */}
       {activeTab === "users" && (
         <div className="space-y-4">
-          {/* --- NEW: Pending upgrade requests --- */}
           {pendingRequests.length > 0 && (
             <div className={PANEL}>
               <div className="mb-3 flex items-center justify-between gap-2">
@@ -1305,7 +1288,6 @@ export default function AdminPage() {
         </div>
       )}
 
-      {/* ======= ANALYTICS ======= */}
       {activeTab === "analytics" && (
         <div className="space-y-6">
           {loadingAnalytics && (
@@ -1386,7 +1368,6 @@ export default function AdminPage() {
         </div>
       )}
 
-      {/* ======= ACTIVITY ======= */}
       {activeTab === "activity" && (
         <div className="space-y-4">
           <div className={PANEL}>
@@ -1549,7 +1530,6 @@ export default function AdminPage() {
         </div>
       )}
 
-      {/* ======= BROKER ======= */}
       {activeTab === "broker" && (
         <div className="space-y-4">
           <div className={PANEL}>
@@ -2030,7 +2010,6 @@ export default function AdminPage() {
         </div>
       )}
 
-      {/* ======= modals ======= */}
       {showAddSignal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
           <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-border bg-card p-5 shadow-card sm:p-6">
