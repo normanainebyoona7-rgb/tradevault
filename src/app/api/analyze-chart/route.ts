@@ -5,7 +5,7 @@ import { computeOverlays } from "@/lib/overlays";
 import { buildInstitutionalSignal, type MTFContext, type AnalysisTimeframe } from "@/lib/signal";
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
-import { detectMarketStructure, detectLiquiditySweeps } from "@/lib/market-structure";
+import { detectMarketStructure } from "@/lib/market-structure";
 import { gateSignal, resolveTier } from "@/lib/subscription";
 import { isAdminEmail } from "@/lib/admin";
 import { dbConnect } from "@/lib/db/mongodb";
@@ -27,63 +27,43 @@ export async function POST(request: Request) {
     if (!body) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
 
     const pair = String(body.pair || "EUR/USD");
+    const timeframe = String(body.timeframe || "5m") as AnalysisTimeframe;
     const userTier = resolveTier(session as any);
     if (!PAIRS.includes(pair)) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
-    // Fetch H1, M15, M5
-    const [h1Data, m15Data, m5Data] = await Promise.all([
-      getCandlesWithSource(pair, "1H", 200),
-      getCandlesWithSource(pair, "15m", 300),
-      getCandlesWithSource(pair, "5m", 300),
-    ]);
+    const data = await getCandlesWithSource(pair, timeframe, 300);
+    const candles = getClosedCandles(data.candles, timeframe);
 
-    const h1Candles = getClosedCandles(h1Data.candles, "1H");
-    const m15Candles = getClosedCandles(m15Data.candles, "15m");
-    const m5Candles = getClosedCandles(m5Data.candles, "5m");
-
-    if (h1Candles.length < 50 || m15Candles.length < 50 || m5Candles.length < 100) {
-      return NextResponse.json({ error: "Insufficient data across timeframes" }, { status: 409 });
+    if (candles.length < 50) {
+      return NextResponse.json({ error: "Insufficient data" }, { status: 409 });
     }
 
-    const h1Structure = detectMarketStructure(h1Candles);
-    const h1Overlays = computeOverlays(pair, h1Candles);
-    const m15Overlays = computeOverlays(pair, m15Candles);
-    const m5Overlays = computeOverlays(pair, m5Candles);
+    const structure = detectMarketStructure(candles);
+    const overlays = computeOverlays(pair, candles);
 
     const mtf: MTFContext = {
-      d1Trend: "neutral",
-      h4Zone: null,
-      h1Liquidity: (h1Overlays as any).liquidityZones ?? [],
-      h1Poc: (h1Overlays as any).volumeProfile?.poc ?? null,
-      m5Structure: (m5Overlays as any).structure ?? detectMarketStructure(m5Candles),
-      m5Sweeps: detectLiquiditySweeps(m5Candles),
-      m5Fvgs: (m5Overlays as any).fvgs ?? [],
-      h1Structure,
-      h1Zones: (h1Overlays as any).sdZones ?? [],
+      h1Structure: structure,
+      h1Zones: (overlays as any).sdZones ?? [],
     };
 
-    const currentPrice = m5Candles[m5Candles.length - 1].close;
+    const currentPrice = candles[candles.length - 1].close;
     const verifiedPrice = await getVerifiedPrice(pair, {
       price: currentPrice,
-      source: m5Data.source,
-      timeframe: "5m",
-      time: m5Candles[m5Candles.length - 1].time,
+      source: data.source,
+      timeframe,
+      time: candles[candles.length - 1].time,
     });
 
     const result = buildInstitutionalSignal({
       pair,
-      timeframe: "5m",
-      candles: m5Candles,
-      overlays: m5Overlays,
+      timeframe,
+      candles,
+      overlays,
       verifiedPrice,
       currentPrice,
       mtf,
-      h1Candles,
-      h1Overlays,
-      m15Candles,
-      m15Overlays,
     });
 
     if (!result.setup) {
@@ -96,6 +76,7 @@ export async function POST(request: Request) {
     }
 
     const primary = result.setup;
+
     const mapSignal = (s: any) => ({
       direction: s.direction,
       orderType: s.orderType,
@@ -112,31 +93,23 @@ export async function POST(request: Request) {
       confidenceScore: s.score,
       notes: s.notes,
       institutional: s.institutional,
-      fibonacci: s.fibonacci,
-      setupId: s.setupId,
-      zone: s.zone,
+      setupId: `setup-${Date.now()}`,
+      zone: s.zone || { top: s.entry + 0.001, bottom: s.entry - 0.001, formedAt: Date.now() }, // Safe fallback zone
     });
 
     const payload = {
       status: "signal",
-      analysis:
-        `🎯 MTF SETUP\n` +
-        `Order: ${primary.signalLabel} @ ${primary.entry}\n` +
-        `SL: ${primary.stopLoss}\n` +
-        `TP1: ${primary.takeProfit1}\n` +
-        `TP2: ${primary.takeProfit2}\n` +
-        `TP3: ${primary.takeProfit3}\n` +
-        `TP4: ${primary.takeProfit4}`,
+      analysis: `🎯 ${primary.signalLabel}\nEntry: ${primary.entry}\nSL: ${primary.stopLoss}\nTP1: ${primary.takeProfit1}`,
       mtf,
       signal: mapSignal(primary),
-      signals: [primary].map(mapSignal),
+      signals: [mapSignal(primary)],
     };
 
     try {
       await AnalysisEvent.create({
         userEmail: String((session as any)?.email ?? "unknown"),
         userName: String((session as any)?.name ?? ""),
-        pair, timeframe: "5m",
+        pair, timeframe,
         direction: primary.direction,
         tierAtTime: userTier,
       });
