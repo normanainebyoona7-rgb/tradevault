@@ -20,9 +20,12 @@ export interface TradingSignal {
   entry: number;
   stopLoss: number;
   takeProfit1: number;
+  takeProfit2: number;
+  takeProfit3: number;
+  takeProfit4: number;
   riskPips: number;
-  rewardPips: number;
-  riskReward: string;
+  rewardPips: [number, number, number, number];
+  riskReward: [string, string, string, string];
   confidence: "HIGH" | "MEDIUM";
   score: number;
   notes: string[];
@@ -74,7 +77,8 @@ function roundTo(pair: string, v: number): number {
 // HTF bias: H1 structure (bullish -> longs only, bearish -> shorts only)
 // Entry: M5 fresh S&D zone (limit order on the correct side of price)
 // SL: behind H1 recent swing (liquidity) + ATR buffer
-// TP: opposite H1 swing (liquidity target), min 1:1.5 RR
+// TP1: opposite H1 swing (liquidity target), min 1:1.5 RR
+// TP2–TP4: R-multiples (gated by tier in subscription.ts)
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { candles, currentPrice, pair, mtf } = input;
@@ -100,7 +104,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   }
 
   // 2. FRESH SUPPLY/DEMAND ZONE ON M5
-  // computeOverlays() -> detectZones() already strips out broken/mitigated zones.
   const zones = input.overlays.sdZones ?? [];
   const targetZoneType = direction === "long" ? "demand" : "supply";
   const validZones = zones.filter((z) => z.type === targetZoneType);
@@ -109,15 +112,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     return { setup: null, reason: `No fresh M5 ${targetZoneType} zone available.`, notes: [] };
   }
 
-  // Pick the zone closest to current price (fresh, relevant)
   const zone = [...validZones].sort(
     (a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top),
   )[0];
 
-  // Entry at the proximal edge of the zone: top of demand, bottom of supply
   let entry = direction === "long" ? zone.top : zone.bottom;
 
-  // 3. STOP LOSS BEHIND H1 LIQUIDITY (recent H1 swing)
+  // 3. STOP LOSS BEHIND H1 LIQUIDITY
   const h1Swings = detectSwingPoints(input.h1Candles, 2);
   const recentH1Swing =
     direction === "long"
@@ -136,13 +137,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   let stopLoss =
     direction === "long" ? recentH1Swing.price - slBuffer : recentH1Swing.price + slBuffer;
 
-  // Never tighter than 1 ATR from entry
   const minDistance = atr * 1.0;
   if (Math.abs(entry - stopLoss) < minDistance) {
     stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
   }
 
-  // 4. SINGLE TAKE PROFIT AT OPPOSITE H1 LIQUIDITY
+  // 4. TAKE PROFITS (TP1 = H1 liquidity target, TP2-TP4 = R-multiples)
   const recentH1Target =
     direction === "long"
       ? h1Swings
@@ -156,16 +156,21 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     return { setup: null, reason: "No H1 liquidity target available for TP.", notes: [] };
   }
 
+  const risk = Math.abs(entry - stopLoss);
   let takeProfit1 = recentH1Target.price;
 
-  // Enforce minimum 1:1.5 RR
-  const risk = Math.abs(entry - stopLoss);
+  // Enforce minimum 1:1.5 RR on TP1
   const minReward = risk * 1.5;
   if (direction === "long" && takeProfit1 - entry < minReward) {
     takeProfit1 = entry + minReward;
   } else if (direction === "short" && entry - takeProfit1 < minReward) {
     takeProfit1 = entry - minReward;
   }
+
+  const sign = direction === "long" ? 1 : -1;
+  const takeProfit2 = entry + sign * risk * 2.5;
+  const takeProfit3 = entry + sign * risk * 4.0;
+  const takeProfit4 = entry + sign * risk * 6.0;
 
   // 5. LIMIT ORDER MUST STILL BE REACHABLE
   if (direction === "long" && entry >= currentPrice) {
@@ -176,8 +181,22 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   }
 
   const riskPips = Math.round(risk / pipSize(pair));
-  const rewardPips = Math.round(Math.abs(entry - takeProfit1) / pipSize(pair));
-  const rr = `1:${(rewardPips / (riskPips || 1)).toFixed(1)}`;
+  const toPips = (p: number) => Math.round(Math.abs(p - entry) / pipSize(pair));
+
+  const rewardPips: [number, number, number, number] = [
+    toPips(takeProfit1),
+    toPips(takeProfit2),
+    toPips(takeProfit3),
+    toPips(takeProfit4),
+  ];
+
+  const rr = (r: number) => `1:${(r / (riskPips || 1)).toFixed(1)}`;
+  const riskReward: [string, string, string, string] = [
+    rr(rewardPips[0]),
+    rr(rewardPips[1]),
+    rr(rewardPips[2]),
+    rr(rewardPips[3]),
+  ];
 
   return {
     setup: {
@@ -190,9 +209,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       entry: roundTo(pair, entry),
       stopLoss: roundTo(pair, stopLoss),
       takeProfit1: roundTo(pair, takeProfit1),
+      takeProfit2: roundTo(pair, takeProfit2),
+      takeProfit3: roundTo(pair, takeProfit3),
+      takeProfit4: roundTo(pair, takeProfit4),
       riskPips,
       rewardPips,
-      riskReward: rr,
+      riskReward,
       confidence: "HIGH",
       score: 100,
       notes: [
@@ -200,7 +222,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         `M5 ${targetZoneType.toUpperCase()} zone: ${roundTo(pair, zone.bottom)} – ${roundTo(pair, zone.top)}`,
         `Entry: ${roundTo(pair, entry)} (limit at zone edge)`,
         `SL: ${roundTo(pair, stopLoss)} (behind H1 liquidity + 0.5 ATR)`,
-        `TP: ${roundTo(pair, takeProfit1)} (opposite H1 liquidity)`,
+        `TP1: ${roundTo(pair, takeProfit1)} (opposite H1 liquidity)`,
       ],
       zone,
       institutional: {
@@ -208,7 +230,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         setupTimeframe: "5m",
         entryTimeframe: "5m",
         slSource: "h1-swing",
-        tpSources: ["liquidity"],
+        tpSources: ["liquidity", "ratio", "ratio", "ratio"],
         directionSource: "H1",
       },
     },

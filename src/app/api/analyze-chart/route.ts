@@ -1,3 +1,4 @@
+// src/app/api/analyze-chart/route.ts
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
 import { getCandlesWithSource, getClosedCandles } from "@/lib/data/candles";
@@ -6,7 +7,7 @@ import { buildInstitutionalSignal, type MTFContext, type AnalysisTimeframe } fro
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
 import { detectMarketStructure } from "@/lib/market-structure";
-import { gateSignal, resolveTier } from "@/lib/subscription";
+import { gateSignal, resolveTierFromDb } from "@/lib/subscription";
 import { isAdminEmail } from "@/lib/admin";
 import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
@@ -30,14 +31,19 @@ export async function POST(request: Request) {
     if (!body) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
 
     const pair = String(body.pair || "EUR/USD");
-    const timeframe = "5m" as AnalysisTimeframe; // M5 entry timeframe
-    const userTier = resolveTier(session as any);
+    const timeframe = "5m" as AnalysisTimeframe;
+
+    const userId =
+      (session as any)?.userId ||
+      (session as any)?.id ||
+      (session as any)?.user?._id ||
+      (session as any)?._id;
+    const userTier = await resolveTierFromDb(String(userId || ""));
 
     if (!PAIRS.includes(pair)) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
-    // Fetch H1 (bias + liquidity) and M5 (zones + entry)
     const [h1Data, m5Data] = await Promise.all([
       getCandlesWithSource(pair, "1H", 200),
       getCandlesWithSource(pair, timeframe, 300),
@@ -100,6 +106,9 @@ export async function POST(request: Request) {
       entryPrice: s.entry,
       stopLossPrice: s.stopLoss,
       takeProfit1Price: s.takeProfit1,
+      takeProfit2Price: s.takeProfit2,
+      takeProfit3Price: s.takeProfit3,
+      takeProfit4Price: s.takeProfit4,
       riskPips: s.riskPips,
       rewardPips: s.rewardPips,
       riskReward: s.riskReward,
@@ -113,7 +122,7 @@ export async function POST(request: Request) {
 
     const payload = {
       status: "signal",
-      analysis: `🎯 ${primary.signalLabel}\nEntry: ${primary.entry}\nSL: ${primary.stopLoss}\nTP: ${primary.takeProfit1}`,
+      analysis: `🎯 ${primary.signalLabel}\nEntry: ${primary.entry}\nSL: ${primary.stopLoss}\nTP1: ${primary.takeProfit1}`,
       mtf,
       signal: mapSignal(primary),
       signals: [mapSignal(primary)],

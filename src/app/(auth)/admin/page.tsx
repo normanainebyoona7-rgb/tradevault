@@ -15,18 +15,13 @@ import {
   Gem,
   KeyRound,
   Layers,
-  Link2,
   Loader2,
   Lock,
-  LocateFixed,
-  Percent,
-  Plug,
   Plus,
-  Radar,
+  Plug,
   Settings,
   Shield,
   ShieldOff,
-  StickyNote,
   Target,
   Timer,
   Trash2,
@@ -61,6 +56,8 @@ const BTN_DANGER =
   "inline-flex items-center justify-center gap-2 rounded-lg border border-rose-500/40 px-3 py-1.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-500/10 dark:text-rose-400";
 const BTN_CHIP =
   "inline-flex items-center justify-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-xs font-semibold text-foreground transition hover:bg-accent";
+const BTN_SUCCESS =
+  "inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-500/10 dark:text-emerald-400";
 const BADGE_BASE = "inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold";
 const BADGE_POSITIVE = `${BADGE_BASE} bg-emerald-500/15 text-emerald-700 dark:text-emerald-400`;
 const BADGE_NEGATIVE = `${BADGE_BASE} bg-rose-500/15 text-rose-700 dark:text-rose-400`;
@@ -145,6 +142,7 @@ export default function AdminPage() {
 
   const [signals, setSignals] = useState<any[]>([]);
   const [users, setUsers] = useState<any[]>([]);
+  const [pendingRequests, setPendingRequests] = useState<any[]>([]);
   const [activeTab, setActiveTab] = useState<
     "auto" | "signals" | "users" | "analytics" | "activity" | "broker"
   >("auto");
@@ -234,6 +232,8 @@ export default function AdminPage() {
     tier: "free",
   });
 
+  const [userActionNotice, setUserActionNotice] = useState("");
+
   useEffect(() => {
     const checkMobile = () => setIsMobile(window.innerWidth < 768);
     checkMobile();
@@ -299,7 +299,10 @@ export default function AdminPage() {
     try {
       const response = await fetch("/api/admin/users");
       const data = await response.json();
-      if (response.ok && data.users) setUsers(data.users);
+      if (response.ok) {
+        if (data.users) setUsers(data.users);
+        if (data.pending) setPendingRequests(data.pending);
+      }
     } catch (error) {
       console.error("Failed to load users:", error);
     }
@@ -679,41 +682,62 @@ export default function AdminPage() {
     }
   };
 
-  const activateUser = async (userId: string, tier: string) => {
+  /* --- UPDATED: all user actions now go through POST /api/admin/users --- */
+  const adminUserAction = async (payload: any) => {
+    setUserActionNotice("");
     try {
-      await fetch(`/api/admin/users/${userId}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tier, durationDays: tier === "free" ? 5 : 30 }),
-      });
-      loadUsers();
-    } catch (error) {
-      console.error("Failed to activate user:", error);
-    }
-  };
-
-  const deleteUser = async (userId: string) => {
-    try {
-      await fetch(`/api/admin/users/${userId}`, { method: "DELETE" });
-      loadUsers();
-    } catch (error) {
-      console.error("Failed to delete user:", error);
-    }
-  };
-
-  const toggleBan = async (userId: string, currentlyBanned: boolean) => {
-    const reason = currentlyBanned
-      ? ""
-      : window.prompt("Reason for ban (optional):") ?? "";
-    try {
-      await fetch(`/api/admin/users/${userId}/ban`, {
+      const response = await fetch("/api/admin/users", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ banned: !currentlyBanned, reason }),
+        body: JSON.stringify(payload),
       });
+      const data = await response.json();
+      if (!response.ok) {
+        setUserActionNotice(data.error || "Action failed");
+        return;
+      }
+      setUserActionNotice("Done");
       loadUsers();
-    } catch (error) {
-      console.error("Failed to toggle ban:", error);
+    } catch (error: any) {
+      setUserActionNotice(error?.message || "Action failed");
+    }
+  };
+
+  const setUserTier = (userId: string, tier: "free" | "vip" | "vvip") =>
+    adminUserAction({ action: "setTier", userId, tier });
+
+  const deleteUser = (userId: string) => {
+    if (!window.confirm("Delete this user permanently? This cannot be undone.")) return;
+    adminUserAction({ action: "delete", userId });
+  };
+
+  const toggleBan = (userId: string, currentlyBanned: boolean) => {
+    if (currentlyBanned) {
+      adminUserAction({ action: "unban", userId });
+    } else {
+      const reason = window.prompt("Reason for ban (optional):") ?? "";
+      adminUserAction({ action: "ban", userId, reason });
+    }
+  };
+
+  /* --- NEW: approve/reject upgrade requests --- */
+  const handleUpgradeAction = async (requestId: string, action: "approve" | "reject") => {
+    setUserActionNotice("");
+    try {
+      const response = await fetch("/api/admin/approve-upgrade", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requestId, action }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        setUserActionNotice(data.error || "Action failed");
+        return;
+      }
+      setUserActionNotice(action === "approve" ? "Request approved" : "Request rejected");
+      loadUsers();
+    } catch (error: any) {
+      setUserActionNotice(error?.message || "Action failed");
     }
   };
 
@@ -1015,12 +1039,12 @@ export default function AdminPage() {
                       <p>R:R1: <strong className="text-emerald-600 dark:text-emerald-400">1:1.5</strong></p>
                       <p>TP2 · 2.5R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit2Price)}</strong></p>
                       <p>R:R2: <strong className="text-emerald-600 dark:text-emerald-400">1:2.5</strong></p>
-                      <p>TP3 · 3.0R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit3Price)}</strong></p>
-                      <p>R:R3: <strong className="text-emerald-600 dark:text-emerald-400">1:3</strong></p>
+                      <p>TP3 · 4.0R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit3Price)}</strong></p>
+                      <p>R:R3: <strong className="text-emerald-600 dark:text-emerald-400">1:4</strong></p>
                       <p className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1">
-                        TP4 · 4.0R · FINAL: <strong className="text-sky-600 dark:text-sky-400">{fmtPrice(signal.takeProfit4Price)}</strong>
+                        TP4 · 6.0R · FINAL: <strong className="text-sky-600 dark:text-sky-400">{fmtPrice(signal.takeProfit4Price)}</strong>
                       </p>
-                      <p>R:R4: <strong className="text-sky-600 dark:text-sky-400">1:4</strong></p>
+                      <p>R:R4: <strong className="text-sky-600 dark:text-sky-400">1:6</strong></p>
                     </div>
                   </Section>
 
@@ -1138,10 +1162,84 @@ export default function AdminPage() {
       {/* ======= USERS ======= */}
       {activeTab === "users" && (
         <div className="space-y-4">
-          <button onClick={() => setShowAddUser(true)} className={BTN_PRIMARY}>
-            <Plus className="h-4 w-4" />
-            Add user
-          </button>
+          {/* --- NEW: Pending upgrade requests --- */}
+          {pendingRequests.length > 0 && (
+            <div className={PANEL}>
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <h2 className="flex items-center gap-2 text-base font-bold tracking-tight">
+                  <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  Pending upgrade requests ({pendingRequests.length})
+                </h2>
+              </div>
+              <div className="overflow-x-auto">
+                <table className={TABLE}>
+                  <thead>
+                    <tr className={THEAD_ROW}>
+                      <th className={TH}>User</th>
+                      <th className={TH}>Requested tier</th>
+                      <th className={TH}>Proof</th>
+                      <th className={TH}>When</th>
+                      <th className={TH}>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pendingRequests.map((req: any) => (
+                      <tr key={req._id} className={TBODY_ROW}>
+                        <td className={TD}>
+                          <p className="font-semibold">{req.userEmail}</p>
+                          <p className="text-xs text-muted-foreground">{req.userId}</p>
+                        </td>
+                        <td className={TD}>
+                          <span className={req.requestedTier === "vvip" ? BADGE_POSITIVE : BADGE_NEUTRAL}>
+                            {String(req.requestedTier).toUpperCase()}
+                          </span>
+                        </td>
+                        <td className={`${TD} max-w-[200px] truncate text-xs text-muted-foreground`} title={req.paymentProof || ""}>
+                          {req.paymentProof || "—"}
+                        </td>
+                        <td className={`${TD} whitespace-nowrap text-xs text-muted-foreground`}>
+                          {new Date(req.createdAt).toLocaleString()}
+                        </td>
+                        <td className={TD}>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              onClick={() => handleUpgradeAction(req._id, "approve")}
+                              className={BTN_SUCCESS}
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              Approve
+                            </button>
+                            <button
+                              onClick={() => handleUpgradeAction(req._id, "reject")}
+                              className={BTN_DANGER}
+                            >
+                              <X className="h-3.5 w-3.5" />
+                              Reject
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button onClick={() => setShowAddUser(true)} className={BTN_PRIMARY}>
+              <Plus className="h-4 w-4" />
+              Add user
+            </button>
+            <button onClick={loadUsers} className={BTN_CHIP}>
+              <Activity className="h-3.5 w-3.5" />
+              Refresh
+            </button>
+            {userActionNotice && (
+              <span className="text-xs text-muted-foreground">{userActionNotice}</span>
+            )}
+          </div>
+
           <div className="overflow-x-auto rounded-2xl border border-border bg-card shadow-card">
             <table className={TABLE}>
               <thead>
@@ -1173,12 +1271,12 @@ export default function AdminPage() {
                     </td>
                     <td className={TD}>
                       <div className="flex flex-wrap gap-1.5">
-                        <button onClick={() => activateUser(user._id, "vip")} className={BTN_CHIP}>VIP</button>
-                        <button onClick={() => activateUser(user._id, "vvip")} className={BTN_CHIP}>
+                        <button onClick={() => setUserTier(user._id, "vip")} className={BTN_CHIP}>VIP</button>
+                        <button onClick={() => setUserTier(user._id, "vvip")} className={BTN_CHIP}>
                           <Gem className="h-3.5 w-3.5 text-primary" />
                           VVIP
                         </button>
-                        <button onClick={() => activateUser(user._id, "free")} className={BTN_CHIP}>Free</button>
+                        <button onClick={() => setUserTier(user._id, "free")} className={BTN_CHIP}>Free</button>
                         <button
                           onClick={() => toggleBan(user._id, !!user.banned)}
                           className={user.banned ? BTN_CHIP : BTN_DANGER}
@@ -1718,7 +1816,8 @@ export default function AdminPage() {
                 >
                   <option value="1">TP1 (closest)</option>
                   <option value="2">TP2</option>
-                  <option value="3">TP3 (furthest)</option>
+                  <option value="3">TP3</option>
+                  <option value="4">TP4 (final)</option>
                 </select>
               </div>
               <div>
@@ -1985,9 +2084,9 @@ export default function AdminPage() {
               <input type="email" placeholder="Email" value={newUser.email} onChange={(e) => setNewUser({ ...newUser, email: e.target.value })} className={INPUT} />
               <input type="password" placeholder="Password" value={newUser.password} onChange={(e) => setNewUser({ ...newUser, password: e.target.value })} className={INPUT} />
               <select value={newUser.tier} onChange={(e) => setNewUser({ ...newUser, tier: e.target.value })} className={INPUT}>
-                <option value="free">Free (5 days)</option>
-                <option value="vip">VIP (30 days)</option>
-                <option value="vvip">VVIP (30 days)</option>
+                <option value="free">Free</option>
+                <option value="vip">VIP</option>
+                <option value="vvip">VVIP</option>
               </select>
             </div>
             <div className="mt-4 flex gap-3">

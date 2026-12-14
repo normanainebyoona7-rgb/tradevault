@@ -1,169 +1,101 @@
 // src/lib/subscription.ts
-
-import { isAdminEmail as isConfiguredAdminEmail } from "@/lib/admin";
-
-export interface SubscriptionPlan {
-  id: string;
-  name: string;
-  priceUGX: number;
-  priceUSD: string;
-  durationDays: number;
-  features: string[];
-  tier: "free" | "vip" | "vvip";
-}
-
-export const MERCHANT_PHONE_NUMBERS = {
-  airtel: "0701179229",
-  mtn: "0783362906",
-};
-
-export const FREE_TRIAL_DAYS = 5;
-
-export function isAdminEmail(email?: unknown): boolean {
-  return isConfiguredAdminEmail(email == null ? null : String(email));
-}
-
-export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
-  {
-    id: "free",
-    name: "Free Trial",
-    priceUGX: 0,
-    priceUSD: "$0",
-    durationDays: FREE_TRIAL_DAYS,
-    features: [
-      "5-day free trial",
-      "50 trades limit",
-      "Basic analytics",
-      "Position calculator",
-      "AI chart analysis (TP1 only)",
-    ],
-    tier: "free",
-  },
-  {
-    id: "vip_weekly",
-    name: "VIP Weekly",
-    priceUGX: 15000,
-    priceUSD: "$4",
-    durationDays: 7,
-    features: [
-      "Unlimited trades",
-      "AI chart analysis (TP1 + TP2)",
-      "Advanced analytics",
-    ],
-    tier: "vip",
-  },
-  {
-    id: "vip_monthly",
-    name: "VIP Monthly",
-    priceUGX: 55000,
-    priceUSD: "$15",
-    durationDays: 30,
-    features: [
-      "Unlimited trades",
-      "AI chart analysis (TP1 + TP2)",
-      "Advanced analytics",
-    ],
-    tier: "vip",
-  },
-  {
-    id: "vvip_monthly",
-    name: "VVIP Monthly",
-    priceUGX: 150000,
-    priceUSD: "$40",
-    durationDays: 30,
-    features: [
-      "Everything in VIP",
-      "Full AI analysis (TP1, TP2, TP3, TP4)",
-      "Trade management & descriptions",
-      "All risk management",
-      "Priority support",
-    ],
-    tier: "vvip",
-  },
-];
-
-// ============================================================================
-// TIER ACCESS CONTROL
-// ============================================================================
+import User from "@/lib/models/user";
 
 export type Tier = "free" | "vip" | "vvip";
 
-export const TIER_ACCESS: Record<
-  Tier,
-  { tps: number[]; descriptions: boolean; label: string }
-> = {
-  free: { tps: [1], descriptions: false, label: "Free" },
-  vip: { tps: [1, 2], descriptions: false, label: "VIP" },
-  vvip: { tps: [1, 2, 3, 4], descriptions: true, label: "VVIP" },
-};
+// ---- Subscription plans (used by /api/payment) ----
+export interface SubscriptionPlan {
+  id: "vip" | "vvip";
+  name: string;
+  tier: "vip" | "vvip";
+  priceUGX: number;
+  durationDays: number;
+}
 
-export function normalizeTier(raw: unknown): Tier {
-  const t = String(raw ?? "").toLowerCase().trim();
-  if (t === "vip") return "vip";
-  if (t === "vvip") return "vvip";
+export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
+  { id: "vip", name: "VIP", tier: "vip", priceUGX: 100000, durationDays: 30 },
+  { id: "vvip", name: "VVIP", tier: "vvip", priceUGX: 250000, durationDays: 30 },
+];
+
+// ---- Server-side tier resolution (reads DB, never trusts the session) ----
+export async function resolveTierFromDb(userId: string): Promise<Tier> {
+  if (!userId) return "free";
+  try {
+    const user = await User.findById(userId).select("tier banned planExpiry").lean();
+    if (!user) return "free";
+    if ((user as any).banned) return "free";
+    const expiry = (user as any).planExpiry;
+    if (expiry && new Date(expiry).getTime() < Date.now()) return "free";
+    const tier = (user as any).tier as Tier;
+    return tier === "vip" || tier === "vvip" ? tier : "free";
+  } catch {
+    return "free";
+  }
+}
+
+// ---- Synchronous fallback (kept for compatibility; DO NOT rely on it for security) ----
+export function resolveTier(session: any): Tier {
+  const tier = session?.tier ?? session?.user?.tier;
+  if (tier === "vip" || tier === "vvip") return tier;
   return "free";
 }
 
-export function resolveTier(session: any): Tier {
-  if (isAdminEmail(session?.email ?? session?.user?.email)) return "vvip";
-  return normalizeTier(session?.tier);
+export function tierRank(tier: Tier): number {
+  if (tier === "vvip") return 3;
+  if (tier === "vip") return 2;
+  return 1;
 }
 
-export function gateSignal<T extends Record<string, any>>(
-  payload: T,
-  tier: Tier
-): T & {
-  access: {
-    tier: Tier;
-    label: string;
-    lockedTps: number[];
-    descriptions: boolean;
+// ---- Signal gating ----
+// free: entry + SL only, TPs removed, risk mgmt removed
+// vip : entry + SL + TP1 + TP2, risk mgmt removed
+// vvip: entry + SL + TP1..TP4, full risk management
+export function gateSignal(payload: any, tier: Tier): any {
+  if (!payload?.signal) return payload;
+
+  const stripNotes = (notes: string[] | undefined, allowed: number) => {
+    if (!Array.isArray(notes)) return notes;
+    return notes.filter((n) => {
+      const text = String(n).toUpperCase();
+      if (text.includes("TP1")) return allowed >= 1;
+      if (text.includes("TP2")) return allowed >= 2;
+      if (text.includes("TP3")) return allowed >= 3;
+      if (text.includes("TP4")) return allowed >= 4;
+      return true;
+    });
   };
-} {
-  const access = TIER_ACCESS[tier];
-  const allowed = new Set(access.tps);
-  const allTps = [1, 2, 3, 4];
-  const lockedTps = allTps.filter((n) => !allowed.has(n));
 
-  const clone: any = JSON.parse(JSON.stringify(payload));
+  const applyToSignal = (sig: any) => {
+    if (!sig) return sig;
+    const out = { ...sig };
 
-  const signals = [clone?.signal, ...(Array.isArray(clone?.signals) ? clone.signals : [])];
-  for (const signal of signals) {
-    if (!signal) continue;
-    for (const n of lockedTps) {
-      if (`takeProfit${n}Price` in signal) {
-        signal[`takeProfit${n}Price`] = null;
-      }
-      if (`rewardPips${n}` in signal) signal[`rewardPips${n}`] = null;
-      if (`riskReward${n}` in signal) signal[`riskReward${n}`] = null;
+    if (tier === "free") {
+      delete out.takeProfit1Price;
+      delete out.takeProfit2Price;
+      delete out.takeProfit3Price;
+      delete out.takeProfit4Price;
+      delete out.rewardPips;
+      delete out.riskReward;
+      delete out.positionSizing;
+      delete out.riskManagement;
+      out.notes = stripNotes(out.notes, 0);
+      out.access = "free";
+      out.upgradeMessage = "Upgrade to VIP to see Take Profit levels and risk management.";
+    } else if (tier === "vip") {
+      delete out.takeProfit3Price;
+      delete out.takeProfit4Price;
+      delete out.positionSizing;
+      delete out.riskManagement;
+      out.notes = stripNotes(out.notes, 2);
+      out.access = "vip";
+    } else {
+      out.access = "vvip";
     }
-    if (!access.descriptions && Array.isArray(signal.tradeManagement)) {
-      signal.tradeManagement = [];
-    }
-  }
-
-  if (clone?.smc) {
-    for (const n of lockedTps) {
-      if (`takeProfit${n}` in clone.smc) clone.smc[`takeProfit${n}`] = null;
-    }
-  }
-
-  if (typeof clone.analysis === "string" && lockedTps.length > 0) {
-    const lockedTpRegex = new RegExp(
-      `^\\s*TP(${lockedTps.join("|")})\\b`,
-      "i"
-    );
-    clone.analysis = clone.analysis
-      .split("\n")
-      .filter((ln: string) => !lockedTpRegex.test(ln))
-      .join("\n");
-  }
-
-  clone.access = {
-    tier,
-    label: access.label,
-    lockedTps,
-    descriptions: access.descriptions,
+    return out;
   };
-  return clone as any;
+
+  const out = { ...payload };
+  if (out.signal) out.signal = applyToSignal(out.signal);
+  if (Array.isArray(out.signals)) out.signals = out.signals.map(applyToSignal);
+  return out;
 }
