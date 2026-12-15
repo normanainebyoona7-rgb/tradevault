@@ -52,6 +52,8 @@ export interface TradingSignal {
 }
 
 export interface MTFContext {
+  d1Structure?: any;
+  h4Structure?: any;
   h1Structure?: any;
   h1Zones?: SupplyDemandZone[];
   m15Structure?: any;
@@ -66,9 +68,12 @@ export interface InstitutionalSignalInput {
   currentPrice: number;
   mtf?: MTFContext;
   verifiedPrice?: VerifiedPrice;
+  d1Candles?: Candle[];
+  h4Candles?: Candle[];
   h1Candles?: Candle[];
   m15Candles?: Candle[];
   m15Overlays?: Overlays;
+  m1Candles?: Candle[];
 }
 
 export interface InstitutionalSignalResult {
@@ -204,30 +209,52 @@ function buildTrendFibonacci(
   };
 }
 
-// Has the higher timeframe printed a rejection near this swing?
-function hasRejection(
-  candles: Candle[],
-  swingIndex: number,
-  swingPrice: number,
+function getCandleConfirmation(
+  entryCandles: Candle[],
   direction: SignalDirection,
+  entry: number,
   atr: number,
-): boolean {
-  const start = Math.max(0, swingIndex);
-  const end = Math.min(candles.length, swingIndex + 3);
-  for (let i = start; i < end; i++) {
-    const c = candles[i];
-    const range = c.high - c.low;
-    if (range <= 0) continue;
-    const lowerWick = Math.min(c.open, c.close) - c.low;
-    const upperWick = c.high - Math.max(c.open, c.close);
-    if (direction === "long") {
-      // Bullish rejection: big lower wick near the swing low
-      if (lowerWick >= range * 0.4 && lowerWick >= atr * 0.25) return true;
-    } else {
-      if (upperWick >= range * 0.4 && upperWick >= atr * 0.25) return true;
+): { confirmed: boolean; type: string } {
+  if (!entryCandles || entryCandles.length < 2) {
+    return { confirmed: false, type: "insufficient candles" };
+  }
+  const last = entryCandles[entryCandles.length - 1];
+  const prev = entryCandles[entryCandles.length - 2];
+  const range = last.high - last.low;
+  if (range <= 0) return { confirmed: false, type: "doji" };
+
+  const lowerWick = Math.min(last.open, last.close) - last.low;
+  const upperWick = last.high - Math.max(last.open, last.close);
+  const isGreen = last.close > last.open;
+  const isRed = last.close < last.open;
+
+  if (direction === "long") {
+    const pinBar = lowerWick >= range * 0.4 && lowerWick >= atr * 0.2;
+    const engulfing =
+      isGreen && prev.close < prev.open && last.close > prev.open && last.open < prev.close;
+    const closeAbovePrevHigh = last.close > prev.high;
+    const nearEntry = last.low <= entry + atr * 0.5;
+    if (nearEntry && (pinBar || engulfing || closeAbovePrevHigh)) {
+      return {
+        confirmed: true,
+        type: pinBar ? "bullish pin bar" : engulfing ? "bullish engulfing" : "close above prior high",
+      };
+    }
+  } else {
+    const pinBar = upperWick >= range * 0.4 && upperWick >= atr * 0.2;
+    const engulfing =
+      isRed && prev.close > prev.open && last.close < prev.open && last.open > prev.close;
+    const closeBelowPrevLow = last.close < prev.low;
+    const nearEntry = last.high >= entry - atr * 0.5;
+    if (nearEntry && (pinBar || engulfing || closeBelowPrevLow)) {
+      return {
+        confirmed: true,
+        type: pinBar ? "bearish pin bar" : engulfing ? "bearish engulfing" : "close below prior low",
+      };
     }
   }
-  return false;
+
+  return { confirmed: false, type: "no rejection at zone" };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -240,10 +267,19 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const atr = calcATR(candles, 14);
   const lastCandle = candles[candles.length - 1];
 
+  // ---- 1. D1 -> H4 -> H1 macro bias ----
+  let d1Trend = "neutral";
+  let h4Trend = "neutral";
   let h1Trend = "neutral";
+
+  if (input.d1Candles && input.d1Candles.length >= 20) {
+    d1Trend = String((mtf?.d1Structure ?? detectMarketStructure(input.d1Candles)).trend ?? "neutral");
+  }
+  if (input.h4Candles && input.h4Candles.length >= 20) {
+    h4Trend = String((mtf?.h4Structure ?? detectMarketStructure(input.h4Candles)).trend ?? "neutral");
+  }
   if (input.h1Candles && input.h1Candles.length >= 20) {
-    const h1Structure = mtf?.h1Structure ?? detectMarketStructure(input.h1Candles);
-    h1Trend = String(h1Structure.trend ?? "neutral");
+    h1Trend = String((mtf?.h1Structure ?? detectMarketStructure(input.h1Candles)).trend ?? "neutral");
   }
 
   let direction: SignalDirection =
@@ -251,13 +287,22 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       ? "short"
       : h1Trend === "bullish"
         ? "long"
-        : lastCandle.close >= lastCandle.open
-          ? "long"
-          : "short";
+        : h4Trend === "bearish"
+          ? "short"
+          : h4Trend === "bullish"
+            ? "long"
+            : d1Trend === "bearish"
+              ? "short"
+              : d1Trend === "bullish"
+                ? "long"
+                : lastCandle.close >= lastCandle.open
+                  ? "long"
+                  : "short";
 
   const targetZoneType: "demand" | "supply" =
     direction === "long" ? "demand" : "supply";
 
+  // ---- 2. M15 confirmation ----
   let m15Trend = "unknown";
   if (mtf?.m15Structure?.trend) {
     m15Trend = String(mtf.m15Structure.trend);
@@ -312,6 +357,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     }
   }
 
+  // ---- 3. Entry ----
   let entry: number;
   let pocAligned = false;
 
@@ -339,7 +385,16 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     biasOverride = true;
   }
 
-  // ===== SL: M15 LIQUIDITY — use the 2nd swing back unless HTF rejected the 1st =====
+  // ---- 4. M1 / M5 candle confirmation ----
+  const confirmationCandles =
+    input.m1Candles && input.m1Candles.length >= 10
+      ? input.m1Candles
+      : candles;
+  const confirmationTf = input.m1Candles && input.m1Candles.length >= 10 ? "1m" : "5m";
+  const confirmation = getCandleConfirmation(confirmationCandles, direction, entry, atr);
+  const confirmed = confirmation.confirmed;
+
+  // ---- 5. SL: NEAREST M15 LIQUIDITY SWING + 0.5 M15 ATR ----
   const m15CandlesForSwings =
     input.m15Candles && input.m15Candles.length >= 20 ? input.m15Candles : candles;
 
@@ -353,61 +408,32 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       ? calcATR(input.m15Candles, 14)
       : atr;
 
-  // Sort candidate swings newest -> oldest, on the correct side of entry
-  const candidates =
+  const recentM15Swing =
     direction === "long"
       ? m15Swings
           .filter((s) => s.kind === "low" && s.price < entry)
-          .sort((a, b) => b.index - a.index)
+          .sort((a, b) => b.index - a.index)[0]
       : m15Swings
           .filter((s) => s.kind === "high" && s.price > entry)
-          .sort((a, b) => b.index - a.index);
-
-  // Logic: skip the newest swing if HTF has NOT shown rejection at it —
-  // use the 2nd swing back instead for a safer (wider) stop.
-  let chosenSwing: (typeof m15Swings)[number] | null = null;
-  let swingRankUsed = 0; // 1 = nearest, 2 = 2nd back
-
-  if (candidates.length >= 2) {
-    const nearest = candidates[0];
-    const second = candidates[1];
-    const rejectedAtNearest = hasRejection(
-      m15CandlesForSwings,
-      nearest.index,
-      nearest.price,
-      direction,
-      m15Atr,
-    );
-    if (rejectedAtNearest) {
-      chosenSwing = nearest;
-      swingRankUsed = 1;
-    } else {
-      chosenSwing = second;
-      swingRankUsed = 2;
-    }
-  } else if (candidates.length === 1) {
-    chosenSwing = candidates[0];
-    swingRankUsed = 1;
-  }
+          .sort((a, b) => b.index - a.index)[0];
 
   const slBuffer = m15Atr * 0.5;
   let stopLoss: number;
-  if (chosenSwing) {
+  if (recentM15Swing) {
     stopLoss =
       direction === "long"
-        ? chosenSwing.price - slBuffer
-        : chosenSwing.price + slBuffer;
+        ? recentM15Swing.price - slBuffer
+        : recentM15Swing.price + slBuffer;
   } else {
     stopLoss = direction === "long" ? entry - m15Atr * 1.5 : entry + m15Atr * 1.5;
   }
 
-  // Floor: at least 1 M5 ATR from entry
   const minDistance = atr * 1.0;
   if (Math.abs(entry - stopLoss) < minDistance) {
     stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
   }
 
-  // Fib TPs
+  // ---- 6. Fibonacci TPs ----
   const fibSourceCandles =
     zoneSource === "15m" && input.m15Candles && input.m15Candles.length >= 20
       ? input.m15Candles
@@ -436,12 +462,15 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     rr(rewardPips[3]),
   ];
 
-  const biasAligned = !biasOverride && m15Aligned;
-  const confidence: "HIGH" | "MEDIUM" = biasAligned ? "HIGH" : "MEDIUM";
-  const score = confidence === "HIGH" ? 100 : 75;
+  const macroAligned =
+    (direction === "long" && (h1Trend === "bullish" || h4Trend === "bullish" || d1Trend === "bullish")) ||
+    (direction === "short" && (h1Trend === "bearish" || h4Trend === "bearish" || d1Trend === "bearish"));
+  const biasAligned = !biasOverride && m15Aligned && macroAligned;
+  const confidence: "HIGH" | "MEDIUM" = biasAligned && confirmed ? "HIGH" : "MEDIUM";
+  const score = confidence === "HIGH" ? 100 : confirmed ? 80 : 65;
 
-  const slNote = chosenSwing
-    ? `M15 ${swingRankUsed === 2 ? "2nd swing back" : "nearest swing (HTF rejected)"} + 0.5 M15 ATR`
+  const slNote = recentM15Swing
+    ? "nearest M15 swing + 0.5 M15 ATR"
     : "1.5 M15 ATR fallback";
 
   return {
@@ -464,13 +493,14 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       confidence,
       score,
       notes: [
-        `H1 bias: ${h1Trend.toUpperCase()}${biasOverride ? " (overridden)" : ""}`,
-        `M15: ${m15Trend.toUpperCase()}${m15Aligned ? " (aligned)" : ""}`,
+        `D1 bias: ${d1Trend.toUpperCase()} · H4: ${h4Trend.toUpperCase()} · H1: ${h1Trend.toUpperCase()}${biasOverride ? " (zone override)" : ""}`,
+        `M15 confirmation: ${m15Aligned ? "aligned" : `${m15Trend} (not aligned)`}`,
         `Zone (${zoneSource.toUpperCase()}): ${targetZoneType.toUpperCase()} ${roundTo(pair, chosenZone!.bottom)} – ${roundTo(pair, chosenZone!.top)}${pocAligned ? " · POC sniper" : ""}`,
         poc != null
           ? `Volume Profile: POC ${roundTo(pair, poc)} · VAH ${vah != null ? roundTo(pair, vah) : "—"} · VAL ${val != null ? roundTo(pair, val) : "—"}`
           : "Volume Profile: n/a",
         `Entry: ${roundTo(pair, entry)} (limit)`,
+        `Candle confirmation (${confirmationTf}): ${confirmed ? confirmation.type : "none — downgraded to MEDIUM"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 ${roundTo(pair, takeProfit1)} (1.272) · TP2 ${roundTo(pair, takeProfit2)} (1.618) · TP3 ${roundTo(pair, takeProfit3)} (2.0) · TP4 ${roundTo(pair, takeProfit4)} (2.618)`,
       ],
@@ -495,17 +525,24 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         analysisTimeframe: "1H",
         setupTimeframe: zoneSource,
         entryTimeframe: "5m",
-        slSource: chosenSwing ? "m15-liquidity" : "atr",
-        slSwingRank: swingRankUsed,
+        slSource: recentM15Swing ? "m15-liquidity" : "atr",
         tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
         directionSource: biasOverride ? "zone" : "H1",
+        d1Trend,
+        h4Trend,
+        h1Trend,
         m15Aligned,
         biasOverride,
         pocAligned,
         volumeProfile: vp,
+        candleConfirmation: {
+          tf: confirmationTf,
+          confirmed,
+          type: confirmation.type,
+        },
       },
     },
-    reason: `Sniper: ${direction.toUpperCase()} (${zoneSource} zone${pocAligned ? " + POC" : ""}, ${slNote}, balanced Fib TPs).`,
+    reason: `MTF Sniper: ${direction.toUpperCase()} (D1=${d1Trend}, H4=${h4Trend}, H1=${h1Trend}, M15=${m15Trend}, ${confirmationTf}=${confirmed ? "confirmed" : "no confirm"}, ${slNote}).`,
     notes: [],
   };
 }

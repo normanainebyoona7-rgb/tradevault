@@ -44,30 +44,38 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
-    const [h1Data, m15Data, m5Data] = await Promise.all([
+    const [d1Data, h4Data, h1Data, m15Data, m5Data, m1Data] = await Promise.all([
+      getCandlesWithSource(pair, "1D", 200),
+      getCandlesWithSource(pair, "4H", 200),
       getCandlesWithSource(pair, "1H", 200),
       getCandlesWithSource(pair, "15m", 200),
       getCandlesWithSource(pair, timeframe, 300),
+      getCandlesWithSource(pair, "1m", 200),
     ]);
 
+    const d1Candles = (d1Data.candles ?? []).slice(-200);
+    const h4Candles = (h4Data.candles ?? []).slice(-200);
     const h1Candles = (h1Data.candles ?? []).slice(-200);
     const m15Candles = (m15Data.candles ?? []).slice(-200);
     const m5Candles = (m5Data.candles ?? []).slice(-300);
+    const m1Candles = (m1Data.candles ?? []).slice(-200);
 
     if (m5Candles.length < 20) {
       return NextResponse.json({ error: "Insufficient M5 data" }, { status: 409 });
     }
 
-    const h1Structure =
-      h1Candles.length >= 20 ? detectMarketStructure(h1Candles) : { trend: "neutral" };
-    const m15Structure =
-      m15Candles.length >= 20 ? detectMarketStructure(m15Candles) : undefined;
+    const d1Structure = d1Candles.length >= 20 ? detectMarketStructure(d1Candles) : { trend: "neutral" };
+    const h4Structure = h4Candles.length >= 20 ? detectMarketStructure(h4Candles) : { trend: "neutral" };
+    const h1Structure = h1Candles.length >= 20 ? detectMarketStructure(h1Candles) : { trend: "neutral" };
+    const m15Structure = m15Candles.length >= 20 ? detectMarketStructure(m15Candles) : undefined;
 
     const m5Overlays = computeOverlays(pair, m5Candles);
     const m15Overlays =
       m15Candles.length >= 20 ? computeOverlays(pair, m15Candles) : undefined;
 
     const mtf: MTFContext = {
+      d1Structure,
+      h4Structure,
       h1Structure,
       h1Zones: (m5Overlays as any).sdZones ?? [],
       m15Structure,
@@ -75,7 +83,7 @@ export async function POST(request: Request) {
     };
 
     console.log(
-      `[analyze-chart] ${pair} ${timeframe} · H1=${h1Structure.trend} · M15=${m15Structure?.trend ?? "n/a"} · ` +
+      `[analyze-chart] ${pair} ${timeframe} · D1=${d1Structure.trend} · H4=${h4Structure.trend} · H1=${h1Structure.trend} · M15=${m15Structure?.trend ?? "n/a"} · ` +
         `M5 zones=${(m5Overlays as any).sdZones?.length ?? 0} · M15 zones=${(m15Overlays as any)?.sdZones?.length ?? 0} · ` +
         `VP=${m5Overlays?.volumeProfile ? "yes" : "no"} · tier=${userTier}`,
     );
@@ -96,9 +104,12 @@ export async function POST(request: Request) {
       verifiedPrice,
       currentPrice,
       mtf,
+      d1Candles,
+      h4Candles,
       h1Candles,
       m15Candles,
       m15Overlays,
+      m1Candles,
     });
 
     if (!result.setup) {
