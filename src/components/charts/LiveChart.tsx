@@ -1174,16 +1174,16 @@ export function LiveChart({
                 { label: "Entry", value: signal.entryPrice, tone: "text-foreground" },
                 { label: "Stop loss", value: signal.stopLossPrice, tone: "text-rose-600 dark:text-rose-400" },
                 ...(signal.takeProfit1Price != null
-                  ? [{ label: "TP1 · Fib 1.0", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP1 · Fib 1.272", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit2Price != null
-                  ? [{ label: "TP2 · Fib 2.0", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP2 · Fib 1.618", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit3Price != null
-                  ? [{ label: "TP3 · Fib 2.5", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP3 · Fib 2.0", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit4Price != null
-                  ? [{ label: "TP4 · Fib 3.0", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" }]
+                  ? [{ label: "TP4 · Fib 2.618", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" }]
                   : []),
                 { label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" },
               ];
