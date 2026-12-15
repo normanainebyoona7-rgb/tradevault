@@ -58,6 +58,26 @@ export interface UsdStrength {
   details: { pair: string; d1: string; h4: string; vote: number }[];
 }
 
+export interface LockedSetup {
+  setupId: string;
+  pair: string;
+  direction: "long" | "short";
+  entry: number;
+  stopLoss: number;
+  takeProfit1: number;
+  takeProfit2: number;
+  takeProfit3: number;
+  takeProfit4: number;
+  zoneTop: number;
+  zoneBottom: number;
+  zoneType: "demand" | "supply";
+  createdAt: number;
+  originalNotes?: string[];
+  originalInstitutional?: any;
+  originalConfidence?: "HIGH" | "MEDIUM";
+  originalScore?: number;
+}
+
 export interface MTFContext {
   d1Structure?: any;
   h4Structure?: any;
@@ -86,6 +106,7 @@ export interface InstitutionalSignalInput {
   m15Overlays?: Overlays;
   m1Candles?: Candle[];
   sniperMode?: SniperMode;
+  lockedSetup?: LockedSetup | null;
 }
 
 export interface InstitutionalSignalResult {
@@ -311,6 +332,101 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const atr = calcATR(candles, 14);
   const lastCandle = candles[candles.length - 1];
+
+  // ---- LOCKED SETUP BYPASS: return the active setup unchanged ----
+  if (input.lockedSetup) {
+    const ls = input.lockedSetup;
+    const zone: SupplyDemandZone = {
+      type: ls.zoneType,
+      top: ls.zoneTop,
+      bottom: ls.zoneBottom,
+      index: 0,
+      formedAt: ls.createdAt,
+      swingHigh: ls.zoneTop,
+      swingLow: ls.zoneBottom,
+      distanceToPrice: Math.abs(currentPrice - ls.entry),
+      atZone: currentPrice >= ls.zoneBottom && currentPrice <= ls.zoneTop,
+    } as SupplyDemandZone;
+
+    const risk = Math.abs(ls.entry - ls.stopLoss);
+    const riskPips = Math.round(risk / pipSize(pair));
+    const toPips = (p: number) => Math.round(Math.abs(p - ls.entry) / pipSize(pair));
+    const rewardPips: [number, number, number, number] = [
+      toPips(ls.takeProfit1),
+      toPips(ls.takeProfit2),
+      toPips(ls.takeProfit3),
+      toPips(ls.takeProfit4),
+    ];
+    const rr = (r: number) => `1:${(r / (riskPips || 1)).toFixed(1)}`;
+    const riskReward: [string, string, string, string] = [
+      rr(rewardPips[0]),
+      rr(rewardPips[1]),
+      rr(rewardPips[2]),
+      rr(rewardPips[3]),
+    ];
+
+    const fib: FibonacciData = {
+      swingStart: ls.entry,
+      swingEnd: ls.takeProfit4,
+      range: Math.abs(ls.takeProfit4 - ls.entry),
+      direction: ls.direction,
+      ret_0_5: ls.entry,
+      ret_0_618: ls.entry,
+      ext_1_272: ls.takeProfit1,
+      ext_1_618: ls.takeProfit2,
+      ext_2_0: ls.takeProfit3,
+      ext_2_618: ls.takeProfit4,
+      tp1: ls.takeProfit1,
+      tp2: ls.takeProfit2,
+      tp3: ls.takeProfit3,
+      tp4: ls.takeProfit4,
+    };
+
+    const created = new Date(ls.createdAt);
+    const hhmm = `${String(created.getUTCHours()).padStart(2, "0")}:${String(created.getUTCMinutes()).padStart(2, "0")} UTC`;
+
+    return {
+      setup: {
+        pair,
+        timeframe: input.timeframe,
+        timestamp: lastCandle.time,
+        direction: ls.direction,
+        orderType: "limit",
+        signalLabel: ls.direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
+        entry: ls.entry,
+        stopLoss: ls.stopLoss,
+        takeProfit1: ls.takeProfit1,
+        takeProfit2: ls.takeProfit2,
+        takeProfit3: ls.takeProfit3,
+        takeProfit4: ls.takeProfit4,
+        riskPips,
+        rewardPips,
+        riskReward,
+        confidence: ls.originalConfidence ?? "MEDIUM",
+        score: ls.originalScore ?? 75,
+        notes: [
+          `🔒 LOCKED SETUP — active since ${hhmm}`,
+          `Same direction/entry/SL/TP as the original analyze — cannot flip until TP1, SL, or zone invalidation`,
+          `Setup ID: ${ls.setupId}`,
+          `Entry: ${roundTo(pair, ls.entry)} (limit)`,
+          `SL: ${roundTo(pair, ls.stopLoss)}`,
+          `TP1 ${roundTo(pair, ls.takeProfit1)} · TP2 ${roundTo(pair, ls.takeProfit2)} · TP3 ${roundTo(pair, ls.takeProfit3)} · TP4 ${roundTo(pair, ls.takeProfit4)}`,
+          ...(ls.originalNotes ?? []),
+        ],
+        zone,
+        fibonacci: fib,
+        institutional: {
+          ...(ls.originalInstitutional ?? {}),
+          locked: true,
+          lockedSince: ls.createdAt,
+          lockedSetupId: ls.setupId,
+          sniperMode: mode,
+        },
+      },
+      reason: `Locked setup (${ls.direction}) from ${hhmm} — waiting for TP1 or SL.`,
+      notes: [],
+    };
+  }
 
   let d1Trend = "neutral";
   let h4Trend = "neutral";
