@@ -89,6 +89,7 @@ export function LiveChart({
   initialTimeframe,
   onDataLoaded,
   online = true,
+  onSaveSnapshot,
 }: {
   onPairChange?: (pair: string) => void;
   onTimeframeChange?: (tf: string) => void;
@@ -96,6 +97,7 @@ export function LiveChart({
   initialTimeframe?: string;
   onDataLoaded?: (info: { pair: string; timeframe: string; candleCount: number }) => void;
   online?: boolean;
+  onSaveSnapshot?: (dataUrl: string, filename: string) => Promise<void>;
   viewerRole?: ViewerRole;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -136,6 +138,7 @@ export function LiveChart({
   const [analyzing, setAnalyzing] = useState(false);
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   useEffect(() => {
@@ -862,6 +865,96 @@ export function LiveChart({
     };
   }, [selectedPair, applyTick, online]);
 
+  // ---- CAPTURE CANVAS: chart + HTML overlays (zones, box, lines, pills, arrow) ----
+  const captureCanvas = useCallback((): HTMLCanvasElement | null => {
+    const chart = chartRef.current;
+    if (!chart) return null;
+    const main = chart.takeScreenshot();
+    const canvas = document.createElement("canvas");
+    canvas.width = main.width;
+    canvas.height = main.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.fillStyle = palette().bg;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(main, 0, 0);
+
+    const overlayHost = overlayRef.current;
+    if (overlayHost) {
+      const hostRect = overlayHost.getBoundingClientRect();
+      if (hostRect.width > 0 && hostRect.height > 0) {
+        const scaleX = main.width / hostRect.width;
+        const scaleY = main.height / hostRect.height;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, main.width, main.height);
+        ctx.clip();
+        for (const el of Array.from(overlayHost.children)) {
+          const rect = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          const x = (rect.left - hostRect.left) * scaleX;
+          const y = (rect.top - hostRect.top) * scaleY;
+          const width = rect.width * scaleX;
+          const height = rect.height * scaleY;
+          if (el.tagName === "DIV" || el.tagName === "SPAN") {
+            // Background fill
+            if (style.backgroundColor && style.backgroundColor !== "rgba(0, 0, 0, 0)") {
+              ctx.fillStyle = style.backgroundColor;
+              ctx.fillRect(x, y, width, height);
+            }
+            // Border
+            const bw = Math.max(1, Number.parseFloat(style.borderTopWidth || "0") * scaleX);
+            if (style.borderTopStyle && style.borderTopStyle !== "none") {
+              ctx.strokeStyle = style.borderTopColor || style.color || "#fff";
+              ctx.lineWidth = bw;
+              ctx.setLineDash(
+                style.borderTopStyle === "dashed"
+                  ? [4 * scaleX, 4 * scaleX]
+                  : []
+              );
+              ctx.strokeRect(x, y, width, height);
+              ctx.setLineDash([]);
+            }
+            // Text content
+            const textContent = el.textContent || "";
+            if (textContent) {
+              const fontSize = Number.parseFloat(style.fontSize || "9") * scaleX;
+              ctx.font = `${style.fontWeight || "600"} ${fontSize}px sans-serif`;
+              ctx.fillStyle = style.color || "#fff";
+              ctx.textBaseline = "top";
+              ctx.fillText(textContent, x + 4 * scaleX, y + 2 * scaleY);
+            }
+          }
+        }
+        ctx.restore();
+      }
+    }
+    return canvas;
+  }, []);
+
+  const handleScreenshot = async () => {
+    setActionError(null);
+    try {
+      const canvas = captureCanvas();
+      if (!canvas) {
+        setActionError("Could not capture the chart. Please try again.");
+        return;
+      }
+      const filename = `${selectedPair.replace("/", "")}-${timeframe}-${Date.now()}.png`;
+      const dataUrl = canvas.toDataURL("image/png");
+      if (onSaveSnapshot) {
+        await onSaveSnapshot(dataUrl, filename);
+        return;
+      }
+      const link = document.createElement("a");
+      link.download = filename;
+      link.href = dataUrl;
+      link.click();
+    } catch {
+      setActionError("Could not save the screenshot. Please try again.");
+    }
+  };
+
   const handleAnalyze = async () => {
     if (!feedFresh || loading || error || candleCount === 0 || analyzing) return;
     analysisControllerRef.current?.abort();
@@ -1100,7 +1193,7 @@ export function LiveChart({
           {analyzing ? "Analyzing S&D…" : "Analyze S&D Setup"}
         </button>
         <button
-          onClick={() => {}}
+          onClick={handleScreenshot}
           className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm font-semibold text-foreground transition hover:bg-accent"
         >
           <Camera className="h-4 w-4" />
@@ -1113,6 +1206,12 @@ export function LiveChart({
           </span>
         )}
       </div>
+
+      {actionError && (
+        <div className="border-t border-destructive/30 bg-destructive/5 px-4 py-2 text-xs font-medium text-destructive">
+          {actionError}
+        </div>
+      )}
 
       {analyzeError && !isFullscreen && (
         <div className="border-t border-destructive/30 bg-destructive/5 px-4 py-3 text-sm font-medium text-destructive">
