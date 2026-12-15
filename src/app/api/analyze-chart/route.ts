@@ -16,6 +16,7 @@ import { gateSignal, resolveTierFromDb } from "@/lib/subscription";
 import { isAdminEmail } from "@/lib/admin";
 import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
+import { computeOrderFlow } from "@/lib/order-flow";
 import AnalysisEvent from "@/lib/models/analysis-event";
 
 const USD_MAJORS = [
@@ -152,7 +153,7 @@ export async function POST(request: Request) {
       time: m5Candles[m5Candles.length - 1].time,
     });
 
-    // ---- ACTIVE SETUP LOCK: load, check TP1/SL/zone-break, decide lock or clear ----
+    // ---- ACTIVE SETUP LOCK ----
     type ActiveRec = NonNullable<typeof cfg.activeSetups>[number];
     const activeForPair: ActiveRec | undefined = (cfg.activeSetups ?? []).find(
       (s: any) => s.pair === pair && s.status === "active",
@@ -224,6 +225,8 @@ export async function POST(request: Request) {
       }
     }
 
+    const orderFlow = computeOrderFlow(m5Candles, 20);
+
     const result = buildInstitutionalSignal({
       pair,
       timeframe,
@@ -240,6 +243,7 @@ export async function POST(request: Request) {
       m1Candles,
       sniperMode: cfg.sniperMode,
       lockedSetup,
+      orderFlow,
     });
 
     if (!result.setup) {
@@ -254,7 +258,6 @@ export async function POST(request: Request) {
 
     const primary = result.setup;
 
-    // ---- SAVE NEW ACTIVE SETUP (only if no lock was active — fresh setup) ----
     if (!lockedSetup && primary) {
       try {
         const newId = `sd-${Date.now()}`;
