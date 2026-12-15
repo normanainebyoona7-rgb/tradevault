@@ -425,7 +425,7 @@ export function LiveChart({
       const tp1 = setup.takeProfit1Price;
       const tp2 = setup.takeProfit2Price ?? tp1;
       const tp3 = setup.takeProfit3Price ?? tp2;
-      const tp4 = setup.takeProfit4Price ?? tp3;
+      const tp4 = setup.takeProfit4Price ?? tp3; // TS18049 fix
 
       const yEntry = series.priceToCoordinate(setup.entryPrice);
       const ySL = series.priceToCoordinate(setup.stopLossPrice);

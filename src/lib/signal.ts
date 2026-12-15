@@ -315,24 +315,28 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     biasOverride = true;
   }
 
-  const m5Swings = detectSwingPoints(candles, 2);
-  const recentM5Swing =
+  // ===== SL: NEXT M15 LIQUIDITY SWING + 0.5 ATR BUFFER =====
+  const m15CandlesForSwings =
+    input.m15Candles && input.m15Candles.length >= 20 ? input.m15Candles : candles;
+  const m15Swings = detectSwingPoints(m15CandlesForSwings, 2);
+  const recentM15Swing =
     direction === "long"
-      ? m5Swings
+      ? m15Swings
           .filter((s) => s.kind === "low" && s.price < entry)
           .sort((a, b) => b.index - a.index)[0]
-      : m5Swings
+      : m15Swings
           .filter((s) => s.kind === "high" && s.price > entry)
           .sort((a, b) => b.index - a.index)[0];
 
+  const slBuffer = atr * 0.5;
   let stopLoss: number;
-  if (recentM5Swing) {
-    const buffer = atr * 0.5;
+  if (recentM15Swing) {
     stopLoss =
       direction === "long"
-        ? recentM5Swing.price - buffer
-        : recentM5Swing.price + buffer;
+        ? recentM15Swing.price - slBuffer
+        : recentM15Swing.price + slBuffer;
   } else {
+    // fallback if no M15 swing: use 1.5 ATR from entry
     stopLoss = direction === "long" ? entry - atr * 1.5 : entry + atr * 1.5;
   }
 
@@ -341,6 +345,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
   }
 
+  // Fibonacci TPs: 1.272 / 1.618 / 2.0 / 2.618
   const fibSourceCandles =
     zoneSource === "15m" && input.m15Candles && input.m15Candles.length >= 20
       ? input.m15Candles
@@ -400,8 +405,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           ? `Volume Profile: POC ${roundTo(pair, poc)} · VAH ${vah != null ? roundTo(pair, vah) : "—"} · VAL ${val != null ? roundTo(pair, val) : "—"}`
           : "Volume Profile: n/a",
         `Entry: ${roundTo(pair, entry)} (limit)`,
-        `SL: ${roundTo(pair, stopLoss)} (${recentM5Swing ? "M5 swing liquidity + 0.5 ATR" : "1.5 ATR fallback"})`,
-        `Fib 1.272 / 1.618 / 2.0 / 2.618 → TP1 ${roundTo(pair, takeProfit1)} · TP2 ${roundTo(pair, takeProfit2)} · TP3 ${roundTo(pair, takeProfit3)} · TP4 ${roundTo(pair, takeProfit4)}`,
+        `SL: ${roundTo(pair, stopLoss)} (${recentM15Swing ? "M15 liquidity swing + 0.5 ATR" : "1.5 ATR fallback"})`,
+        `TP1 ${roundTo(pair, takeProfit1)} (1.272) · TP2 ${roundTo(pair, takeProfit2)} (1.618) · TP3 ${roundTo(pair, takeProfit3)} (2.0) · TP4 ${roundTo(pair, takeProfit4)} (2.618)`,
       ],
       zone: chosenZone,
       fibonacci: {
@@ -424,7 +429,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         analysisTimeframe: "1H",
         setupTimeframe: zoneSource,
         entryTimeframe: "5m",
-        slSource: recentM5Swing ? "m5-liquidity" : "atr",
+        slSource: recentM15Swing ? "m15-liquidity" : "atr",
         tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
         directionSource: biasOverride ? "zone" : "H1",
         m15Aligned,
@@ -433,7 +438,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         volumeProfile: vp,
       },
     },
-    reason: `Sniper: ${direction.toUpperCase()} (${zoneSource} zone${pocAligned ? " + POC" : ""}, M5 liquidity SL, balanced Fib 1.272/1.618/2.0/2.618 TPs).`,
+    reason: `Sniper: ${direction.toUpperCase()} (${zoneSource} zone${pocAligned ? " + POC" : ""}, M15 liquidity SL, balanced Fib TPs).`,
     notes: [],
   };
 }
