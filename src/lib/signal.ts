@@ -117,8 +117,6 @@ function syntheticZone(
   } as SupplyDemandZone;
 }
 
-// Balanced trend-based Fibonacci ladder:
-// TP1 = 1.272 · TP2 = 1.618 · TP3 = 2.0 · TP4 = 2.618
 function buildTrendFibonacci(
   candles: Candle[],
   direction: SignalDirection,
@@ -204,6 +202,32 @@ function buildTrendFibonacci(
     tp3,
     tp4,
   };
+}
+
+// Has the higher timeframe printed a rejection near this swing?
+function hasRejection(
+  candles: Candle[],
+  swingIndex: number,
+  swingPrice: number,
+  direction: SignalDirection,
+  atr: number,
+): boolean {
+  const start = Math.max(0, swingIndex);
+  const end = Math.min(candles.length, swingIndex + 3);
+  for (let i = start; i < end; i++) {
+    const c = candles[i];
+    const range = c.high - c.low;
+    if (range <= 0) continue;
+    const lowerWick = Math.min(c.open, c.close) - c.low;
+    const upperWick = c.high - Math.max(c.open, c.close);
+    if (direction === "long") {
+      // Bullish rejection: big lower wick near the swing low
+      if (lowerWick >= range * 0.4 && lowerWick >= atr * 0.25) return true;
+    } else {
+      if (upperWick >= range * 0.4 && upperWick >= atr * 0.25) return true;
+    }
+  }
+  return false;
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -315,30 +339,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     biasOverride = true;
   }
 
-  // ===== SL: NEXT M15 LIQUIDITY SWING + 0.5 M15 ATR (pivot-2 -> pivot-1 fallback) =====
+  // ===== SL: M15 LIQUIDITY — use the 2nd swing back unless HTF rejected the 1st =====
   const m15CandlesForSwings =
     input.m15Candles && input.m15Candles.length >= 20 ? input.m15Candles : candles;
 
   let m15Swings = detectSwingPoints(m15CandlesForSwings, 2);
-  let recentM15Swing =
-    direction === "long"
-      ? m15Swings
-          .filter((s) => s.kind === "low" && s.price < entry)
-          .sort((a, b) => b.index - a.index)[0]
-      : m15Swings
-          .filter((s) => s.kind === "high" && s.price > entry)
-          .sort((a, b) => b.index - a.index)[0];
-
-  if (!recentM15Swing) {
+  if (m15Swings.length === 0) {
     m15Swings = detectSwingPoints(m15CandlesForSwings, 1);
-    recentM15Swing =
-      direction === "long"
-        ? m15Swings
-            .filter((s) => s.kind === "low" && s.price < entry)
-            .sort((a, b) => b.index - a.index)[0]
-        : m15Swings
-            .filter((s) => s.kind === "high" && s.price > entry)
-            .sort((a, b) => b.index - a.index)[0];
   }
 
   const m15Atr =
@@ -346,24 +353,61 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       ? calcATR(input.m15Candles, 14)
       : atr;
 
+  // Sort candidate swings newest -> oldest, on the correct side of entry
+  const candidates =
+    direction === "long"
+      ? m15Swings
+          .filter((s) => s.kind === "low" && s.price < entry)
+          .sort((a, b) => b.index - a.index)
+      : m15Swings
+          .filter((s) => s.kind === "high" && s.price > entry)
+          .sort((a, b) => b.index - a.index);
+
+  // Logic: skip the newest swing if HTF has NOT shown rejection at it —
+  // use the 2nd swing back instead for a safer (wider) stop.
+  let chosenSwing: (typeof m15Swings)[number] | null = null;
+  let swingRankUsed = 0; // 1 = nearest, 2 = 2nd back
+
+  if (candidates.length >= 2) {
+    const nearest = candidates[0];
+    const second = candidates[1];
+    const rejectedAtNearest = hasRejection(
+      m15CandlesForSwings,
+      nearest.index,
+      nearest.price,
+      direction,
+      m15Atr,
+    );
+    if (rejectedAtNearest) {
+      chosenSwing = nearest;
+      swingRankUsed = 1;
+    } else {
+      chosenSwing = second;
+      swingRankUsed = 2;
+    }
+  } else if (candidates.length === 1) {
+    chosenSwing = candidates[0];
+    swingRankUsed = 1;
+  }
+
   const slBuffer = m15Atr * 0.5;
   let stopLoss: number;
-  if (recentM15Swing) {
+  if (chosenSwing) {
     stopLoss =
       direction === "long"
-        ? recentM15Swing.price - slBuffer
-        : recentM15Swing.price + slBuffer;
+        ? chosenSwing.price - slBuffer
+        : chosenSwing.price + slBuffer;
   } else {
     stopLoss = direction === "long" ? entry - m15Atr * 1.5 : entry + m15Atr * 1.5;
   }
 
-  // Sanity floor: at least 1 M5 ATR from entry
+  // Floor: at least 1 M5 ATR from entry
   const minDistance = atr * 1.0;
   if (Math.abs(entry - stopLoss) < minDistance) {
     stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
   }
 
-  // Balanced Fibonacci TPs: 1.272 / 1.618 / 2.0 / 2.618
+  // Fib TPs
   const fibSourceCandles =
     zoneSource === "15m" && input.m15Candles && input.m15Candles.length >= 20
       ? input.m15Candles
@@ -396,6 +440,10 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const confidence: "HIGH" | "MEDIUM" = biasAligned ? "HIGH" : "MEDIUM";
   const score = confidence === "HIGH" ? 100 : 75;
 
+  const slNote = chosenSwing
+    ? `M15 ${swingRankUsed === 2 ? "2nd swing back" : "nearest swing (HTF rejected)"} + 0.5 M15 ATR`
+    : "1.5 M15 ATR fallback";
+
   return {
     setup: {
       pair,
@@ -423,7 +471,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           ? `Volume Profile: POC ${roundTo(pair, poc)} · VAH ${vah != null ? roundTo(pair, vah) : "—"} · VAL ${val != null ? roundTo(pair, val) : "—"}`
           : "Volume Profile: n/a",
         `Entry: ${roundTo(pair, entry)} (limit)`,
-        `SL: ${roundTo(pair, stopLoss)} (${recentM15Swing ? "M15 liquidity swing + 0.5 M15 ATR" : "1.5 M15 ATR fallback"})`,
+        `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 ${roundTo(pair, takeProfit1)} (1.272) · TP2 ${roundTo(pair, takeProfit2)} (1.618) · TP3 ${roundTo(pair, takeProfit3)} (2.0) · TP4 ${roundTo(pair, takeProfit4)} (2.618)`,
       ],
       zone: chosenZone,
@@ -447,7 +495,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         analysisTimeframe: "1H",
         setupTimeframe: zoneSource,
         entryTimeframe: "5m",
-        slSource: recentM15Swing ? "m15-liquidity" : "atr",
+        slSource: chosenSwing ? "m15-liquidity" : "atr",
+        slSwingRank: swingRankUsed,
         tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
         directionSource: biasOverride ? "zone" : "H1",
         m15Aligned,
@@ -456,7 +505,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         volumeProfile: vp,
       },
     },
-    reason: `Sniper: ${direction.toUpperCase()} (${zoneSource} zone${pocAligned ? " + POC" : ""}, M15 liquidity SL, balanced Fib TPs).`,
+    reason: `Sniper: ${direction.toUpperCase()} (${zoneSource} zone${pocAligned ? " + POC" : ""}, ${slNote}, balanced Fib TPs).`,
     notes: [],
   };
 }
