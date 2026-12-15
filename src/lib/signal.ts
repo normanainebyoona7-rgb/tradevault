@@ -321,6 +321,113 @@ function directionFromUsdStrength(pair: string, bias: UsdStrength["bias"]): Sign
   return role === "quote" ? "long" : "short";
 }
 
+// ---- STOP LOSS: beyond furthest structural invalidation level ----
+interface StructuralLevel {
+  price: number;
+  basis: string;
+}
+
+function pickStopLoss(params: {
+  direction: SignalDirection;
+  entry: number;
+  chosenZone: SupplyDemandZone;
+  m15Swings: { kind: string; price: number; index: number }[];
+  m15Atr: number;
+  orderBlocks: any[];
+  fvgs: any[];
+  liquiditySweeps: any[];
+}): { stopLoss: number; slBasis: string; slSource: string } {
+  const {
+    direction,
+    entry,
+    chosenZone,
+    m15Swings,
+    m15Atr,
+    orderBlocks,
+    fvgs,
+    liquiditySweeps,
+  } = params;
+
+  const buffer = m15Atr * 0.5;
+  const candidates: StructuralLevel[] = [];
+
+  // 1. Order blocks strictly on the invalidation side of the zone
+  for (const ob of orderBlocks) {
+    if (typeof ob?.bottom !== "number" || typeof ob?.top !== "number") continue;
+    const obBottom = Math.min(ob.bottom, ob.top);
+    const obTop = Math.max(ob.bottom, ob.top);
+    if (direction === "long" && obBottom < chosenZone.bottom) {
+      candidates.push({ price: obBottom, basis: "orderBlock" });
+    }
+    if (direction === "short" && obTop > chosenZone.top) {
+      candidates.push({ price: obTop, basis: "orderBlock" });
+    }
+  }
+
+  // 2. FVGs strictly on the invalidation side of the zone
+  for (const f of fvgs) {
+    if (typeof f?.bottom !== "number" || typeof f?.top !== "number") continue;
+    const fBottom = Math.min(f.bottom, f.top);
+    const fTop = Math.max(f.bottom, f.top);
+    if (direction === "long" && fBottom < chosenZone.bottom) {
+      candidates.push({ price: fBottom, basis: "fvg" });
+    }
+    if (direction === "short" && fTop > chosenZone.top) {
+      candidates.push({ price: fTop, basis: "fvg" });
+    }
+  }
+
+  // 3. Liquidity sweeps — beyond the sweep extreme
+  for (const sw of liquiditySweeps) {
+    const swPrice = typeof sw?.price === "number" ? sw.price : null;
+    const swLow = typeof sw?.low === "number" ? sw.low : swPrice;
+    const swHigh = typeof sw?.high === "number" ? sw.high : swPrice;
+    if (direction === "long" && typeof swLow === "number" && swLow < chosenZone.bottom) {
+      candidates.push({ price: swLow, basis: "liquiditySweep" });
+    }
+    if (direction === "short" && typeof swHigh === "number" && swHigh > chosenZone.top) {
+      candidates.push({ price: swHigh, basis: "liquiditySweep" });
+    }
+  }
+
+  // 4. M15 swing — current logic
+  const recentSwing =
+    direction === "long"
+      ? [...m15Swings]
+          .filter((s) => s.kind === "low" && s.price < chosenZone.bottom)
+          .sort((a, b) => b.index - a.index)[0]
+      : [...m15Swings]
+          .filter((s) => s.kind === "high" && s.price > chosenZone.top)
+          .sort((a, b) => b.index - a.index)[0];
+  if (recentSwing) {
+    candidates.push({ price: recentSwing.price, basis: "m15Swing" });
+  }
+
+  // 5. Zone edge fallback
+  candidates.push({
+    price: direction === "long" ? chosenZone.bottom : chosenZone.top,
+    basis: "zoneEdge",
+  });
+
+  // Pick the FURTHEST structural level from entry (most conservative SL)
+  const furthest =
+    direction === "long"
+      ? candidates.reduce((a, b) => (a.price < b.price ? a : b))
+      : candidates.reduce((a, b) => (a.price > b.price ? a : b));
+
+  let stopLoss = direction === "long" ? furthest.price - buffer : furthest.price + buffer;
+  let slBasis = furthest.basis;
+
+  // Min ATR floor
+  const minDistance = m15Atr * 1.25;
+  if (Math.abs(entry - stopLoss) < minDistance) {
+    stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
+    slBasis = "min-atr-floor";
+  }
+
+  return { stopLoss, slBasis, slSource: furthest.basis };
+}
+
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { candles, currentPrice, pair, mtf } = input;
   const mode: SniperMode = input.sniperMode ?? "scoring";
@@ -588,40 +695,25 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       ? calcATR(input.m15Candles, 14)
       : atr;
 
-  const zoneBoundary =
-    direction === "long" ? chosenZone.bottom : chosenZone.top;
+  // Structural overlays (used for BOTH SL placement and confluence gates)
+  const fvgs = (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
+  const obs = (input.overlays as any)?.orderBlocks ?? mtf?.orderBlocks ?? [];
+  const sweeps = (input.overlays as any)?.liquiditySweeps ?? mtf?.liquiditySweeps ?? [];
 
-  const recentM15Swing =
-    direction === "long"
-      ? m15Swings
-          .filter((s) => s.kind === "low" && s.price < zoneBoundary)
-          .sort((a, b) => b.index - a.index)[0]
-      : m15Swings
-          .filter((s) => s.kind === "high" && s.price > zoneBoundary)
-          .sort((a, b) => b.index - a.index)[0];
-
-  const slBuffer = m15Atr * 0.5;
-  let stopLoss: number;
-  let slBasis = "fallback";
-  if (recentM15Swing) {
-    stopLoss =
-      direction === "long"
-        ? recentM15Swing.price - slBuffer
-        : recentM15Swing.price + slBuffer;
-    slBasis = "m15-swing";
-  } else {
-    stopLoss =
-      direction === "long"
-        ? chosenZone.bottom - slBuffer - m15Atr * 0.5
-        : chosenZone.top + slBuffer + m15Atr * 0.5;
-    slBasis = "zone-edge";
-  }
-
-  const minDistance = m15Atr * 1.25;
-  if (Math.abs(entry - stopLoss) < minDistance) {
-    stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
-    slBasis = "min-atr-floor";
-  }
+  // ---- STOP LOSS: furthest structural invalidation level ----
+  const slResult = pickStopLoss({
+    direction,
+    entry,
+    chosenZone: chosenZone!,
+    m15Swings,
+    m15Atr,
+    orderBlocks: obs,
+    fvgs,
+    liquiditySweeps: sweeps,
+  });
+  const stopLoss = slResult.stopLoss;
+  const slBasis = slResult.slBasis;
+  const slSource = slResult.slSource;
 
   const fibSourceCandles =
     zoneSource === "15m" && input.m15Candles && input.m15Candles.length >= 20
@@ -665,18 +757,23 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const biasAligned = !biasOverride && m15Aligned && (usdRole ? usdAligned : macroAligned);
 
-  const fvgs = (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
-  const obs = (input.overlays as any)?.orderBlocks ?? mtf?.orderBlocks ?? [];
   const hasFvgOverlap = fvgs.some(
-    (f: any) => entry >= Math.min(f.bottom, f.top) && entry <= Math.max(f.bottom, f.top),
+    (f: any) =>
+      typeof f?.bottom === "number" &&
+      typeof f?.top === "number" &&
+      entry >= Math.min(f.bottom, f.top) &&
+      entry <= Math.max(f.bottom, f.top),
   );
   const hasObOverlap = obs.some(
-    (o: any) => entry >= Math.min(o.bottom, o.top) && entry <= Math.max(o.bottom, o.top),
+    (o: any) =>
+      typeof o?.bottom === "number" &&
+      typeof o?.top === "number" &&
+      entry >= Math.min(o.bottom, o.top) &&
+      entry <= Math.max(o.bottom, o.top),
   );
 
-  const sweeps = (input.overlays as any)?.liquiditySweeps ?? mtf?.liquiditySweeps ?? [];
   const recentSweep = sweeps.some(
-    (s: any) => typeof s.index === "number" && s.index >= candles.length - 15,
+    (s: any) => typeof s?.index === "number" && s.index >= candles.length - 15,
   );
 
   const confLast = confirmationCandles[confirmationCandles.length - 1];
@@ -791,11 +888,17 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const confidence: "HIGH" | "MEDIUM" = highProfile && score >= 80 ? "HIGH" : "MEDIUM";
 
   const slNote =
-    slBasis === "m15-swing"
-      ? "nearest M15 swing beyond zone + 0.5 M15 ATR"
-      : slBasis === "zone-edge"
-        ? "zone opposite edge + M15 ATR buffer"
-        : "1.25 M15 ATR min-distance floor";
+    slBasis === "orderBlock"
+      ? "beyond furthest order block + 0.5 M15 ATR"
+      : slBasis === "fvg"
+        ? "beyond furthest FVG + 0.5 M15 ATR"
+        : slBasis === "liquiditySweep"
+          ? "beyond liquidity sweep extreme + 0.5 M15 ATR"
+          : slBasis === "m15Swing"
+            ? "nearest M15 swing beyond zone + 0.5 M15 ATR"
+            : slBasis === "zoneEdge"
+              ? "zone opposite edge + M15 ATR buffer"
+              : "1.25 M15 ATR min-distance floor";
 
   const entryNote =
     entryLevel === "poc"
@@ -866,7 +969,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         analysisTimeframe: "1H",
         setupTimeframe: zoneSource,
         entryTimeframe: "5m",
-        slSource: recentM15Swing ? "m15-liquidity" : "zone-edge",
+        slSource,
         slBasis,
         entryLevel,
         tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
