@@ -315,11 +315,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     biasOverride = true;
   }
 
-  // ===== SL: NEXT M15 LIQUIDITY SWING + 0.5 ATR BUFFER =====
+  // ===== SL: NEXT M15 LIQUIDITY SWING + 0.5 M15 ATR (pivot-2 -> pivot-1 fallback) =====
   const m15CandlesForSwings =
     input.m15Candles && input.m15Candles.length >= 20 ? input.m15Candles : candles;
-  const m15Swings = detectSwingPoints(m15CandlesForSwings, 2);
-  const recentM15Swing =
+
+  let m15Swings = detectSwingPoints(m15CandlesForSwings, 2);
+  let recentM15Swing =
     direction === "long"
       ? m15Swings
           .filter((s) => s.kind === "low" && s.price < entry)
@@ -328,7 +329,24 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           .filter((s) => s.kind === "high" && s.price > entry)
           .sort((a, b) => b.index - a.index)[0];
 
-  const slBuffer = atr * 0.5;
+  if (!recentM15Swing) {
+    m15Swings = detectSwingPoints(m15CandlesForSwings, 1);
+    recentM15Swing =
+      direction === "long"
+        ? m15Swings
+            .filter((s) => s.kind === "low" && s.price < entry)
+            .sort((a, b) => b.index - a.index)[0]
+        : m15Swings
+            .filter((s) => s.kind === "high" && s.price > entry)
+            .sort((a, b) => b.index - a.index)[0];
+  }
+
+  const m15Atr =
+    input.m15Candles && input.m15Candles.length >= 20
+      ? calcATR(input.m15Candles, 14)
+      : atr;
+
+  const slBuffer = m15Atr * 0.5;
   let stopLoss: number;
   if (recentM15Swing) {
     stopLoss =
@@ -336,16 +354,16 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         ? recentM15Swing.price - slBuffer
         : recentM15Swing.price + slBuffer;
   } else {
-    // fallback if no M15 swing: use 1.5 ATR from entry
-    stopLoss = direction === "long" ? entry - atr * 1.5 : entry + atr * 1.5;
+    stopLoss = direction === "long" ? entry - m15Atr * 1.5 : entry + m15Atr * 1.5;
   }
 
+  // Sanity floor: at least 1 M5 ATR from entry
   const minDistance = atr * 1.0;
   if (Math.abs(entry - stopLoss) < minDistance) {
     stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
   }
 
-  // Fibonacci TPs: 1.272 / 1.618 / 2.0 / 2.618
+  // Balanced Fibonacci TPs: 1.272 / 1.618 / 2.0 / 2.618
   const fibSourceCandles =
     zoneSource === "15m" && input.m15Candles && input.m15Candles.length >= 20
       ? input.m15Candles
@@ -405,7 +423,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           ? `Volume Profile: POC ${roundTo(pair, poc)} · VAH ${vah != null ? roundTo(pair, vah) : "—"} · VAL ${val != null ? roundTo(pair, val) : "—"}`
           : "Volume Profile: n/a",
         `Entry: ${roundTo(pair, entry)} (limit)`,
-        `SL: ${roundTo(pair, stopLoss)} (${recentM15Swing ? "M15 liquidity swing + 0.5 ATR" : "1.5 ATR fallback"})`,
+        `SL: ${roundTo(pair, stopLoss)} (${recentM15Swing ? "M15 liquidity swing + 0.5 M15 ATR" : "1.5 M15 ATR fallback"})`,
         `TP1 ${roundTo(pair, takeProfit1)} (1.272) · TP2 ${roundTo(pair, takeProfit2)} (1.618) · TP3 ${roundTo(pair, takeProfit3)} (2.0) · TP4 ${roundTo(pair, takeProfit4)} (2.618)`,
       ],
       zone: chosenZone,
