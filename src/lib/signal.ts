@@ -9,6 +9,7 @@ export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D"
 export type SignalDirection = "long" | "short";
 export type SignalLabel = "BUY LIMIT" | "SELL LIMIT";
 export type OrderType = "limit";
+export type SniperMode = "scoring" | "strict";
 
 export interface FibonacciData {
   swingStart: number;
@@ -58,6 +59,9 @@ export interface MTFContext {
   h1Zones?: SupplyDemandZone[];
   m15Structure?: any;
   m15Zones?: SupplyDemandZone[];
+  fvgs?: any[];
+  orderBlocks?: any[];
+  liquiditySweeps?: any[];
 }
 
 export interface InstitutionalSignalInput {
@@ -74,6 +78,7 @@ export interface InstitutionalSignalInput {
   m15Candles?: Candle[];
   m15Overlays?: Overlays;
   m1Candles?: Candle[];
+  sniperMode?: SniperMode;
 }
 
 export interface InstitutionalSignalResult {
@@ -214,51 +219,65 @@ function getCandleConfirmation(
   direction: SignalDirection,
   entry: number,
   atr: number,
-): { confirmed: boolean; type: string } {
+): { confirmed: boolean; strong: boolean; type: string } {
   if (!entryCandles || entryCandles.length < 2) {
-    return { confirmed: false, type: "insufficient candles" };
+    return { confirmed: false, strong: false, type: "insufficient candles" };
   }
   const last = entryCandles[entryCandles.length - 1];
   const prev = entryCandles[entryCandles.length - 2];
   const range = last.high - last.low;
-  if (range <= 0) return { confirmed: false, type: "doji" };
+  if (range <= 0) return { confirmed: false, strong: false, type: "doji" };
 
+  const body = Math.abs(last.close - last.open);
   const lowerWick = Math.min(last.open, last.close) - last.low;
   const upperWick = last.high - Math.max(last.open, last.close);
   const isGreen = last.close > last.open;
   const isRed = last.close < last.open;
 
   if (direction === "long") {
-    const pinBar = lowerWick >= range * 0.4 && lowerWick >= atr * 0.2;
+    const strongPin = lowerWick >= body * 2 && lowerWick >= range * 0.5;
     const engulfing =
       isGreen && prev.close < prev.open && last.close > prev.open && last.open < prev.close;
-    const closeAbovePrevHigh = last.close > prev.high;
+    const closeTop25 = (last.close - last.low) / range >= 0.75;
     const nearEntry = last.low <= entry + atr * 0.5;
-    if (nearEntry && (pinBar || engulfing || closeAbovePrevHigh)) {
+    if (nearEntry && (strongPin || engulfing)) {
       return {
         confirmed: true,
-        type: pinBar ? "bullish pin bar" : engulfing ? "bullish engulfing" : "close above prior high",
+        strong: strongPin || (engulfing && closeTop25),
+        type: strongPin ? "bullish pin bar" : "bullish engulfing",
       };
     }
   } else {
-    const pinBar = upperWick >= range * 0.4 && upperWick >= atr * 0.2;
+    const strongPin = upperWick >= body * 2 && upperWick >= range * 0.5;
     const engulfing =
       isRed && prev.close > prev.open && last.close < prev.open && last.open > prev.close;
-    const closeBelowPrevLow = last.close < prev.low;
+    const closeBottom25 = (last.close - last.low) / range <= 0.25;
     const nearEntry = last.high >= entry - atr * 0.5;
-    if (nearEntry && (pinBar || engulfing || closeBelowPrevLow)) {
+    if (nearEntry && (strongPin || engulfing)) {
       return {
         confirmed: true,
-        type: pinBar ? "bearish pin bar" : engulfing ? "bearish engulfing" : "close below prior low",
+        strong: strongPin || (engulfing && closeBottom25),
+        type: strongPin ? "bearish pin bar" : "bearish engulfing",
       };
     }
   }
 
-  return { confirmed: false, type: "no rejection at zone" };
+  return { confirmed: false, strong: false, type: "no rejection at zone" };
+}
+
+function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
+  const hour = new Date().getUTCHours();
+  if (hour >= 12 && hour < 16) return "overlap";
+  if (hour >= 7 && hour < 10) return "london";
+  if (hour >= 12 && hour < 16) return "ny";
+  if (hour >= 17 && hour < 21) return "ny";
+  if (hour >= 0 && hour < 7) return "asian";
+  return "other";
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { candles, currentPrice, pair, mtf } = input;
+  const mode: SniperMode = input.sniperMode ?? "scoring";
 
   if (candles.length < 20) {
     return { setup: null, reason: "Not enough M5 data.", notes: [] };
@@ -267,7 +286,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const atr = calcATR(candles, 14);
   const lastCandle = candles[candles.length - 1];
 
-  // ---- 1. D1 -> H4 -> H1 macro bias ----
   let d1Trend = "neutral";
   let h4Trend = "neutral";
   let h1Trend = "neutral";
@@ -302,7 +320,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const targetZoneType: "demand" | "supply" =
     direction === "long" ? "demand" : "supply";
 
-  // ---- 2. M15 confirmation ----
   let m15Trend = "unknown";
   if (mtf?.m15Structure?.trend) {
     m15Trend = String(mtf.m15Structure.trend);
@@ -357,7 +374,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     }
   }
 
-  // ---- 3. Entry ----
   let entry: number;
   let pocAligned = false;
 
@@ -385,16 +401,14 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     biasOverride = true;
   }
 
-  // ---- 4. M1 / M5 candle confirmation ----
   const confirmationCandles =
     input.m1Candles && input.m1Candles.length >= 10
       ? input.m1Candles
       : candles;
   const confirmationTf = input.m1Candles && input.m1Candles.length >= 10 ? "1m" : "5m";
   const confirmation = getCandleConfirmation(confirmationCandles, direction, entry, atr);
-  const confirmed = confirmation.confirmed;
 
-  // ---- 5. SL: NEAREST M15 LIQUIDITY SWING STRICTLY BEYOND THE ZONE + 0.5 M15 ATR ----
+  // SL: nearest M15 swing strictly beyond the zone + 0.5 M15 ATR
   const m15CandlesForSwings =
     input.m15Candles && input.m15Candles.length >= 20 ? input.m15Candles : candles;
 
@@ -408,7 +422,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       ? calcATR(input.m15Candles, 14)
       : atr;
 
-  // Anchor strictly beyond the zone boundary so SL never sits inside the zone
   const zoneBoundary =
     direction === "long" ? chosenZone.bottom : chosenZone.top;
 
@@ -431,7 +444,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         : recentM15Swing.price + slBuffer;
     slBasis = "m15-swing";
   } else {
-    // No M15 swing beyond the zone — anchor to the zone opposite edge + buffer
     stopLoss =
       direction === "long"
         ? chosenZone.bottom - slBuffer - m15Atr * 0.5
@@ -439,14 +451,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     slBasis = "zone-edge";
   }
 
-  // Enforce minimum risk of 1.25 × M15 ATR (fixes tight XAU stops)
   const minDistance = m15Atr * 1.25;
   if (Math.abs(entry - stopLoss) < minDistance) {
     stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
     slBasis = "min-atr-floor";
   }
 
-  // ---- 6. Fibonacci TPs ----
   const fibSourceCandles =
     zoneSource === "15m" && input.m15Candles && input.m15Candles.length >= 20
       ? input.m15Candles
@@ -475,12 +485,94 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     rr(rewardPips[3]),
   ];
 
+  // ---- Confluence gates for Strict vs Scoring ----
+  const session = getSession();
+  const sessionGood = session === "london" || session === "ny" || session === "overlap";
+
   const macroAligned =
     (direction === "long" && (h1Trend === "bullish" || h4Trend === "bullish" || d1Trend === "bullish")) ||
     (direction === "short" && (h1Trend === "bearish" || h4Trend === "bearish" || d1Trend === "bearish"));
   const biasAligned = !biasOverride && m15Aligned && macroAligned;
-  const confidence: "HIGH" | "MEDIUM" = biasAligned && confirmed ? "HIGH" : "MEDIUM";
-  const score = confidence === "HIGH" ? 100 : confirmed ? 80 : 65;
+
+  // FVG/OB overlap check via overlays if available
+  const fvgs = (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
+  const obs = (input.overlays as any)?.orderBlocks ?? mtf?.orderBlocks ?? [];
+  const hasFvgOverlap = fvgs.some(
+    (f: any) => entry >= Math.min(f.bottom, f.top) && entry <= Math.max(f.bottom, f.top),
+  );
+  const hasObOverlap = obs.some(
+    (o: any) => entry >= Math.min(o.bottom, o.top) && entry <= Math.max(o.bottom, o.top),
+  );
+
+  // Liquidity sweep check
+  const sweeps = (input.overlays as any)?.liquiditySweeps ?? mtf?.liquiditySweeps ?? [];
+  const recentSweep = sweeps.some(
+    (s: any) =>
+      typeof s.index === "number" && s.index >= candles.length - 15,
+  );
+
+  // Volume filter on confirmation candle
+  const confLast = confirmationCandles[confirmationCandles.length - 1];
+  const avgVol =
+    confirmationCandles
+      .slice(-20)
+      .reduce((s, c) => s + (c.volume ?? 0), 0) / 20;
+  const volumeStrong = confLast && avgVol > 0 && (confLast.volume ?? 0) >= avgVol * 1.5;
+
+  const gates = {
+    biasAligned,
+    m15Aligned,
+    confirmation: confirmation.confirmed,
+    strongConfirmation: confirmation.strong,
+    sessionGood,
+    fvgOverlap: hasFvgOverlap,
+    obOverlap: hasObOverlap,
+    liquiditySweep: recentSweep,
+    volumeStrong,
+    pocAligned,
+    rrOk: rewardPips[0] >= riskPips * 2,
+  };
+
+  // Strict mode: require all major gates
+  const strictPassed =
+    gates.biasAligned &&
+    gates.m15Aligned &&
+    gates.confirmation &&
+    gates.strongConfirmation &&
+    gates.sessionGood &&
+    (gates.fvgOverlap || gates.obOverlap) &&
+    gates.liquiditySweep &&
+    gates.volumeStrong &&
+    gates.rrOk;
+
+  if (mode === "strict" && !strictPassed) {
+    const missed = Object.entries(gates)
+      .filter(([, v]) => !v)
+      .map(([k]) => k)
+      .join(", ");
+    return {
+      setup: null,
+      reason: `Strict mode blocked entry — missing gates: ${missed}.`,
+      notes: [],
+    };
+  }
+
+  // Scoring mode: start 50, add points per confluence
+  let score = 50;
+  if (gates.biasAligned) score += 10;
+  if (gates.m15Aligned) score += 10;
+  if (gates.confirmation) score += 10;
+  if (gates.strongConfirmation) score += 5;
+  if (gates.sessionGood) score += 5;
+  if (gates.fvgOverlap) score += 5;
+  if (gates.obOverlap) score += 5;
+  if (gates.liquiditySweep) score += 10;
+  if (gates.volumeStrong) score += 5;
+  if (gates.pocAligned) score += 10;
+  if (gates.rrOk) score += 5;
+  score = Math.min(100, score);
+
+  const confidence: "HIGH" | "MEDIUM" = score >= 80 ? "HIGH" : "MEDIUM";
 
   const slNote =
     slBasis === "m15-swing"
@@ -509,6 +601,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       confidence,
       score,
       notes: [
+        `Mode: ${mode.toUpperCase()} · score ${score}/100`,
         `D1 bias: ${d1Trend.toUpperCase()} · H4: ${h4Trend.toUpperCase()} · H1: ${h1Trend.toUpperCase()}${biasOverride ? " (zone override)" : ""}`,
         `M15 confirmation: ${m15Aligned ? "aligned" : `${m15Trend} (not aligned)`}`,
         `Zone (${zoneSource.toUpperCase()}): ${targetZoneType.toUpperCase()} ${roundTo(pair, chosenZone!.bottom)} – ${roundTo(pair, chosenZone!.top)}${pocAligned ? " · POC sniper" : ""}`,
@@ -516,7 +609,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           ? `Volume Profile: POC ${roundTo(pair, poc)} · VAH ${vah != null ? roundTo(pair, vah) : "—"} · VAL ${val != null ? roundTo(pair, val) : "—"}`
           : "Volume Profile: n/a",
         `Entry: ${roundTo(pair, entry)} (limit)`,
-        `Candle confirmation (${confirmationTf}): ${confirmed ? confirmation.type : "none — downgraded to MEDIUM"}`,
+        `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
+        `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
+        `Sweep: ${recentSweep ? "yes" : "no"} · FVG: ${hasFvgOverlap ? "yes" : "no"} · OB: ${hasObOverlap ? "yes" : "no"} · Vol: ${volumeStrong ? "yes" : "no"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 ${roundTo(pair, takeProfit1)} (1.272) · TP2 ${roundTo(pair, takeProfit2)} (1.618) · TP3 ${roundTo(pair, takeProfit3)} (2.0) · TP4 ${roundTo(pair, takeProfit4)} (2.618)`,
       ],
@@ -552,14 +647,17 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         biasOverride,
         pocAligned,
         volumeProfile: vp,
+        sniperMode: mode,
+        gates,
         candleConfirmation: {
           tf: confirmationTf,
-          confirmed,
+          confirmed: confirmation.confirmed,
+          strong: confirmation.strong,
           type: confirmation.type,
         },
       },
     },
-    reason: `MTF Sniper: ${direction.toUpperCase()} (D1=${d1Trend}, H4=${h4Trend}, H1=${h1Trend}, M15=${m15Trend}, ${confirmationTf}=${confirmed ? "confirmed" : "no confirm"}, SL=${slNote}).`,
+    reason: `MTF Sniper (${mode}): ${direction.toUpperCase()} score=${score} (D1=${d1Trend}, H4=${h4Trend}, H1=${h1Trend}, M15=${m15Trend}, ${confirmationTf}=${confirmation.confirmed ? confirmation.type : "no confirm"}).`,
     notes: [],
   };
 }

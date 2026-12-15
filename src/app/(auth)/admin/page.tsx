@@ -164,6 +164,11 @@ export default function AdminPage() {
   const [aiSaving, setAiSaving] = useState(false);
   const [aiNotice, setAiNotice] = useState("");
 
+  // Sniper mode state
+  const [sniperMode, setSniperMode] = useState<"scoring" | "strict">("scoring");
+  const [sniperSaving, setSniperSaving] = useState(false);
+  const [sniperNotice, setSniperNotice] = useState("");
+
   const [activityData, setActivityData] = useState<any>(null);
   const [loadingActivity, setLoadingActivity] = useState(false);
   const [activityError, setActivityError] = useState("");
@@ -257,6 +262,7 @@ export default function AdminPage() {
       loadAnalytics();
       loadBroker();
       loadAiToggle();
+      loadSniperMode();
     }
   }, [isAdmin, isLocked]);
 
@@ -349,6 +355,38 @@ export default function AdminPage() {
       setAiNotice(error?.message || "Failed to save");
     } finally {
       setAiSaving(false);
+    }
+  };
+
+  const loadSniperMode = async () => {
+    try {
+      const response = await fetch("/api/admin/sniper-mode");
+      const data = await response.json();
+      if (response.ok && (data.sniperMode === "scoring" || data.sniperMode === "strict")) {
+        setSniperMode(data.sniperMode);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const saveSniperMode = async (nextMode: "scoring" | "strict") => {
+    setSniperSaving(true);
+    setSniperNotice("");
+    try {
+      const response = await fetch("/api/admin/sniper-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sniperMode: nextMode }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to save");
+      setSniperMode(data.sniperMode);
+      setSniperNotice(`Sniper mode set to ${data.sniperMode.toUpperCase()}.`);
+    } catch (error: any) {
+      setSniperNotice(error?.message || "Failed to save");
+    } finally {
+      setSniperSaving(false);
     }
   };
 
@@ -898,6 +936,44 @@ export default function AdminPage() {
         </p>
       </div>
 
+      {/* ======= SNIPER MODE TOGGLE ======= */}
+      <div className="rounded-2xl border border-border bg-card p-5 shadow-card">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Target className="h-4 w-4 text-primary" />
+            <h2 className="text-base font-bold tracking-tight">
+              Sniper mode: {sniperMode === "strict" ? "STRICT" : "SCORING"}
+            </h2>
+            <span className={sniperMode === "strict" ? BADGE_NEGATIVE : BADGE_POSITIVE}>
+              {sniperMode === "strict" ? "STRICT" : "SCORING"}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => saveSniperMode("scoring")}
+              disabled={sniperSaving}
+              className={sniperMode === "scoring" ? BTN_PRIMARY : BTN_CHIP}
+            >
+              Scoring
+            </button>
+            <button
+              onClick={() => saveSniperMode("strict")}
+              disabled={sniperSaving}
+              className={sniperMode === "strict" ? BTN_PRIMARY : BTN_CHIP}
+            >
+              Strict
+            </button>
+            {sniperNotice && (
+              <span className="text-xs text-muted-foreground">{sniperNotice}</span>
+            )}
+          </div>
+        </div>
+        <p className="mt-2 text-xs text-muted-foreground">
+          <b>Scoring</b>: always returns a signal with a score (0–100) based on confluences (liquidity sweep, session, FVG/OB overlap, M1 confirmation, volume, POC, R:R).{" "}
+          <b>Strict</b>: blocks the trade unless all major confluences pass — fewer, higher-quality sniper entries.
+        </p>
+      </div>
+
       <div className="flex flex-wrap gap-2">
         {TABS.map((tab) => {
           const Icon = tab.icon;
@@ -1025,11 +1101,11 @@ export default function AdminPage() {
                       <p>Entry: <strong className="text-primary">{fmtPrice(signal.entryPrice)}</strong></p>
                       <p>SL: <strong className="text-rose-600 dark:text-rose-400">{fmtPrice(signal.stopLossPrice)}</strong></p>
                       <p>Risk: <strong>{signal.riskPips} pips</strong></p>
-                      <p>TP1 · 1.5R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit1Price)}</strong></p>
-                      <p>TP2 · 2R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit2Price)}</strong></p>
-                      <p>TP3 · 3R: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit3Price)}</strong></p>
+                      <p>TP1 · Fib 1.272: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit1Price)}</strong></p>
+                      <p>TP2 · Fib 1.618: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit2Price)}</strong></p>
+                      <p>TP3 · Fib 2.0: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit3Price)}</strong></p>
                       <p className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1">
-                        TP4 · 3.5R · FINAL: <strong className="text-sky-600 dark:text-sky-400">{fmtPrice(signal.takeProfit4Price)}</strong>
+                        TP4 · Fib 2.618: <strong className="text-sky-600 dark:text-sky-400">{fmtPrice(signal.takeProfit4Price)}</strong>
                       </p>
                     </div>
                   </Section>
@@ -1794,10 +1870,10 @@ export default function AdminPage() {
                   value={brokerForm.tpLevel}
                   onChange={(e) => setBrokerForm({ ...brokerForm, tpLevel: e.target.value })}
                 >
-                  <option value="1">TP1 (closest)</option>
-                  <option value="2">TP2</option>
-                  <option value="3">TP3</option>
-                  <option value="4">TP4 (final)</option>
+                  <option value="1">TP1 (1.272)</option>
+                  <option value="2">TP2 (1.618)</option>
+                  <option value="3">TP3 (2.0)</option>
+                  <option value="4">TP4 (2.618)</option>
                 </select>
               </div>
               <div>

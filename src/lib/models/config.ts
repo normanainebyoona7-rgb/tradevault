@@ -1,15 +1,18 @@
 // src/lib/models/config.ts
 import mongoose, { Schema, Document, models } from "mongoose";
 
-export interface IConfig extends Document {
-  key: string; // always "global"
+export type SniperMode = "scoring" | "strict";
+
+export interface IGlobalConfig extends Document {
+  key: string;
   aiEnabled: boolean;
   aiDisabledMessage: string;
-  updatedBy: string;
+  sniperMode: SniperMode;
+  updatedBy?: string;
   updatedAt: Date;
 }
 
-const ConfigSchema = new Schema<IConfig>(
+const GlobalConfigSchema = new Schema<IGlobalConfig>(
   {
     key: { type: String, required: true, unique: true, default: "global" },
     aiEnabled: { type: Boolean, default: true },
@@ -17,19 +20,26 @@ const ConfigSchema = new Schema<IConfig>(
       type: String,
       default: "AI analysis is temporarily disabled by the administrator.",
     },
+    sniperMode: {
+      type: String,
+      enum: ["scoring", "strict"],
+      default: "scoring",
+    },
     updatedBy: { type: String, default: "" },
   },
   { timestamps: true },
 );
 
-const Config = models.Config || mongoose.model<IConfig>("Config", ConfigSchema);
+const GlobalConfig =
+  models.GlobalConfig ||
+  mongoose.model<IGlobalConfig>("GlobalConfig", GlobalConfigSchema);
 
-export default Config;
-
-export async function getGlobalConfig() {
-  let cfg = await Config.findOne({ key: "global" });
+export async function getGlobalConfig(): Promise<IGlobalConfig> {
+  let cfg = await GlobalConfig.findOne({ key: "global" });
   if (!cfg) {
-    cfg = await Config.create({ key: "global", aiEnabled: true });
+    cfg = await GlobalConfig.create({ key: "global" });
   }
   return cfg;
 }
+
+export default GlobalConfig;

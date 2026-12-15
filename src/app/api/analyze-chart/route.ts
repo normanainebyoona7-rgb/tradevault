@@ -80,10 +80,13 @@ export async function POST(request: Request) {
       h1Zones: (m5Overlays as any).sdZones ?? [],
       m15Structure,
       m15Zones: (m15Overlays as any)?.sdZones ?? [],
+      fvgs: (m5Overlays as any).fvgs ?? [],
+      orderBlocks: (m5Overlays as any).orderBlocks ?? [],
+      liquiditySweeps: (m5Overlays as any).liquiditySweeps ?? [],
     };
 
     console.log(
-      `[analyze-chart] ${pair} ${timeframe} · D1=${d1Structure.trend} · H4=${h4Structure.trend} · H1=${h1Structure.trend} · M15=${m15Structure?.trend ?? "n/a"} · ` +
+      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · D1=${d1Structure.trend} · H4=${h4Structure.trend} · H1=${h1Structure.trend} · M15=${m15Structure?.trend ?? "n/a"} · ` +
         `M5 zones=${(m5Overlays as any).sdZones?.length ?? 0} · M15 zones=${(m15Overlays as any)?.sdZones?.length ?? 0} · ` +
         `VP=${m5Overlays?.volumeProfile ? "yes" : "no"} · tier=${userTier}`,
     );
@@ -110,6 +113,7 @@ export async function POST(request: Request) {
       m15Candles,
       m15Overlays,
       m1Candles,
+      sniperMode: cfg.sniperMode,
     });
 
     if (!result.setup) {
