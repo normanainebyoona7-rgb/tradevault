@@ -394,7 +394,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const confirmation = getCandleConfirmation(confirmationCandles, direction, entry, atr);
   const confirmed = confirmation.confirmed;
 
-  // ---- 5. SL: NEAREST M15 LIQUIDITY SWING + 0.5 M15 ATR ----
+  // ---- 5. SL: NEAREST M15 LIQUIDITY SWING STRICTLY BEYOND THE ZONE + 0.5 M15 ATR ----
   const m15CandlesForSwings =
     input.m15Candles && input.m15Candles.length >= 20 ? input.m15Candles : candles;
 
@@ -408,29 +408,42 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       ? calcATR(input.m15Candles, 14)
       : atr;
 
+  // Anchor strictly beyond the zone boundary so SL never sits inside the zone
+  const zoneBoundary =
+    direction === "long" ? chosenZone.bottom : chosenZone.top;
+
   const recentM15Swing =
     direction === "long"
       ? m15Swings
-          .filter((s) => s.kind === "low" && s.price < entry)
+          .filter((s) => s.kind === "low" && s.price < zoneBoundary)
           .sort((a, b) => b.index - a.index)[0]
       : m15Swings
-          .filter((s) => s.kind === "high" && s.price > entry)
+          .filter((s) => s.kind === "high" && s.price > zoneBoundary)
           .sort((a, b) => b.index - a.index)[0];
 
   const slBuffer = m15Atr * 0.5;
   let stopLoss: number;
+  let slBasis = "fallback";
   if (recentM15Swing) {
     stopLoss =
       direction === "long"
         ? recentM15Swing.price - slBuffer
         : recentM15Swing.price + slBuffer;
+    slBasis = "m15-swing";
   } else {
-    stopLoss = direction === "long" ? entry - m15Atr * 1.5 : entry + m15Atr * 1.5;
+    // No M15 swing beyond the zone — anchor to the zone opposite edge + buffer
+    stopLoss =
+      direction === "long"
+        ? chosenZone.bottom - slBuffer - m15Atr * 0.5
+        : chosenZone.top + slBuffer + m15Atr * 0.5;
+    slBasis = "zone-edge";
   }
 
-  const minDistance = atr * 1.0;
+  // Enforce minimum risk of 1.25 × M15 ATR (fixes tight XAU stops)
+  const minDistance = m15Atr * 1.25;
   if (Math.abs(entry - stopLoss) < minDistance) {
     stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
+    slBasis = "min-atr-floor";
   }
 
   // ---- 6. Fibonacci TPs ----
@@ -469,9 +482,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const confidence: "HIGH" | "MEDIUM" = biasAligned && confirmed ? "HIGH" : "MEDIUM";
   const score = confidence === "HIGH" ? 100 : confirmed ? 80 : 65;
 
-  const slNote = recentM15Swing
-    ? "nearest M15 swing + 0.5 M15 ATR"
-    : "1.5 M15 ATR fallback";
+  const slNote =
+    slBasis === "m15-swing"
+      ? "nearest M15 swing beyond zone + 0.5 M15 ATR"
+      : slBasis === "zone-edge"
+        ? "zone opposite edge + M15 ATR buffer"
+        : "1.25 M15 ATR min-distance floor";
 
   return {
     setup: {
@@ -525,7 +541,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         analysisTimeframe: "1H",
         setupTimeframe: zoneSource,
         entryTimeframe: "5m",
-        slSource: recentM15Swing ? "m15-liquidity" : "atr",
+        slSource: recentM15Swing ? "m15-liquidity" : "zone-edge",
+        slBasis,
         tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
         directionSource: biasOverride ? "zone" : "H1",
         d1Trend,
@@ -542,7 +559,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         },
       },
     },
-    reason: `MTF Sniper: ${direction.toUpperCase()} (D1=${d1Trend}, H4=${h4Trend}, H1=${h1Trend}, M15=${m15Trend}, ${confirmationTf}=${confirmed ? "confirmed" : "no confirm"}, ${slNote}).`,
+    reason: `MTF Sniper: ${direction.toUpperCase()} (D1=${d1Trend}, H4=${h4Trend}, H1=${h1Trend}, M15=${m15Trend}, ${confirmationTf}=${confirmed ? "confirmed" : "no confirm"}, SL=${slNote}).`,
     notes: [],
   };
 }

@@ -313,7 +313,6 @@ export function LiveChart({
       return candles[idx]?.time ?? candles[candles.length - 1].time;
     };
 
-    // 1. S&D Zones
     if (ov) {
       for (const zone of ov.sdZones) {
         const demand = zone.type === "demand";
@@ -326,7 +325,6 @@ export function LiveChart({
         });
       }
 
-      // 2. Volume Profile
       if (ov.volumeProfile) {
         const vp = ov.volumeProfile;
         const maxVol = Math.max(...vp.bins.map((b) => b.volume), 1);
@@ -359,7 +357,6 @@ export function LiveChart({
         drawHorizontalLine(vp.val, "VAL", "#0ea5e9", true, 1);
       }
 
-      // 3. Support/Resistance
       const swings = (ov.structure as any)?.swings || [];
       const recentHighs = swings.filter((s: any) => s.kind === "high").slice(-2);
       const recentLows = swings.filter((s: any) => s.kind === "low").slice(-2);
@@ -375,7 +372,6 @@ export function LiveChart({
       }
     }
 
-    // 4. Trendlines
     const swingsAll = (ov as any)?.structure?.swings || [];
     if (swingsAll.length >= 2) {
       const highs = swingsAll.filter((s: any) => s.kind === "high").slice(-2);
@@ -411,7 +407,6 @@ export function LiveChart({
       if (lows.length === 2) drawTrend(lows[0], lows[1], "#06b6d4");
     }
 
-    // 5. Active Setup — TradingView-style Long/Short position box
     for (const setup of activeSetupRef.current) {
       if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
@@ -428,7 +423,7 @@ export function LiveChart({
       const tp1 = setup.takeProfit1Price;
       const tp2 = setup.takeProfit2Price ?? tp1;
       const tp3 = setup.takeProfit3Price ?? tp2;
-      const tp4 = setup.takeProfit4Price ?? tp3; // TS18049 fix
+      const tp4 = setup.takeProfit4Price ?? tp3;
 
       const yEntry = series.priceToCoordinate(setup.entryPrice);
       const ySL = series.priceToCoordinate(setup.stopLossPrice);
@@ -865,7 +860,6 @@ export function LiveChart({
     };
   }, [selectedPair, applyTick, online]);
 
-  // ---- CAPTURE CANVAS: chart + HTML overlays (zones, box, lines, pills, arrow) ----
   const captureCanvas = useCallback((): HTMLCanvasElement | null => {
     const chart = chartRef.current;
     if (!chart) return null;
@@ -897,12 +891,10 @@ export function LiveChart({
           const width = rect.width * scaleX;
           const height = rect.height * scaleY;
           if (el.tagName === "DIV" || el.tagName === "SPAN") {
-            // Background fill
             if (style.backgroundColor && style.backgroundColor !== "rgba(0, 0, 0, 0)") {
               ctx.fillStyle = style.backgroundColor;
               ctx.fillRect(x, y, width, height);
             }
-            // Border
             const bw = Math.max(1, Number.parseFloat(style.borderTopWidth || "0") * scaleX);
             if (style.borderTopStyle && style.borderTopStyle !== "none") {
               ctx.strokeStyle = style.borderTopColor || style.color || "#fff";
@@ -915,7 +907,6 @@ export function LiveChart({
               ctx.strokeRect(x, y, width, height);
               ctx.setLineDash([]);
             }
-            // Text content
             const textContent = el.textContent || "";
             if (textContent) {
               const fontSize = Number.parseFloat(style.fontSize || "9") * scaleX;
