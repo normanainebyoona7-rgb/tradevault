@@ -16,11 +16,9 @@ export interface FibonacciData {
   range: number;
   direction: SignalDirection;
   ret_0_5: number;
-  ret_0_618: number;
-  ext_1_272: number;
-  ext_1_618: number;
-  ext_2_0: number;
-  ext_2_618: number;
+  fib_1_0: number;
+  fib_2_0: number;
+  fib_3_0: number;
   tp1: number;
   tp2: number;
   tp3: number;
@@ -117,7 +115,7 @@ function syntheticZone(
   } as SupplyDemandZone;
 }
 
-// Build Trend-Based Fibonacci Retracement/Extension levels for Long/Short
+// Trend-based Fibonacci using levels 0, 0.5, 1, 2, 3
 function buildTrendFibonacci(
   candles: Candle[],
   direction: SignalDirection,
@@ -155,7 +153,6 @@ function buildTrendFibonacci(
       Math.min(...candles.slice(-40).map((c) => c.low), entry - Math.abs(entry - stopLoss) * 2);
   }
 
-  // Ensure swingEnd goes in the direction of the trade relative to swingStart
   if (direction === "long" && swingEnd <= swingStart) {
     swingEnd = swingStart + Math.abs(entry - stopLoss) * 2;
   }
@@ -167,32 +164,27 @@ function buildTrendFibonacci(
   const risk = Math.abs(entry - stopLoss) || 1;
   const dirSign = direction === "long" ? 1 : -1;
 
-  // Retracement levels (pullback zones)
-  const ret_0_5 = swingEnd - dirSign * range * 0.5;
-  const ret_0_618 = swingEnd - dirSign * range * 0.618;
+  // Levels 0, 0.5, 1, 2, 3
+  const ret_0_5 = swingStart + dirSign * range * 0.5;
+  const fib_1_0 = swingEnd; // 1.0 level = swing end
+  const fib_2_0 = swingStart + dirSign * range * 2.0;
+  const fib_3_0 = swingStart + dirSign * range * 3.0;
 
-  // Extension levels from swingStart -> swingEnd
-  const ext_1_272 = swingStart + dirSign * range * 1.272;
-  const ext_1_618 = swingStart + dirSign * range * 1.618;
-  const ext_2_0 = swingStart + dirSign * range * 2.0;
-  const ext_2_618 = swingStart + dirSign * range * 2.618;
-
-  // Also calculate safe R-multiple minimums in case extensions are behind entry
+  // Minimum R floors so TPs are never too close
   const minTp1 = entry + dirSign * risk * 1.5;
-  const minTp2 = entry + dirSign * risk * 2.0;
-  const minTp3 = entry + dirSign * risk * 3.0;
-  const minTp4 = entry + dirSign * risk * 3.5;
+  const minTp2 = entry + dirSign * risk * 2.5;
+  const minTp3 = entry + dirSign * risk * 3.5;
+  const minTp4 = entry + dirSign * risk * 5.0;
 
-  const pickTarget = (fibLevel: number, minRLevel: number) => {
-    if (direction === "long") return Math.max(fibLevel, minRLevel);
-    return Math.min(fibLevel, minRLevel);
-  };
+  const pick = (fibLevel: number, minR: number) =>
+    direction === "long" ? Math.max(fibLevel, minR) : Math.min(fibLevel, minR);
 
-  // TP1 uses 1.272 extension (or 100% target if entry is already pulled back past 0.5)
-  const tp1 = pickTarget(ext_1_272, minTp1);
-  const tp2 = pickTarget(ext_1_618, minTp2);
-  const tp3 = pickTarget(ext_2_0, minTp3);
-  const tp4 = pickTarget(ext_2_618, minTp4);
+  // TP ladder: TP1 = 1.0, TP2 = 2.0, TP3 = 2.5 (midpoint), TP4 = 3.0
+  const fib_2_5 = swingStart + dirSign * range * 2.5;
+  const tp1 = pick(fib_1_0, minTp1);
+  const tp2 = pick(fib_2_0, minTp2);
+  const tp3 = pick(fib_2_5, minTp3);
+  const tp4 = pick(fib_3_0, minTp4);
 
   return {
     swingStart,
@@ -200,11 +192,9 @@ function buildTrendFibonacci(
     range,
     direction,
     ret_0_5,
-    ret_0_618,
-    ext_1_272,
-    ext_1_618,
-    ext_2_0,
-    ext_2_618,
+    fib_1_0,
+    fib_2_0,
+    fib_3_0,
     tp1,
     tp2,
     tp3,
@@ -222,7 +212,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const atr = calcATR(candles, 14);
   const lastCandle = candles[candles.length - 1];
 
-  // 1. H1 Bias
   let h1Trend = "neutral";
   if (input.h1Candles && input.h1Candles.length >= 20) {
     const h1Structure = mtf?.h1Structure ?? detectMarketStructure(input.h1Candles);
@@ -241,7 +230,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const targetZoneType: "demand" | "supply" =
     direction === "long" ? "demand" : "supply";
 
-  // 2. M15 Confirmation
   let m15Trend = "unknown";
   if (mtf?.m15Structure?.trend) {
     m15Trend = String(mtf.m15Structure.trend);
@@ -252,13 +240,11 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     (direction === "long" && m15Trend === "bullish") ||
     (direction === "short" && m15Trend === "bearish");
 
-  // 3. Volume Profile
   const vp = input.overlays?.volumeProfile ?? null;
   const poc = vp?.poc ?? null;
   const vah = vp?.vah ?? null;
   const val = vp?.val ?? null;
 
-  // 4. Zone Cascade
   const m5Zones = input.overlays?.sdZones ?? [];
   const m15Zones = mtf?.m15Zones ?? input.m15Overlays?.sdZones ?? [];
 
@@ -298,7 +284,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     }
   }
 
-  // 5. Sniper Entry
   let entry: number;
   let pocAligned = false;
 
@@ -326,7 +311,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     biasOverride = true;
   }
 
-  // 6. STOP LOSS USING M5 LIQUIDITY (entry timeframe swings) + 0.5 ATR
+  // SL from M5 liquidity (entry timeframe swing) + 0.5 ATR
   const m5Swings = detectSwingPoints(candles, 2);
   const recentM5Swing =
     direction === "long"
@@ -353,7 +338,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
   }
 
-  // 7. TREND-BASED FIBONACCI TPs
+  // Trend-based Fibonacci TPs (0/0.5/1/2/3 internal)
   const fibSourceCandles =
     zoneSource === "15m" && input.m15Candles && input.m15Candles.length >= 20
       ? input.m15Candles
@@ -414,8 +399,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           : "Volume Profile: n/a",
         `Entry: ${roundTo(pair, entry)} (limit)`,
         `SL: ${roundTo(pair, stopLoss)} (${recentM5Swing ? "M5 swing liquidity + 0.5 ATR" : "1.5 ATR fallback"})`,
-        `Fib Trend (${direction}): ${roundTo(pair, fib.swingStart)} → ${roundTo(pair, fib.swingEnd)} (range ${roundTo(pair, fib.range)})`,
-        `TP1: ${roundTo(pair, takeProfit1)} · TP2: ${roundTo(pair, takeProfit2)} · TP3: ${roundTo(pair, takeProfit3)} · TP4: ${roundTo(pair, takeProfit4)}`,
+        `Fib 0/0.5/1/2/3 → TP1 ${roundTo(pair, takeProfit1)} · TP2 ${roundTo(pair, takeProfit2)} · TP3 ${roundTo(pair, takeProfit3)} · TP4 ${roundTo(pair, takeProfit4)}`,
       ],
       zone: chosenZone,
       fibonacci: {
@@ -424,11 +408,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         swingEnd: roundTo(pair, fib.swingEnd),
         range: roundTo(pair, fib.range),
         ret_0_5: roundTo(pair, fib.ret_0_5),
-        ret_0_618: roundTo(pair, fib.ret_0_618),
-        ext_1_272: roundTo(pair, fib.ext_1_272),
-        ext_1_618: roundTo(pair, fib.ext_1_618),
-        ext_2_0: roundTo(pair, fib.ext_2_0),
-        ext_2_618: roundTo(pair, fib.ext_2_618),
+        fib_1_0: roundTo(pair, fib.fib_1_0),
+        fib_2_0: roundTo(pair, fib.fib_2_0),
+        fib_3_0: roundTo(pair, fib.fib_3_0),
         tp1: roundTo(pair, fib.tp1),
         tp2: roundTo(pair, fib.tp2),
         tp3: roundTo(pair, fib.tp3),
@@ -445,15 +427,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         biasOverride,
         pocAligned,
         volumeProfile: vp,
-        fibonacciAnchors: {
-          swingStart: roundTo(pair, fib.swingStart),
-          swingEnd: roundTo(pair, fib.swingEnd),
-          direction,
-          range: roundTo(pair, fib.range),
-        },
       },
     },
-    reason: `Sniper: ${direction.toUpperCase()} (${zoneSource} zone${pocAligned ? " + POC" : ""}, M5 liquidity SL, Fib Trend TPs).`,
+    reason: `Sniper: ${direction.toUpperCase()} (${zoneSource} zone${pocAligned ? " + POC" : ""}, M5 liquidity SL, Fib 0/0.5/1/2/3 TPs).`,
     notes: [],
   };
 }

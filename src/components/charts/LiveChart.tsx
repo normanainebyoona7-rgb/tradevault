@@ -22,7 +22,7 @@ import {
   TrendingUp,
   X,
 } from "lucide-react";
-import { PAIR_GROUPS, formatPrice } from "@/lib/pairs";
+import { PAIR_GROUPS, formatPrice, pipSize } from "@/lib/pairs";
 import { computeOverlays, type Overlays } from "@/lib/overlays";
 import type { Candle } from "@/lib/data/candles";
 
@@ -262,6 +262,8 @@ export function LiveChart({
       dashed = true,
       width = 1,
       rightOffset = 6,
+      leftPx = 0,
+      widthPx = right,
     ) => {
       if (price == null || !Number.isFinite(price)) return;
       const y = series.priceToCoordinate(price);
@@ -269,13 +271,13 @@ export function LiveChart({
 
       const line = document.createElement("div");
       line.style.position = "absolute";
-      line.style.left = "0";
-      line.style.width = `${right}px`;
+      line.style.left = `${leftPx}px`;
+      line.style.width = `${Math.max(0, widthPx)}px`;
       line.style.top = `${y}px`;
       line.style.height = "0";
       line.style.borderTop = `${width}px ${dashed ? "dashed" : "solid"} ${color}`;
       line.style.pointerEvents = "none";
-      line.style.opacity = "0.85";
+      line.style.opacity = "0.9";
       host.appendChild(line);
 
       if (label) {
@@ -406,7 +408,7 @@ export function LiveChart({
       if (lows.length === 2) drawTrend(lows[0], lows[1], "#06b6d4");
     }
 
-    // 5. Active Setup + Fibonacci Retracement/Extension Visuals
+    // 5. Active Setup — TradingView-style Long/Short position box
     for (const setup of activeSetupRef.current) {
       if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
@@ -414,62 +416,135 @@ export function LiveChart({
       const zoneTf = String(setup.institutional?.zoneTimeframe ?? "5m").toUpperCase();
 
       addBox(startTime, setup.zone.top, setup.zone.bottom, {
-        fill: isLong ? "rgba(16,185,129,0.30)" : "rgba(244,63,94,0.30)",
+        fill: isLong ? "rgba(16,185,129,0.28)" : "rgba(244,63,94,0.28)",
         border: isLong ? "rgba(5,150,105,1)" : "rgba(225,29,72,1)",
         label: `${zoneTf} ${isLong ? "DEMAND" : "SUPPLY"}`,
         labelColor: isLong ? "#059669" : "#e11d48",
       });
 
-      // Draw Fib trend levels if present
-      const fib = setup.fibonacci;
-      if (fib) {
-        const fibColor = "#9333ea";
-        drawHorizontalLine(fib.swingStart, "Fib 0%", "#a855f7", true, 1, 150);
-        drawHorizontalLine(fib.ret_0_5, "Fib 0.5", fibColor, true, 1, 110);
-        drawHorizontalLine(fib.ret_0_618, "Fib 0.618", fibColor, true, 1, 110);
-        drawHorizontalLine(fib.swingEnd, "Fib 1.0", "#a855f7", true, 1, 150);
-        drawHorizontalLine(fib.ext_1_272, "Fib 1.272", "#6366f1", true, 1, 150);
-        drawHorizontalLine(fib.ext_1_618, "Fib 1.618", "#6366f1", true, 1, 150);
-        drawHorizontalLine(fib.ext_2_0, "Fib 2.0", "#6366f1", true, 1, 150);
-        drawHorizontalLine(fib.ext_2_618, "Fib 2.618", "#6366f1", true, 1, 150);
+      const tp1 = setup.takeProfit1Price;
+      const tp2 = setup.takeProfit2Price ?? tp1;
+      const tp3 = setup.takeProfit3Price ?? tp2;
+      const tp4 = setup.takeProfit4Price ?? tp3;
 
-        // Diagonal trend ray from swingStart to swingEnd
-        const xStart = Math.round(right * 0.15);
-        const xEnd = Math.round(right * 0.72);
-        const yStart = series.priceToCoordinate(fib.swingStart);
-        const yEnd = series.priceToCoordinate(fib.swingEnd);
-        if (yStart != null && yEnd != null) {
-          const len = Math.hypot(xEnd - xStart, yEnd - yStart);
-          const angle = Math.atan2(yEnd - yStart, xEnd - xStart);
-          const diag = document.createElement("div");
-          diag.style.position = "absolute";
-          diag.style.left = `${xStart}px`;
-          diag.style.top = `${yStart}px`;
-          diag.style.width = `${len}px`;
-          diag.style.height = "0";
-          diag.style.borderTop = `1.5px dashed ${fibColor}`;
-          diag.style.transformOrigin = "0 0";
-          diag.style.transform = `rotate(${angle}rad)`;
-          diag.style.pointerEvents = "none";
-          host.appendChild(diag);
+      const yEntry = series.priceToCoordinate(setup.entryPrice);
+      const ySL = series.priceToCoordinate(setup.stopLossPrice);
+      const yTP4 = series.priceToCoordinate(tp4);
+
+      if (yEntry != null && ySL != null) {
+        const lastCandle = candles[candles.length - 1];
+        const xCandle = timeScale.timeToCoordinate(lastCandle.time as UTCTimestamp) ?? right * 0.55;
+        const boxLeft = Math.max(0, Math.min(xCandle - 8, right * 0.55));
+        const boxRight = Math.min(right - 4, boxLeft + Math.max(180, right * 0.38));
+        const boxWidth = Math.max(80, boxRight - boxLeft);
+
+        const drawPositionBox = (
+          yA: number | null,
+          yB: number | null,
+          fill: string,
+          border: string,
+        ) => {
+          if (yA == null || yB == null) return;
+          const top = Math.min(yA, yB);
+          const height = Math.max(2, Math.abs(yB - yA));
+          const box = document.createElement("div");
+          box.style.position = "absolute";
+          box.style.left = `${boxLeft}px`;
+          box.style.top = `${top}px`;
+          box.style.width = `${boxWidth}px`;
+          box.style.height = `${height}px`;
+          box.style.background = fill;
+          box.style.border = `1px solid ${border}`;
+          box.style.borderRadius = "2px";
+          box.style.pointerEvents = "none";
+          host.appendChild(box);
+        };
+
+        const rewardFill = isLong ? "rgba(20,184,166,0.28)" : "rgba(239,68,68,0.26)";
+        const rewardBorder = isLong ? "rgba(13,148,136,0.9)" : "rgba(220,38,38,0.9)";
+        const riskFill = isLong ? "rgba(239,68,68,0.28)" : "rgba(20,184,166,0.28)";
+        const riskBorder = isLong ? "rgba(220,38,38,0.9)" : "rgba(13,148,136,0.9)";
+
+        drawPositionBox(yEntry, yTP4, rewardFill, rewardBorder);
+        drawPositionBox(yEntry, ySL, riskFill, riskBorder);
+
+        drawHorizontalLine(setup.entryPrice, isLong ? "BUY LIMIT" : "SELL LIMIT", "#111827", false, 2, 6, boxLeft, boxWidth);
+        drawHorizontalLine(tp1, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
+        drawHorizontalLine(tp2, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
+        drawHorizontalLine(tp3, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
+        drawHorizontalLine(tp4, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
+        drawHorizontalLine(setup.stopLossPrice, "", "#be123c", true, 1, 6, boxLeft, boxWidth);
+
+        if (yTP4 != null) {
+          const x0 = boxLeft + 14;
+          const x1 = boxLeft + Math.max(28, boxWidth * 0.34);
+          const y0 = yEntry;
+          const y1 = yTP4;
+          const len = Math.hypot(x1 - x0, y1 - y0);
+          const angle = Math.atan2(y1 - y0, x1 - x0);
+          const arrow = document.createElement("div");
+          arrow.style.position = "absolute";
+          arrow.style.left = `${x0}px`;
+          arrow.style.top = `${y0}px`;
+          arrow.style.width = `${len}px`;
+          arrow.style.height = "0";
+          arrow.style.borderTop = `1.5px dashed #111827`;
+          arrow.style.transformOrigin = "0 0";
+          arrow.style.transform = `rotate(${angle}rad)`;
+          arrow.style.pointerEvents = "none";
+          host.appendChild(arrow);
+
+          const tip = document.createElement("div");
+          tip.textContent = "▼";
+          tip.style.position = "absolute";
+          tip.style.left = `${x1 - 5}px`;
+          tip.style.top = `${y1 - 8}px`;
+          tip.style.color = "#111827";
+          tip.style.fontSize = "10px";
+          tip.style.pointerEvents = "none";
+          host.appendChild(tip);
         }
+
+        const pair = setup.pair;
+        const pip = pipSize(pair) || 0.0001;
+        const rewardPips = Math.round(Math.abs(tp4 - setup.entryPrice) / pip);
+        const riskPips = Math.round(Math.abs(setup.stopLossPrice - setup.entryPrice) / pip);
+
+        const addPill = (text: string, y: number, bg: string, color = "#ffffff") => {
+          const pill = document.createElement("span");
+          pill.textContent = text;
+          pill.style.position = "absolute";
+          pill.style.left = `${boxLeft + 4}px`;
+          pill.style.top = `${y - 9}px`;
+          pill.style.padding = "1px 6px";
+          pill.style.borderRadius = "4px";
+          pill.style.background = bg;
+          pill.style.color = color;
+          pill.style.fontSize = "9px";
+          pill.style.fontWeight = "800";
+          pill.style.whiteSpace = "nowrap";
+          pill.style.pointerEvents = "none";
+          pill.style.zIndex = "4";
+          host.appendChild(pill);
+        };
+
+        if (yTP4 != null) {
+          const yMidReward = (yEntry + yTP4) / 2;
+          addPill(`${rewardPips.toFixed(2)}`, yMidReward, isLong ? "#0d9488" : "#dc2626");
+          addPill(`R:R 1:${(rewardPips / (riskPips || 1)).toFixed(2)}`, yEntry + (isLong ? -14 : 14), "#111827");
+        }
+        if (ySL != null) {
+          const yMidRisk = (yEntry + ySL) / 2;
+          addPill(`${riskPips.toFixed(2)}`, yMidRisk, isLong ? "#dc2626" : "#0d9488");
+        }
+
+        drawHorizontalLine(tp1, "TP1", "#0d9488", true, 1, 6);
+        drawHorizontalLine(tp2, "TP2", "#0d9488", true, 1, 6);
+        drawHorizontalLine(tp3, "TP3", "#0d9488", true, 1, 6);
+        drawHorizontalLine(tp4, "TP4", "#0284c7", true, 1, 6);
+        drawHorizontalLine(setup.stopLossPrice, "SL", "#dc2626", true, 1, 6);
       }
 
-      // Trade lines
-      drawHorizontalLine(
-        setup.entryPrice,
-        isLong ? "BUY LIMIT" : "SELL LIMIT",
-        isLong ? "#059669" : "#e11d48",
-        false,
-        2,
-      );
-      drawHorizontalLine(setup.stopLossPrice, "SL", "#e11d48", true, 1);
-      drawHorizontalLine(setup.takeProfit1Price, "TP1", "#2563eb", true, 1);
-      drawHorizontalLine(setup.takeProfit2Price as number, "TP2", "#2563eb", true, 1);
-      drawHorizontalLine(setup.takeProfit3Price as number, "TP3", "#2563eb", true, 1);
-      drawHorizontalLine(setup.takeProfit4Price as number, "TP4", "#0ea5e9", true, 1);
-
-      // Arrow
       const lastCandle = candles[candles.length - 1];
       const arrowX = timeScale.timeToCoordinate(lastCandle.time as UTCTimestamp);
       const arrowY = series.priceToCoordinate(setup.entryPrice);
@@ -1099,16 +1174,16 @@ export function LiveChart({
                 { label: "Entry", value: signal.entryPrice, tone: "text-foreground" },
                 { label: "Stop loss", value: signal.stopLossPrice, tone: "text-rose-600 dark:text-rose-400" },
                 ...(signal.takeProfit1Price != null
-                  ? [{ label: "TP1 · Fib 1.272", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP1 · Fib 1.0", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit2Price != null
-                  ? [{ label: "TP2 · Fib 1.618", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP2 · Fib 2.0", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit3Price != null
-                  ? [{ label: "TP3 · Fib 2.0", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP3 · Fib 2.5", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit4Price != null
-                  ? [{ label: "TP4 · Fib 2.618", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" }]
+                  ? [{ label: "TP4 · Fib 3.0", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" }]
                   : []),
                 { label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" },
               ];
