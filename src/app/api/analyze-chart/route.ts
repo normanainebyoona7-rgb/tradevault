@@ -3,7 +3,12 @@ import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
 import { getCandlesWithSource } from "@/lib/data/candles";
 import { computeOverlays } from "@/lib/overlays";
-import { buildInstitutionalSignal, type MTFContext, type AnalysisTimeframe } from "@/lib/signal";
+import {
+  buildInstitutionalSignal,
+  type MTFContext,
+  type AnalysisTimeframe,
+  type UsdStrength,
+} from "@/lib/signal";
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
 import { detectMarketStructure } from "@/lib/market-structure";
@@ -12,6 +17,54 @@ import { isAdminEmail } from "@/lib/admin";
 import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
 import AnalysisEvent from "@/lib/models/analysis-event";
+
+const USD_MAJORS = [
+  "EUR/USD",
+  "GBP/USD",
+  "AUD/USD",
+  "NZD/USD",
+  "USD/JPY",
+  "USD/CHF",
+  "USD/CAD",
+];
+
+async function buildUsdStrength(): Promise<UsdStrength> {
+  const results = await Promise.all(
+    USD_MAJORS.map(async (m) => {
+      try {
+        const [d1, h4] = await Promise.all([
+          getCandlesWithSource(m, "1D", 120),
+          getCandlesWithSource(m, "4H", 120),
+        ]);
+        const d1C = (d1.candles ?? []).slice(-120);
+        const h4C = (h4.candles ?? []).slice(-120);
+        const d1Trend = d1C.length >= 20 ? String(detectMarketStructure(d1C).trend ?? "neutral") : "neutral";
+        const h4Trend = h4C.length >= 20 ? String(detectMarketStructure(h4C).trend ?? "neutral") : "neutral";
+
+        const [base, quote] = m.split("/");
+        const usdIsQuote = quote === "USD";
+
+        let vote = 0;
+        // For XXX/USD: bearish pair = USD strong (+1); bullish pair = USD weak (-1)
+        // For USD/XXX: bullish pair = USD strong (+1); bearish pair = USD weak (-1)
+        if (d1Trend === "bullish") vote += usdIsQuote ? -1 : 1;
+        if (d1Trend === "bearish") vote += usdIsQuote ? 1 : -1;
+        if (h4Trend === "bullish") vote += usdIsQuote ? -1 : 1;
+        if (h4Trend === "bearish") vote += usdIsQuote ? 1 : -1;
+
+        return { pair: m, d1: d1Trend, h4: h4Trend, vote };
+      } catch {
+        return { pair: m, d1: "neutral", h4: "neutral", vote: 0 };
+      }
+    }),
+  );
+
+  const score = results.reduce((s, r) => s + r.vote, 0);
+  const bias: UsdStrength["bias"] =
+    score >= 4 ? "usd-strong" : score <= -4 ? "usd-weak" : "mixed";
+
+  return { score, bias, details: results };
+}
 
 export async function POST(request: Request) {
   try {
@@ -44,13 +97,15 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
-    const [d1Data, h4Data, h1Data, m15Data, m5Data, m1Data] = await Promise.all([
+    // Fetch pair candles + USD strength in parallel
+    const [d1Data, h4Data, h1Data, m15Data, m5Data, m1Data, usdStrength] = await Promise.all([
       getCandlesWithSource(pair, "1D", 200),
       getCandlesWithSource(pair, "4H", 200),
       getCandlesWithSource(pair, "1H", 200),
       getCandlesWithSource(pair, "15m", 200),
       getCandlesWithSource(pair, timeframe, 300),
       getCandlesWithSource(pair, "1m", 200),
+      buildUsdStrength(),
     ]);
 
     const d1Candles = (d1Data.candles ?? []).slice(-200);
@@ -83,12 +138,13 @@ export async function POST(request: Request) {
       fvgs: (m5Overlays as any).fvgs ?? [],
       orderBlocks: (m5Overlays as any).orderBlocks ?? [],
       liquiditySweeps: (m5Overlays as any).liquiditySweeps ?? [],
+      usdStrength,
     };
 
     console.log(
-      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · D1=${d1Structure.trend} · H4=${h4Structure.trend} · H1=${h1Structure.trend} · M15=${m15Structure?.trend ?? "n/a"} · ` +
-        `M5 zones=${(m5Overlays as any).sdZones?.length ?? 0} · M15 zones=${(m15Overlays as any)?.sdZones?.length ?? 0} · ` +
-        `VP=${m5Overlays?.volumeProfile ? "yes" : "no"} · tier=${userTier}`,
+      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · ` +
+        `D1=${d1Structure.trend} · H4=${h4Structure.trend} · H1=${h1Structure.trend} · M15=${m15Structure?.trend ?? "n/a"} · ` +
+        `M5 zones=${(m5Overlays as any).sdZones?.length ?? 0} · M15 zones=${(m15Overlays as any)?.sdZones?.length ?? 0} · tier=${userTier}`,
     );
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;

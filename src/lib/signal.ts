@@ -52,6 +52,12 @@ export interface TradingSignal {
   institutional: any;
 }
 
+export interface UsdStrength {
+  score: number;
+  bias: "usd-strong" | "usd-weak" | "mixed";
+  details: { pair: string; d1: string; h4: string; vote: number }[];
+}
+
 export interface MTFContext {
   d1Structure?: any;
   h4Structure?: any;
@@ -62,6 +68,7 @@ export interface MTFContext {
   fvgs?: any[];
   orderBlocks?: any[];
   liquiditySweeps?: any[];
+  usdStrength?: UsdStrength;
 }
 
 export interface InstitutionalSignalInput {
@@ -269,10 +276,29 @@ function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
   const hour = new Date().getUTCHours();
   if (hour >= 12 && hour < 16) return "overlap";
   if (hour >= 7 && hour < 10) return "london";
-  if (hour >= 12 && hour < 16) return "ny";
   if (hour >= 17 && hour < 21) return "ny";
   if (hour >= 0 && hour < 7) return "asian";
   return "other";
+}
+
+// Determine whether the analyzed pair has USD as base or quote
+function pairHasUsd(pair: string): "base" | "quote" | null {
+  const [base, quote] = pair.split("/");
+  if (quote === "USD") return "quote";
+  if (base === "USD") return "base";
+  return null;
+}
+
+// Convert USD strength bias into direction for the analyzed pair
+function directionFromUsdStrength(pair: string, bias: UsdStrength["bias"]): SignalDirection | null {
+  if (bias === "mixed") return null;
+  const role = pairHasUsd(pair);
+  if (!role) return null;
+  if (bias === "usd-strong") {
+    return role === "quote" ? "short" : "long";
+  }
+  // usd-weak
+  return role === "quote" ? "long" : "short";
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -300,22 +326,43 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     h1Trend = String((mtf?.h1Structure ?? detectMarketStructure(input.h1Candles)).trend ?? "neutral");
   }
 
-  let direction: SignalDirection =
-    h1Trend === "bearish"
-      ? "short"
-      : h1Trend === "bullish"
-        ? "long"
-        : h4Trend === "bearish"
-          ? "short"
-          : h4Trend === "bullish"
-            ? "long"
-            : d1Trend === "bearish"
-              ? "short"
-              : d1Trend === "bullish"
-                ? "long"
-                : lastCandle.close >= lastCandle.open
+  // ---- 1. USD STRENGTH OVERRIDES DIRECTION FOR USD PAIRS ----
+  const usdStrength = mtf?.usdStrength ?? null;
+  const usdRole = pairHasUsd(pair);
+  const usdDirection = usdStrength ? directionFromUsdStrength(pair, usdStrength.bias) : null;
+
+  let direction: SignalDirection;
+  let directionSource: "usd-strength" | "H1" | "H4" | "D1" | "momentum";
+
+  if (usdDirection) {
+    direction = usdDirection;
+    directionSource = "usd-strength";
+  } else {
+    direction =
+      h1Trend === "bearish"
+        ? "short"
+        : h1Trend === "bullish"
+          ? "long"
+          : h4Trend === "bearish"
+            ? "short"
+            : h4Trend === "bullish"
+              ? "long"
+              : d1Trend === "bearish"
+                ? "short"
+                : d1Trend === "bullish"
                   ? "long"
-                  : "short";
+                  : lastCandle.close >= lastCandle.open
+                    ? "long"
+                    : "short";
+    directionSource =
+      h1Trend !== "neutral"
+        ? "H1"
+        : h4Trend !== "neutral"
+          ? "H4"
+          : d1Trend !== "neutral"
+            ? "D1"
+            : "momentum";
+  }
 
   const targetZoneType: "demand" | "supply" =
     direction === "long" ? "demand" : "supply";
@@ -366,7 +413,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     biasOverride = true;
   }
 
-  if (chosenZone) {
+  // If a zone of the opposite type is closer and no USD override, flip direction
+  if (chosenZone && !usdDirection) {
     const zoneDir: SignalDirection = chosenZone.type === "demand" ? "long" : "short";
     if (zoneDir !== direction) {
       direction = zoneDir;
@@ -374,33 +422,41 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     }
   }
 
+  // ---- 2. ENTRY at 50% of zone (mid) or POC ----
   let entry: number;
   let pocAligned = false;
+  let entryLevel: "poc" | "mid" | "edge-fallback" = "mid";
 
   if (chosenZone) {
     const edge = direction === "long" ? chosenZone.top : chosenZone.bottom;
     const mid = (chosenZone.top + chosenZone.bottom) / 2;
     const reachable =
-      (direction === "long" && edge < currentPrice) ||
-      (direction === "short" && edge > currentPrice);
+      (direction === "long" && mid < currentPrice) ||
+      (direction === "short" && mid > currentPrice);
 
     if (poc != null && poc >= chosenZone.bottom && poc <= chosenZone.top) {
       entry = poc;
       pocAligned = true;
+      entryLevel = "poc";
+    } else if (reachable) {
+      entry = mid;
+      entryLevel = "mid";
     } else {
-      entry = reachable
-        ? edge
-        : direction === "long"
-          ? Math.min(mid, currentPrice - atr * 0.25)
-          : Math.max(mid, currentPrice + atr * 0.25);
+      entry =
+        direction === "long"
+          ? Math.max(chosenZone.bottom, Math.min(edge, currentPrice - atr * 0.25))
+          : Math.min(chosenZone.top, Math.max(edge, currentPrice + atr * 0.25));
+      entryLevel = "edge-fallback";
     }
   } else {
     entry = direction === "long" ? currentPrice - atr * 1.0 : currentPrice + atr * 1.0;
     chosenZone = syntheticZone(direction, entry, atr, lastCandle);
     zoneSource = "synthetic";
     biasOverride = true;
+    entryLevel = "edge-fallback";
   }
 
+  // ---- 3. Candle confirmation ----
   const confirmationCandles =
     input.m1Candles && input.m1Candles.length >= 10
       ? input.m1Candles
@@ -408,7 +464,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const confirmationTf = input.m1Candles && input.m1Candles.length >= 10 ? "1m" : "5m";
   const confirmation = getCandleConfirmation(confirmationCandles, direction, entry, atr);
 
-  // SL: nearest M15 swing strictly beyond the zone + 0.5 M15 ATR
+  // ---- 4. SL: nearest M15 swing strictly beyond zone + 0.5 M15 ATR ----
   const m15CandlesForSwings =
     input.m15Candles && input.m15Candles.length >= 20 ? input.m15Candles : candles;
 
@@ -457,6 +513,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     slBasis = "min-atr-floor";
   }
 
+  // ---- 5. Fibonacci TPs ----
   const fibSourceCandles =
     zoneSource === "15m" && input.m15Candles && input.m15Candles.length >= 20
       ? input.m15Candles
@@ -485,16 +542,21 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     rr(rewardPips[3]),
   ];
 
-  // ---- Confluence gates for Strict vs Scoring ----
+  // ---- 6. Confluence gates ----
   const session = getSession();
   const sessionGood = session === "london" || session === "ny" || session === "overlap";
 
   const macroAligned =
     (direction === "long" && (h1Trend === "bullish" || h4Trend === "bullish" || d1Trend === "bullish")) ||
     (direction === "short" && (h1Trend === "bearish" || h4Trend === "bearish" || d1Trend === "bearish"));
-  const biasAligned = !biasOverride && m15Aligned && macroAligned;
 
-  // FVG/OB overlap check via overlays if available
+  const usdAligned =
+    !usdRole || !usdStrength
+      ? true
+      : usdDirection != null && usdDirection === direction;
+
+  const biasAligned = !biasOverride && m15Aligned && (usdRole ? usdAligned : macroAligned);
+
   const fvgs = (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
   const obs = (input.overlays as any)?.orderBlocks ?? mtf?.orderBlocks ?? [];
   const hasFvgOverlap = fvgs.some(
@@ -504,24 +566,23 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     (o: any) => entry >= Math.min(o.bottom, o.top) && entry <= Math.max(o.bottom, o.top),
   );
 
-  // Liquidity sweep check
   const sweeps = (input.overlays as any)?.liquiditySweeps ?? mtf?.liquiditySweeps ?? [];
   const recentSweep = sweeps.some(
-    (s: any) =>
-      typeof s.index === "number" && s.index >= candles.length - 15,
+    (s: any) => typeof s.index === "number" && s.index >= candles.length - 15,
   );
 
-  // Volume filter on confirmation candle
   const confLast = confirmationCandles[confirmationCandles.length - 1];
   const avgVol =
-    confirmationCandles
-      .slice(-20)
-      .reduce((s, c) => s + (c.volume ?? 0), 0) / 20;
+    confirmationCandles.slice(-20).reduce((s, c) => s + (c.volume ?? 0), 0) / 20;
   const volumeStrong = confLast && avgVol > 0 && (confLast.volume ?? 0) >= avgVol * 1.5;
+
+  const midEntry = entryLevel === "mid" || entryLevel === "poc";
 
   const gates = {
     biasAligned,
     m15Aligned,
+    usdAligned,
+    midEntry,
     confirmation: confirmation.confirmed,
     strongConfirmation: confirmation.strong,
     sessionGood,
@@ -533,17 +594,27 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     rrOk: rewardPips[0] >= riskPips * 2,
   };
 
-  // Strict mode: require all major gates
+  // Strict mode blocks USD pairs when USD strength conflicts
+  if (mode === "strict" && usdRole && usdStrength && usdStrength.bias !== "mixed" && !usdAligned) {
+    return {
+      setup: null,
+      reason: `Strict mode blocked — ${pair} contradicts global USD strength (${usdStrength.bias}).`,
+      notes: [],
+    };
+  }
+
   const strictPassed =
     gates.biasAligned &&
     gates.m15Aligned &&
+    gates.midEntry &&
     gates.confirmation &&
     gates.strongConfirmation &&
     gates.sessionGood &&
     (gates.fvgOverlap || gates.obOverlap) &&
     gates.liquiditySweep &&
     gates.volumeStrong &&
-    gates.rrOk;
+    gates.rrOk &&
+    gates.usdAligned;
 
   if (mode === "strict" && !strictPassed) {
     const missed = Object.entries(gates)
@@ -557,10 +628,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     };
   }
 
-  // Scoring mode: start 50, add points per confluence
+  // ---- 7. Scoring ----
   let score = 50;
   if (gates.biasAligned) score += 10;
   if (gates.m15Aligned) score += 10;
+  if (gates.usdAligned) score += 10;
+  if (gates.midEntry) score += 10;
   if (gates.confirmation) score += 10;
   if (gates.strongConfirmation) score += 5;
   if (gates.sessionGood) score += 5;
@@ -568,11 +641,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (gates.obOverlap) score += 5;
   if (gates.liquiditySweep) score += 10;
   if (gates.volumeStrong) score += 5;
-  if (gates.pocAligned) score += 10;
+  if (gates.pocAligned) score += 5;
   if (gates.rrOk) score += 5;
   score = Math.min(100, score);
 
-  const confidence: "HIGH" | "MEDIUM" = score >= 80 ? "HIGH" : "MEDIUM";
+  const highProfile = gates.midEntry && gates.confirmation && gates.sessionGood;
+  const confidence: "HIGH" | "MEDIUM" = highProfile && score >= 80 ? "HIGH" : "MEDIUM";
 
   const slNote =
     slBasis === "m15-swing"
@@ -580,6 +654,17 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       : slBasis === "zone-edge"
         ? "zone opposite edge + M15 ATR buffer"
         : "1.25 M15 ATR min-distance floor";
+
+  const entryNote =
+    entryLevel === "poc"
+      ? "POC inside zone (sniper)"
+      : entryLevel === "mid"
+        ? "50% zone equilibrium"
+        : "zone edge fallback";
+
+  const usdNote = usdStrength
+    ? `USD strength: score ${usdStrength.score} (${usdStrength.bias})${usdRole ? ` · pair ${usdAligned ? "aligned" : "conflicts"}` : ""}`
+    : "USD strength: n/a";
 
   return {
     setup: {
@@ -601,17 +686,17 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       confidence,
       score,
       notes: [
-        `Mode: ${mode.toUpperCase()} · score ${score}/100`,
-        `D1 bias: ${d1Trend.toUpperCase()} · H4: ${h4Trend.toUpperCase()} · H1: ${h1Trend.toUpperCase()}${biasOverride ? " (zone override)" : ""}`,
-        `M15 confirmation: ${m15Aligned ? "aligned" : `${m15Trend} (not aligned)`}`,
-        `Zone (${zoneSource.toUpperCase()}): ${targetZoneType.toUpperCase()} ${roundTo(pair, chosenZone!.bottom)} – ${roundTo(pair, chosenZone!.top)}${pocAligned ? " · POC sniper" : ""}`,
+        `Mode: ${mode.toUpperCase()} · score ${score}/100 · ${confidence}`,
+        `Direction source: ${directionSource}${biasOverride ? " (zone override)" : ""}`,
+        usdNote,
+        `D1: ${d1Trend.toUpperCase()} · H4: ${h4Trend.toUpperCase()} · H1: ${h1Trend.toUpperCase()} · M15: ${m15Trend.toUpperCase()}`,
+        `Zone (${zoneSource.toUpperCase()}): ${targetZoneType.toUpperCase()} ${roundTo(pair, chosenZone!.bottom)} – ${roundTo(pair, chosenZone!.top)}`,
         poc != null
           ? `Volume Profile: POC ${roundTo(pair, poc)} · VAH ${vah != null ? roundTo(pair, vah) : "—"} · VAL ${val != null ? roundTo(pair, val) : "—"}`
           : "Volume Profile: n/a",
-        `Entry: ${roundTo(pair, entry)} (limit)`,
+        `Entry: ${roundTo(pair, entry)} (limit · ${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
-        `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
-        `Sweep: ${recentSweep ? "yes" : "no"} · FVG: ${hasFvgOverlap ? "yes" : "no"} · OB: ${hasObOverlap ? "yes" : "no"} · Vol: ${volumeStrong ? "yes" : "no"}`,
+        `Session: ${session}${sessionGood ? " ✓" : " ✗"} · Sweep: ${recentSweep ? "yes" : "no"} · FVG: ${hasFvgOverlap ? "yes" : "no"} · OB: ${hasObOverlap ? "yes" : "no"} · Vol: ${volumeStrong ? "yes" : "no"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 ${roundTo(pair, takeProfit1)} (1.272) · TP2 ${roundTo(pair, takeProfit2)} (1.618) · TP3 ${roundTo(pair, takeProfit3)} (2.0) · TP4 ${roundTo(pair, takeProfit4)} (2.618)`,
       ],
@@ -638,12 +723,16 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         entryTimeframe: "5m",
         slSource: recentM15Swing ? "m15-liquidity" : "zone-edge",
         slBasis,
+        entryLevel,
         tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
-        directionSource: biasOverride ? "zone" : "H1",
+        directionSource,
         d1Trend,
         h4Trend,
         h1Trend,
         m15Aligned,
+        usdRole,
+        usdStrength,
+        usdAligned,
         biasOverride,
         pocAligned,
         volumeProfile: vp,
@@ -657,7 +746,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         },
       },
     },
-    reason: `MTF Sniper (${mode}): ${direction.toUpperCase()} score=${score} (D1=${d1Trend}, H4=${h4Trend}, H1=${h1Trend}, M15=${m15Trend}, ${confirmationTf}=${confirmation.confirmed ? confirmation.type : "no confirm"}).`,
+    reason: `MTF Sniper (${mode}): ${direction.toUpperCase()} (${directionSource}) score=${score}${usdStrength ? ` · USD ${usdStrength.bias}` : ""} · entry=${entryNote} · ${slNote}.`,
     notes: [],
   };
 }
