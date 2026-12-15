@@ -76,7 +76,8 @@ export async function POST(request: Request) {
 
     console.log(
       `[analyze-chart] ${pair} ${timeframe} · H1=${h1Structure.trend} · M15=${m15Structure?.trend ?? "n/a"} · ` +
-        `M5 zones=${(m5Overlays as any).sdZones?.length ?? 0} · M15 zones=${(m15Overlays as any)?.sdZones?.length ?? 0} · tier=${userTier}`,
+        `M5 zones=${(m5Overlays as any).sdZones?.length ?? 0} · M15 zones=${(m15Overlays as any)?.sdZones?.length ?? 0} · ` +
+        `VP=${m5Overlays?.volumeProfile ? "yes" : "no"} · tier=${userTier}`,
     );
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
@@ -130,6 +131,7 @@ export async function POST(request: Request) {
       confidenceScore: s.score,
       notes: s.notes,
       institutional: s.institutional,
+      fibonacci: s.fibonacci,
       setupId: `sd-${Date.now()}`,
       zone: s.zone,
     });
