@@ -18,15 +18,11 @@ import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
 import { computeOrderFlow } from "@/lib/order-flow";
 import AnalysisEvent from "@/lib/models/analysis-event";
+import AutoSignal from "@/lib/models/auto-signal";
 
 const USD_MAJORS = [
-  "EUR/USD",
-  "GBP/USD",
-  "AUD/USD",
-  "NZD/USD",
-  "USD/JPY",
-  "USD/CHF",
-  "USD/CAD",
+  "EUR/USD", "GBP/USD", "AUD/USD", "NZD/USD",
+  "USD/JPY", "USD/CHF", "USD/CAD",
 ];
 
 async function buildUsdStrength(): Promise<UsdStrength> {
@@ -41,28 +37,31 @@ async function buildUsdStrength(): Promise<UsdStrength> {
         const h4C = (h4.candles ?? []).slice(-120);
         const d1Trend = d1C.length >= 20 ? String(detectMarketStructure(d1C).trend ?? "neutral") : "neutral";
         const h4Trend = h4C.length >= 20 ? String(detectMarketStructure(h4C).trend ?? "neutral") : "neutral";
-
         const [base, quote] = m.split("/");
         const usdIsQuote = quote === "USD";
-
         let vote = 0;
         if (d1Trend === "bullish") vote += usdIsQuote ? -1 : 1;
         if (d1Trend === "bearish") vote += usdIsQuote ? 1 : -1;
         if (h4Trend === "bullish") vote += usdIsQuote ? -1 : 1;
         if (h4Trend === "bearish") vote += usdIsQuote ? 1 : -1;
-
         return { pair: m, d1: d1Trend, h4: h4Trend, vote };
       } catch {
         return { pair: m, d1: "neutral", h4: "neutral", vote: 0 };
       }
     }),
   );
-
   const score = results.reduce((s, r) => s + r.vote, 0);
   const bias: UsdStrength["bias"] =
     score >= 4 ? "usd-strong" : score <= -4 ? "usd-weak" : "mixed";
-
   return { score, bias, details: results };
+}
+
+function signalKeyFrom(s: any, tf: string): string {
+  return [
+    s.pair, tf, s.direction,
+    Number(s.entry).toFixed(5),
+    Number(s.stopLoss).toFixed(5),
+  ].join("|");
 }
 
 export async function POST(request: Request) {
@@ -84,12 +83,11 @@ export async function POST(request: Request) {
 
     const pair = String(body.pair || "EUR/USD");
     const timeframe = "5m" as AnalysisTimeframe;
+    const autoSave = body.autoSave === true; // only true for AI auto-analysis, false for manual clicks
 
     const userId =
-      (session as any)?.userId ||
-      (session as any)?.id ||
-      (session as any)?.user?._id ||
-      (session as any)?._id;
+      (session as any)?.userId || (session as any)?.id ||
+      (session as any)?.user?._id || (session as any)?._id;
     const userTier = await resolveTierFromDb(String(userId || ""));
 
     if (!PAIRS.includes(pair)) {
@@ -122,22 +120,12 @@ export async function POST(request: Request) {
     const h1Structure = h1Candles.length >= 20 ? detectMarketStructure(h1Candles) : { trend: "neutral" };
     const m15Structure = m15Candles.length >= 20 ? detectMarketStructure(m15Candles) : undefined;
 
-    // ---- OVERLAYS (VOLUME PROFILE + M5/M15 ZONES + FVG + OB + LIQUIDITY SWEEPS) ----
     const m5Overlays = computeOverlays(pair, m5Candles);
-    const m15Overlays =
-      m15Candles.length >= 20 ? computeOverlays(pair, m15Candles) : undefined;
-
-    const m5ZoneCount = (m5Overlays as any).sdZones?.length ?? 0;
-    const m15ZoneCount = (m15Overlays as any)?.sdZones?.length ?? 0;
-    const m5SupplyCount = (m5Overlays as any).sdZones?.filter((z: any) => z.type === "supply").length ?? 0;
-    const m5DemandCount = (m5Overlays as any).sdZones?.filter((z: any) => z.type === "demand").length ?? 0;
-    const vp = (m5Overlays as any).volumeProfile ?? null;
+    const m15Overlays = m15Candles.length >= 20 ? computeOverlays(pair, m15Candles) : undefined;
 
     const mtf: MTFContext = {
-      d1Structure,
-      h4Structure,
-      h1Structure,
-      h1Zones: [], // not used — M5 copy removed
+      d1Structure, h4Structure, h1Structure,
+      h1Zones: [],
       m15Structure,
       m15Zones: (m15Overlays as any)?.sdZones ?? [],
       fvgs: (m5Overlays as any).fvgs ?? [],
@@ -145,13 +133,6 @@ export async function POST(request: Request) {
       liquiditySweeps: (m5Overlays as any).liquiditySweeps ?? [],
       usdStrength,
     };
-
-    console.log(
-      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · ` +
-        `D1=${d1Structure.trend} · H4=${h4Structure.trend} · H1=${h1Structure.trend} · M15=${m15Structure?.trend ?? "n/a"} · ` +
-        `M5 zones=${m5ZoneCount} (supply=${m5SupplyCount}, demand=${m5DemandCount}) · M15 zones=${m15ZoneCount} · ` +
-        `M5 POC=${vp?.poc ?? "n/a"} · tier=${userTier}`,
-    );
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
     const verifiedPrice = await getVerifiedPrice(pair, {
@@ -161,64 +142,72 @@ export async function POST(request: Request) {
       time: m5Candles[m5Candles.length - 1].time,
     });
 
-    // ---- ORDER FLOW (candle-proxy delta/CVD/absorption) ----
     const orderFlow = computeOrderFlow(m5Candles, 20);
 
     const result = buildInstitutionalSignal({
-      pair,
-      timeframe,
-      candles: m5Candles,
-      overlays: m5Overlays,
-      verifiedPrice,
-      currentPrice,
-      mtf,
-      d1Candles,
-      h4Candles,
-      h1Candles,
-      m15Candles,
-      m15Overlays,
-      m1Candles,
-      sniperMode: cfg.sniperMode,
-      lockedSetup: null,
-      orderFlow,
+      pair, timeframe,
+      candles: m5Candles, overlays: m5Overlays, verifiedPrice, currentPrice,
+      mtf, d1Candles, h4Candles, h1Candles, m15Candles, m15Overlays, m1Candles,
+      sniperMode: cfg.sniperMode, lockedSetup: null, orderFlow,
     });
 
     if (!result.setup) {
       return NextResponse.json({
-        status: "neutral",
-        message: result.reason || "No valid setup.",
-        mtf,
-        signal: null,
-        signals: [],
+        status: "neutral", message: result.reason || "No valid setup.",
+        mtf, signal: null, signals: [],
       });
     }
 
     const primary = result.setup;
 
+    // ---- AUTO-SAVE to AutoSignal collection ----
+    // Only saves when autoSave: true (AI auto-analysis). Manual Analyze clicks leave no trace.
+    if (autoSave) {
+      try {
+        const key = signalKeyFrom(primary, timeframe);
+        const existing = await AutoSignal.findOne({
+          signalKey: key,
+          status: { $in: ["active", "hit_tp1", "hit_tp2", "hit_tp3"] },
+        });
+        if (!existing) {
+          const zone = primary.zone ? {
+            top: primary.zone.top, bottom: primary.zone.bottom,
+            type: primary.zone.type, formedAt: Number(primary.zone.formedAt ?? Date.now()),
+            index: primary.zone.index,
+          } : null;
+          await AutoSignal.create({
+            pair: primary.pair, timeframe, direction: primary.direction,
+            orderType: primary.orderType, signalLabel: primary.signalLabel,
+            entry: primary.entry, stopLoss: primary.stopLoss,
+            takeProfit1: primary.takeProfit1, takeProfit2: primary.takeProfit2,
+            takeProfit3: primary.takeProfit3, takeProfit4: primary.takeProfit4,
+            riskPips: primary.riskPips, rewardPips: primary.rewardPips,
+            riskReward: primary.riskReward,
+            confidence: primary.confidence, score: primary.score,
+            zone, fibonacci: primary.fibonacci, institutional: primary.institutional,
+            notes: primary.notes,
+            status: "active",
+            expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+            signalKey: key,
+            source: "live-candle",
+          });
+        }
+      } catch (err) {
+        console.error("[analyze-chart] autoSave failed:", err);
+      }
+    }
+
     const mapSignal = (s: any) => ({
-      direction: s.direction,
-      orderType: s.orderType,
-      orderTypeDescription:
-        s.orderType === "market"
-          ? "Place Market Order Immediately"
-          : "Place Pending Limit Order",
+      direction: s.direction, orderType: s.orderType,
+      orderTypeDescription: s.orderType === "market" ? "Place Market Order Immediately" : "Place Pending Limit Order",
       signalLabel: s.signalLabel,
-      entryPrice: s.entry,
-      stopLossPrice: s.stopLoss,
-      takeProfit1Price: s.takeProfit1,
-      takeProfit2Price: s.takeProfit2,
-      takeProfit3Price: s.takeProfit3,
-      takeProfit4Price: s.takeProfit4,
-      riskPips: s.riskPips,
-      rewardPips: s.rewardPips,
-      riskReward: s.riskReward,
-      confidence: s.confidence,
-      confidenceScore: s.score,
-      notes: s.notes,
-      institutional: s.institutional,
-      fibonacci: s.fibonacci,
-      setupId: `sd-${Date.now()}`,
-      zone: s.zone,
+      entryPrice: s.entry, stopLossPrice: s.stopLoss,
+      takeProfit1Price: s.takeProfit1, takeProfit2Price: s.takeProfit2,
+      takeProfit3Price: s.takeProfit3, takeProfit4Price: s.takeProfit4,
+      riskPips: s.riskPips, rewardPips: s.rewardPips, riskReward: s.riskReward,
+      confidence: s.confidence, confidenceScore: s.score,
+      notes: s.notes, institutional: s.institutional, fibonacci: s.fibonacci,
+      setupId: `sd-${Date.now()}`, zone: s.zone,
     });
 
     const payload = {
@@ -233,17 +222,12 @@ export async function POST(request: Request) {
       await AnalysisEvent.create({
         userEmail: String((session as any)?.email ?? "unknown"),
         userName: String((session as any)?.name ?? ""),
-        pair,
-        timeframe,
-        direction: primary.direction,
-        tierAtTime: userTier,
+        pair, timeframe, direction: primary.direction, tierAtTime: userTier,
       });
     } catch {}
 
     const email = String((session as any)?.email ?? "");
-    const sessionIsAdmin =
-      (session as any)?.isAdmin === true || (email && isAdminEmail(email));
-
+    const sessionIsAdmin = (session as any)?.isAdmin === true || (email && isAdminEmail(email));
     if (sessionIsAdmin) return NextResponse.json(payload);
     return NextResponse.json(gateSignal(payload, userTier));
   } catch (error: any) {
