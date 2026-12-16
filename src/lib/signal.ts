@@ -659,8 +659,8 @@ function computeZoneEntrySL(params: {
   const zoneBottom = Math.min(chosenZone.bottom, chosenZone.top);
   const zoneTop = Math.max(chosenZone.bottom, chosenZone.top);
 
-  // Wider entry buffer so limit orders sit further from the zone edge and catch deeper retests
-  const entryBuffer = atr * 0.35;
+  // Entry buffer: small offset inside the zone so limit fills when price touches the zone
+  const entryBuffer = atr * 0.05;
   const slBuffer = m15Atr * 0.5;
   const retestBuffer = atr * 0.5;
 
@@ -679,8 +679,29 @@ function computeZoneEntrySL(params: {
     .sort((a, b) => b.index - a.index)[0];
 
   if (direction === "short") {
-    const limitEntry = zoneBottom - entryBuffer;
+    let limitEntry = zoneBottom - entryBuffer;
 
+    // ---- PRICE-SIDE GUARD: a SELL limit must sit ABOVE current price ----
+    // If the computed entry is at/below current price, the limit cannot fill as a
+    // sell limit (it would fill immediately as a market sell). Fall back to an
+    // immediate market entry at the current price.
+    if (limitEntry <= currentPrice) {
+      const slPrice =
+        (priorSwingHigh && priorSwingHigh.price > currentPrice
+          ? priorSwingHigh.price
+          : Math.max(zoneTop, currentPrice)) + slBuffer;
+      return {
+        entry: currentPrice,
+        stopLoss: slPrice,
+        entryLevel: "market-retest",
+        immediate: true,
+        entryNote: "immediate SELL — price already at/below zone bottom, executing at market",
+        slBasis: "zoneTop+0.5M15ATR",
+        slNote: "above supply zone top + 0.5 M15 ATR",
+      };
+    }
+
+    // SL above prior M15 swing high before zone, else zone top, + buffer
     const useSwing = !!(priorSwingHigh && priorSwingHigh.price > zoneTop);
     const swingAnchor = useSwing ? priorSwingHigh!.price : zoneTop;
     const slPrice = swingAnchor + slBuffer;
@@ -717,13 +738,31 @@ function computeZoneEntrySL(params: {
       stopLoss: slPrice,
       entryLevel: "limit-near-edge",
       immediate: false,
-      entryNote: "SELL LIMIT below supply zone bottom + 0.35 ATR buffer (wider retest capture)",
+      entryNote: "SELL LIMIT at supply zone bottom + 0.05 ATR buffer",
       slBasis,
       slNote,
     };
   }
 
-  const limitEntry = zoneTop + entryBuffer;
+  // LONG
+  let limitEntry = zoneTop + entryBuffer;
+
+  // ---- PRICE-SIDE GUARD: a BUY limit must sit BELOW current price ----
+  if (limitEntry >= currentPrice) {
+    const slPrice =
+      (priorSwingLow && priorSwingLow.price < currentPrice
+        ? priorSwingLow.price
+        : Math.min(zoneBottom, currentPrice)) - slBuffer;
+    return {
+      entry: currentPrice,
+      stopLoss: slPrice,
+      entryLevel: "market-retest",
+      immediate: true,
+      entryNote: "immediate BUY — price already at/above zone top, executing at market",
+      slBasis: "zoneBottom-0.5M15ATR",
+      slNote: "below demand zone bottom + 0.5 M15 ATR",
+    };
+  }
 
   const useSwing = !!(priorSwingLow && priorSwingLow.price < zoneBottom);
   const swingAnchor = useSwing ? priorSwingLow!.price : zoneBottom;
@@ -761,7 +800,7 @@ function computeZoneEntrySL(params: {
     stopLoss: slPrice,
     entryLevel: "limit-near-edge",
     immediate: false,
-    entryNote: "BUY LIMIT above demand zone top + 0.35 ATR buffer (wider retest capture)",
+    entryNote: "BUY LIMIT above demand zone top + 0.05 ATR buffer",
     slBasis,
     slNote,
   };
