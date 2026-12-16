@@ -1,6 +1,9 @@
 // src/app/api/news/calendar/route.ts
 import { NextResponse } from "next/server";
-import { getEconomicCalendar } from "@/lib/news/economic-calendar";
+import {
+  getEconomicCalendar,
+  analyzeNews,
+} from "@/lib/news/economic-calendar";
 
 export async function GET(request: Request) {
   try {
@@ -17,11 +20,14 @@ export async function GET(request: Request) {
       countries,
     });
 
+    const recommendation = analyzeNews(result.events);
+
     return NextResponse.json({
       ok: true,
       count: result.events.length,
       fetchedAt: result.fetchedAt,
       events: result.events,
+      recommendation,
     });
   } catch (error: any) {
     return NextResponse.json(
