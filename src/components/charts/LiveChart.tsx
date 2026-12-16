@@ -997,7 +997,6 @@ export function LiveChart({
         }
       }
 
-      // Auto-analyze on every new candle close while voice is ON
       if (startedNewBar && autoAnalyzeOnCloseRef.current) {
         setTimeout(() => {
           runAnalyze(true);
@@ -1283,7 +1282,7 @@ export function LiveChart({
                   const next = !v;
                   if (next) {
                     speakVoice(
-                      `Voice co-pilot activated with ${voiceGender} voice. I will keep analyzing on every candle close and whenever structure shifts. I will tell you exactly when to place, wait, hold, or cancel.`,
+                      `TradeVault AI activated with ${voiceGender} voice. I will keep analyzing on every candle close and whenever structure shifts. I will tell you exactly when to place, wait, hold, or cancel.`,
                       { rate: 1.05 },
                     );
                   } else {
@@ -1297,7 +1296,7 @@ export function LiveChart({
                   ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
                   : "border-border text-foreground hover:bg-accent"
               }`}
-              title={voiceEnabled ? "Voice co-pilot is ON — click to stop" : "Click to activate voice co-pilot"}
+              title={voiceEnabled ? "TradeVault AI is ON — click to stop" : "Click to activate TradeVault AI"}
             >
               {voiceEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
               <span
@@ -1309,7 +1308,7 @@ export function LiveChart({
                     : "bg-muted-foreground"
                 }`}
               />
-              {voiceEnabled ? (voiceSpeaking ? "Speaking…" : "Voice ON") : "Voice OFF"}
+              {voiceEnabled ? (voiceSpeaking ? "Speaking…" : "AI ON") : "AI OFF"}
             </button>
 
             {voiceEnabled && (

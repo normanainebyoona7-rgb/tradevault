@@ -84,11 +84,10 @@ function markSpoken(state: VoiceState, key: string): void {
 
 function fmt(pair: string, price: number): string {
   if (!Number.isFinite(price)) return "price";
-  const decimals = pair === "USD/JPY" || pair.includes("JPY") ? 3 : 5;
+  const decimals = pair.includes("JPY") ? 3 : 5;
   return price.toFixed(decimals);
 }
 
-// ---- CHoCH / BOS detection from recent candles ----
 interface StructureShift {
   kind: "bos" | "choch";
   direction: "bullish" | "bearish";
@@ -117,7 +116,6 @@ function detectStructureShift(candles: Candle[]): StructureShift | null {
 
   if (!brokeHigh && !brokeLow) return null;
 
-  // CHoCH if it breaks against prior structure, BOS if with prior structure.
   const priorTrend = String(detectMarketStructure(candles.slice(0, -2)).trend ?? "neutral");
 
   if (brokeHigh) {
@@ -141,10 +139,6 @@ function detectStructureShift(candles: Candle[]): StructureShift | null {
   };
 }
 
-/**
- * Main per-tick voice engine.
- * Evaluates the entire market picture and returns at most one instruction to speak.
- */
 export function evaluateVoiceTriggers(params: {
   pair: string;
   price: number;
@@ -165,12 +159,9 @@ export function evaluateVoiceTriggers(params: {
   if (!last || !prev) return null;
 
   const prevPrice = state.lastPrice;
-  const priceChanged = prevPrice > 0 && Math.abs(price - prevPrice) > 0;
   state.lastPrice = price;
 
-  // ===============================
-  // 1. ACTIVE TRADE MANAGEMENT (highest priority)
-  // ===============================
+  // 1. ACTIVE TRADE MANAGEMENT
   if (activeSetup && activeSetup.entry > 0 && activeSetup.stopLoss > 0) {
     const isLong = activeSetup.direction === "long";
     const setupKey = `${activeSetup.pair}-${activeSetup.direction}-${activeSetup.entry}`;
@@ -178,7 +169,6 @@ export function evaluateVoiceTriggers(params: {
       ? price <= activeSetup.entry && price > activeSetup.stopLoss
       : price >= activeSetup.entry && price < activeSetup.stopLoss;
 
-    // SL hit
     if (canSpeak(state, `sl-${setupKey}`, 120_000)) {
       const hitSl = isLong ? price <= activeSetup.stopLoss : price >= activeSetup.stopLoss;
       if (hitSl) {
@@ -188,7 +178,7 @@ export function evaluateVoiceTriggers(params: {
         return {
           type: "sl_hit",
           action: "SL",
-          message: `Stop loss hit at ${fmt(pair, activeSetup.stopLoss)}. This setup is now invalidated. Do not re-enter the same direction until a fresh sweep or CHoCH forms.`,
+          message: `TradeVault AI: stop loss hit at ${fmt(pair, activeSetup.stopLoss)}. This setup is now invalidated. Do not re-enter the same direction until a fresh sweep or change of character forms.`,
           priority: 100,
           cooldownMs: 120_000,
           timestamp: Date.now(),
@@ -196,7 +186,6 @@ export function evaluateVoiceTriggers(params: {
       }
     }
 
-    // TP1 hit
     if (canSpeak(state, `tp1-${setupKey}`, 120_000)) {
       const hitTp1 = isLong
         ? price >= activeSetup.takeProfit1
@@ -207,7 +196,7 @@ export function evaluateVoiceTriggers(params: {
         return {
           type: "tp_hit",
           action: "MANAGE",
-          message: `TP1 hit at ${fmt(pair, activeSetup.takeProfit1)}. Take partials, move stop to breakeven, and hold the rest for TP2 at ${fmt(pair, activeSetup.takeProfit2)}.`,
+          message: `TradeVault AI: TP1 hit at ${fmt(pair, activeSetup.takeProfit1)}. Take partials, move stop to breakeven, and hold the rest for TP2 at ${fmt(pair, activeSetup.takeProfit2)}.`,
           priority: 96,
           cooldownMs: 120_000,
           timestamp: Date.now(),
@@ -215,7 +204,6 @@ export function evaluateVoiceTriggers(params: {
       }
     }
 
-    // TP2 hit
     if (canSpeak(state, `tp2-${setupKey}`, 120_000)) {
       const hitTp2 = isLong
         ? price >= activeSetup.takeProfit2
@@ -225,7 +213,7 @@ export function evaluateVoiceTriggers(params: {
         return {
           type: "tp_hit",
           action: "MANAGE",
-          message: `TP2 reached at ${fmt(pair, activeSetup.takeProfit2)}. Take more off the table and trail the remainder toward TP3 at ${fmt(pair, activeSetup.takeProfit3)}.`,
+          message: `TradeVault AI: TP2 reached at ${fmt(pair, activeSetup.takeProfit2)}. Take more off the table and trail the remainder toward TP3 at ${fmt(pair, activeSetup.takeProfit3)}.`,
           priority: 94,
           cooldownMs: 120_000,
           timestamp: Date.now(),
@@ -233,21 +221,19 @@ export function evaluateVoiceTriggers(params: {
       }
     }
 
-    // Entry filled
     if (!state.lastEntryHit && canSpeak(state, `entry-${setupKey}`, 60_000) && entryTouched) {
       state.lastEntryHit = true;
       markSpoken(state, `entry-${setupKey}`);
       return {
         type: "entry_hit",
         action: "HOLD",
-        message: `${activeSetup.signalLabel} filled at ${fmt(pair, activeSetup.entry)}. Hold the trade. Stop at ${fmt(pair, activeSetup.stopLoss)}. First target ${fmt(pair, activeSetup.takeProfit1)}.`,
+        message: `TradeVault AI: ${activeSetup.signalLabel} filled at ${fmt(pair, activeSetup.entry)}. Hold the trade. Stop at ${fmt(pair, activeSetup.stopLoss)}. First target ${fmt(pair, activeSetup.takeProfit1)}.`,
         priority: 92,
         cooldownMs: 60_000,
         timestamp: Date.now(),
       };
     }
 
-    // Cancel if price broke far away from the zone before filling
     if (canSpeak(state, `cancel-${setupKey}`, 60_000) && !state.lastEntryHit) {
       const risk = Math.abs(activeSetup.entry - activeSetup.stopLoss) || 0.0001;
       const distance = isLong ? activeSetup.entry - price : price - activeSetup.entry;
@@ -256,7 +242,7 @@ export function evaluateVoiceTriggers(params: {
         return {
           type: "cancel_setup",
           action: "CANCEL",
-          message: `Price moved ${(distance / risk).toFixed(1)} times the risk away from ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}. Cancel this pending order and wait for a fresh setup.`,
+          message: `TradeVault AI: price moved ${(distance / risk).toFixed(1)} times the risk away from ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}. Cancel this pending order and wait for a fresh setup.`,
           priority: 88,
           cooldownMs: 60_000,
           timestamp: Date.now(),
@@ -264,7 +250,6 @@ export function evaluateVoiceTriggers(params: {
       }
     }
 
-    // Zone approach
     if (canSpeak(state, `zone-approach-${setupKey}`, 30_000)) {
       const atr = Math.abs(activeSetup.entry - activeSetup.stopLoss) || 0.0001;
       const zone = activeSetup.zone;
@@ -279,7 +264,7 @@ export function evaluateVoiceTriggers(params: {
           return {
             type: "zone_approach",
             action: "WAIT",
-            message: `Price approaching ${isLong ? "demand" : "supply"} zone. Do not enter yet. Wait for a ${isLong ? "bullish" : "bearish"} rejection candle, then place the ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}.`,
+            message: `TradeVault AI: price approaching ${isLong ? "demand" : "supply"} zone. Do not enter yet. Wait for a ${isLong ? "bullish" : "bearish"} rejection candle, then place the ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}.`,
             priority: 72,
             cooldownMs: 30_000,
             timestamp: Date.now(),
@@ -289,20 +274,17 @@ export function evaluateVoiceTriggers(params: {
     }
   }
 
-  // ===============================
-  // 2. STRUCTURE EVENTS — CHoCH / BOS
-  // ===============================
+  // 2. CHoCH / BOS
   const shift = detectStructureShift(candles);
   if (shift) {
     if (shift.kind === "choch" && canSpeak(state, "choch", 60_000) && state.lastChochKey !== shift.key) {
       state.lastChochKey = shift.key;
       markSpoken(state, "choch");
       const dirWord = shift.direction === "bullish" ? "bullish" : "bearish";
-      const action: VoiceAction = "WAIT";
       return {
         type: "choch",
-        action,
-        message: `Change of character — ${dirWord} break above ${fmt(pair, shift.level)}. Structure flipped. Wait for a pullback into a ${shift.direction === "bullish" ? "demand" : "supply"} zone before entering ${shift.direction === "bullish" ? "long" : "short"}.`,
+        action: "WAIT",
+        message: `TradeVault AI: change of character — ${dirWord} break above ${fmt(pair, shift.level)}. Structure flipped. Wait for a pullback into a ${shift.direction === "bullish" ? "demand" : "supply"} zone before entering ${shift.direction === "bullish" ? "long" : "short"}.`,
         priority: 84,
         cooldownMs: 60_000,
         timestamp: Date.now(),
@@ -316,7 +298,7 @@ export function evaluateVoiceTriggers(params: {
       return {
         type: "bos",
         action: "HOLD",
-        message: `Break of structure — ${dirWord} continuation above ${fmt(pair, shift.level)}. Trend is continuing ${dirWord}. Hold existing ${shift.direction === "bullish" ? "longs" : "shorts"} and look for the next retest entry.`,
+        message: `TradeVault AI: break of structure — ${dirWord} continuation above ${fmt(pair, shift.level)}. Trend is continuing ${dirWord}. Hold existing ${shift.direction === "bullish" ? "longs" : "shorts"} and look for the next retest entry.`,
         priority: 80,
         cooldownMs: 60_000,
         timestamp: Date.now(),
@@ -324,9 +306,7 @@ export function evaluateVoiceTriggers(params: {
     }
   }
 
-  // ===============================
-  // 3. LIQUIDITY SWEEP
-  // ===============================
+  // 3. SWEEP
   if (overlays && canSpeak(state, "sweep", 45_000)) {
     const sweeps = (overlays as any)?.liquiditySweeps ?? [];
     const recentSweep = sweeps.find(
@@ -339,7 +319,7 @@ export function evaluateVoiceTriggers(params: {
       return {
         type: "sweep_detected",
         action: "WAIT",
-        message: `Liquidity sweep on the ${isHigh ? "highs" : "lows"}. Do not chase. Wait for displacement and a reclaim of ${fmt(pair, recentSweep.price ?? price)}, then look for a ${isHigh ? "short" : "long"} entry on the retest.`,
+        message: `TradeVault AI: liquidity sweep on the ${isHigh ? "highs" : "lows"}. Do not chase. Wait for displacement and a reclaim of ${fmt(pair, recentSweep.price ?? price)}, then look for a ${isHigh ? "short" : "long"} entry on the retest.`,
         priority: 76,
         cooldownMs: 45_000,
         timestamp: Date.now(),
@@ -347,9 +327,7 @@ export function evaluateVoiceTriggers(params: {
     }
   }
 
-  // ===============================
-  // 4. ZONE TOUCH (price inside drawn zone)
-  // ===============================
+  // 4. ZONE TOUCH
   if (overlays && canSpeak(state, "zone-touch", 20_000)) {
     const zones = (overlays as any)?.sdZones ?? [];
     for (const z of zones) {
@@ -357,13 +335,12 @@ export function evaluateVoiceTriggers(params: {
       const zBottom = Math.min(z.top, z.bottom);
       if (price >= zBottom && price <= zTop) {
         const zoneType = z.type === "demand" ? "demand" : "supply";
-        const action: VoiceAction = zoneType === "demand" ? "PLACE" : "PLACE";
         markSpoken(state, "zone-touch");
         state.lastZoneTouch = Date.now();
         return {
           type: "zone_touch",
-          action,
-          message: `Price inside ${zoneType} zone at ${fmt(pair, zBottom)} to ${fmt(pair, zTop)}. Watch for a ${zoneType === "demand" ? "bullish" : "bearish"} rejection candle. If it rejects, place the ${zoneType === "demand" ? "buy" : "sell"} limit at the zone edge. If it breaks cleanly, wait.`,
+          action: "PLACE",
+          message: `TradeVault AI: price is inside the ${zoneType} zone at ${fmt(pair, zBottom)} to ${fmt(pair, zTop)}. Watch for a ${zoneType === "demand" ? "bullish" : "bearish"} rejection candle. If it rejects, place the ${zoneType === "demand" ? "buy" : "sell"} limit at the zone edge. If it breaks cleanly, wait.`,
           priority: 66,
           cooldownMs: 20_000,
           timestamp: Date.now(),
@@ -372,9 +349,7 @@ export function evaluateVoiceTriggers(params: {
     }
   }
 
-  // ===============================
-  // 5. WAIT / IDLE narration (keeps talking when nothing else is happening)
-  // ===============================
+  // 5. IDLE narration
   if (canSpeak(state, "wait-idle", 90_000) && !activeSetup) {
     const hasZones = ((overlays as any)?.sdZones?.length ?? 0) > 0;
     markSpoken(state, "wait-idle");
@@ -382,8 +357,8 @@ export function evaluateVoiceTriggers(params: {
       type: "wait",
       action: "WAIT",
       message: hasZones
-        ? `No active setup yet. Zones are drawn. Do not force a trade. Wait for price to sweep liquidity or break structure before entering.`
-        : `No setup. Still waiting for structure to form. Stay patient and do not trade against the higher timeframe trend.`,
+        ? `TradeVault AI: no active setup yet. Zones are drawn. Do not force a trade. Wait for price to sweep liquidity or break structure before entering.`
+        : `TradeVault AI: no setup. Still waiting for structure to form. Stay patient and do not trade against the higher timeframe trend.`,
       priority: 18,
       cooldownMs: 90_000,
       timestamp: Date.now(),
@@ -393,9 +368,6 @@ export function evaluateVoiceTriggers(params: {
   return null;
 }
 
-/**
- * Full narration when a fresh analyze completes.
- */
 export function generateAnalysisNarration(
   signal: TradingSignal | null,
   reason: string,
@@ -404,7 +376,7 @@ export function generateAnalysisNarration(
     return {
       type: "no_setup",
       action: "WAIT",
-      message: `No valid setup right now. ${reason || "Do not trade. Wait for a sweep and a displacement candle."}`,
+      message: `TradeVault AI: no valid setup right now. ${reason || "Do not trade. Wait for a sweep and a displacement candle."}`,
       priority: 40,
       cooldownMs: 30_000,
       timestamp: Date.now(),
@@ -423,7 +395,7 @@ export function generateAnalysisNarration(
   return {
     type: "new_setup",
     action,
-    message: `${dir} ${order} setup on ${signal.pair}, ${conf}. ${actionWord} Stop loss at ${signal.stopLoss}. First target ${signal.takeProfit1}. Second target ${signal.takeProfit2}.`,
+    message: `TradeVault AI: ${dir} ${order} setup on ${signal.pair}, ${conf}. ${actionWord} Stop loss at ${signal.stopLoss}. First target ${signal.takeProfit1}. Second target ${signal.takeProfit2}.`,
     priority: 85,
     cooldownMs: 15_000,
     timestamp: Date.now(),
