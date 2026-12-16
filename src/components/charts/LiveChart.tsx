@@ -20,12 +20,14 @@ import {
   ScanSearch,
   TrendingDown,
   TrendingUp,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { PAIR_GROUPS, formatPrice, pipSize } from "@/lib/pairs";
 import { computeOverlays, type Overlays } from "@/lib/overlays";
 import type { Candle } from "@/lib/data/candles";
-import { useSpeechSynthesis } from "@/hooks/useSpeechSynthesis";
+import { useSpeechSynthesis, type VoiceGender } from "@/hooks/useSpeechSynthesis";
 import {
   createVoiceState,
   evaluateVoiceTriggers,
@@ -124,6 +126,7 @@ export function LiveChart({
 
   const voiceStateRef = useRef(createVoiceState());
   const voiceEnabledRef = useRef(false);
+  const autoAnalyzeOnCloseRef = useRef(false);
 
   const onDataLoadedRef = useRef(onDataLoaded);
   onDataLoadedRef.current = onDataLoaded;
@@ -151,11 +154,18 @@ export function LiveChart({
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   const [voiceEnabled, setVoiceEnabled] = useState(false);
-  const { supported: voiceSupported, speak: speakVoice, stop: stopVoice, speaking: voiceSpeaking } =
-    useSpeechSynthesis();
+  const {
+    supported: voiceSupported,
+    speak: speakVoice,
+    stop: stopVoice,
+    speaking: voiceSpeaking,
+    gender: voiceGender,
+    setGender: setVoiceGender,
+  } = useSpeechSynthesis("female");
 
   useEffect(() => {
     voiceEnabledRef.current = voiceEnabled;
+    autoAnalyzeOnCloseRef.current = voiceEnabled;
   }, [voiceEnabled]);
 
   useEffect(() => {
@@ -762,6 +772,138 @@ export function LiveChart({
     };
   }, [selectedPair, timeframe, drawBoxes, clearChartVisuals]);
 
+  const runAnalyze = useCallback(
+    async (silent: boolean) => {
+      if (analyzing || loading || error || candleCount === 0) return;
+      if (!silent && (!feedFresh || analyzing)) return;
+      analysisControllerRef.current?.abort();
+      const controller = new AbortController();
+      const sequence = ++analysisSequenceRef.current;
+      analysisControllerRef.current = controller;
+      const pair = selectedPair;
+      const tf = timeframe;
+      const timeout = setTimeout(() => controller.abort(), 45000);
+
+      if (!silent) setAnalyzing(true);
+      setAnalyzeError(null);
+
+      const showResult = (data: any) => {
+        if (sequence !== analysisSequenceRef.current) return;
+        const returnedSignals =
+          Array.isArray(data.signals) && data.signals.length > 0
+            ? data.signals
+            : data.signal
+              ? [data.signal]
+              : [];
+
+        activeSetupRef.current = returnedSignals
+          .filter((signal: any) => Number.isFinite(signal?.entryPrice))
+          .map((signal: any) => {
+            const safeZone = signal.zone || {
+              top: signal.entryPrice + 0.0001,
+              bottom: signal.entryPrice - 0.0001,
+              formedAt: Date.now() - 60000,
+            };
+            return { ...signal, zone: safeZone, pair };
+          });
+
+        drawBoxes();
+        setAnalysis({
+          status: data.status,
+          message: data.message,
+          analysis: data.analysis,
+          signal: data.signal,
+          signals: returnedSignals,
+          pair,
+          timeframe: tf,
+        });
+
+        if (voiceEnabledRef.current && voiceSupported) {
+          const narration = generateAnalysisNarration(
+            data.signal ? (data.signal as any) : null,
+            data.message ?? "",
+          );
+          speakVoice(narration.message, { rate: 1.05 });
+        }
+      };
+
+      try {
+        const res = await fetch("/api/analyze-chart", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({ pair, timeframe: tf }),
+        });
+        const text = await res.text();
+        const data = text
+          ? (() => {
+              try {
+                return JSON.parse(text);
+              } catch {
+                return null;
+              }
+            })()
+          : null;
+        if (sequence !== analysisSequenceRef.current) return;
+
+        if (!res.ok) {
+          if (!silent) {
+            setAnalyzeError(data?.message || data?.error || `Analysis failed (HTTP ${res.status}).`);
+          }
+          return;
+        }
+        if (!data) {
+          if (!silent) setAnalyzeError("The analysis service returned an invalid response.");
+          return;
+        }
+        if (data.status === "neutral") {
+          setAnalyzeError(null);
+          activeSetupRef.current = [];
+          drawBoxes();
+          setAnalysis({
+            status: "neutral",
+            message: data.message,
+            analysis: data.analysis,
+            signal: null,
+            signals: [],
+            pair,
+            timeframe: tf,
+          });
+          if (voiceEnabledRef.current && voiceSupported) {
+            const narration = generateAnalysisNarration(null, data.message ?? "No valid setup.");
+            speakVoice(narration.message, { rate: 1.05 });
+          }
+          return;
+        }
+        if (data.status !== "signal") {
+          if (!silent) setAnalyzeError(data.message || "The analysis service returned an invalid response.");
+          return;
+        }
+        showResult(data);
+      } catch (e: any) {
+        if (sequence !== analysisSequenceRef.current) return;
+        if (!silent) {
+          setAnalyzeError(
+            e?.name === "AbortError"
+              ? "Analysis timed out. Please try again."
+              : "Could not reach the analysis service.",
+          );
+        }
+      } finally {
+        clearTimeout(timeout);
+        if (sequence === analysisSequenceRef.current) {
+          analysisControllerRef.current = null;
+          if (!silent) setAnalyzing(false);
+        }
+      }
+    },
+    [analyzing, loading, error, candleCount, feedFresh, selectedPair, timeframe, drawBoxes, voiceSupported, speakVoice],
+  );
+
+  const handleAnalyze = useCallback(() => {
+    runAnalyze(false);
+  }, [runAnalyze]);
+
   const applyTick = useCallback(
     (price: number, source: string) => {
       const series = candleSeriesRef.current;
@@ -838,10 +980,10 @@ export function LiveChart({
       setLastUpdate(new Date(nowMs));
       setCandleCount(candles.length);
 
-      // ---- VOICE CO-PILOT ----
       if (voiceEnabledRef.current && voiceSupported) {
         const setup = activeSetupRef.current[0] ?? null;
         const event = evaluateVoiceTriggers({
+          pair: selectedPair,
           price,
           candles,
           overlays: overlaysRef.current,
@@ -855,9 +997,16 @@ export function LiveChart({
         }
       }
 
+      // Auto-analyze on every new candle close while voice is ON
+      if (startedNewBar && autoAnalyzeOnCloseRef.current) {
+        setTimeout(() => {
+          runAnalyze(true);
+        }, 1500);
+      }
+
       return true;
     },
-    [selectedPair, timeframe, drawBoxes, voiceSupported, speakVoice],
+    [selectedPair, timeframe, drawBoxes, voiceSupported, speakVoice, runAnalyze],
   );
 
   useEffect(() => {
@@ -996,126 +1145,6 @@ export function LiveChart({
     }
   };
 
-  const handleAnalyze = async () => {
-    if (!feedFresh || loading || error || candleCount === 0 || analyzing) return;
-    analysisControllerRef.current?.abort();
-    const controller = new AbortController();
-    const sequence = ++analysisSequenceRef.current;
-    analysisControllerRef.current = controller;
-    const pair = selectedPair;
-    const tf = timeframe;
-    const timeout = setTimeout(() => controller.abort(), 45000);
-
-    setAnalyzing(true);
-    setAnalyzeError(null);
-
-    const showResult = (data: any) => {
-      if (sequence !== analysisSequenceRef.current) return;
-      const returnedSignals =
-        Array.isArray(data.signals) && data.signals.length > 0
-          ? data.signals
-          : data.signal
-            ? [data.signal]
-            : [];
-
-      activeSetupRef.current = returnedSignals
-        .filter((signal: any) => Number.isFinite(signal?.entryPrice))
-        .map((signal: any) => {
-          const safeZone = signal.zone || {
-            top: signal.entryPrice + 0.0001,
-            bottom: signal.entryPrice - 0.0001,
-            formedAt: Date.now() - 60000,
-          };
-          return { ...signal, zone: safeZone, pair };
-        });
-
-      drawBoxes();
-      setAnalysis({
-        status: data.status,
-        message: data.message,
-        analysis: data.analysis,
-        signal: data.signal,
-        signals: returnedSignals,
-        pair,
-        timeframe: tf,
-      });
-
-      if (voiceEnabledRef.current && voiceSupported) {
-        const narration = generateAnalysisNarration(
-          data.signal ? (data.signal as any) : null,
-          data.message ?? "",
-        );
-        speakVoice(narration.message, { rate: 1.05 });
-      }
-    };
-
-    try {
-      const res = await fetch("/api/analyze-chart", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({ pair, timeframe: tf }),
-      });
-      const text = await res.text();
-      const data = text
-        ? (() => {
-            try {
-              return JSON.parse(text);
-            } catch {
-              return null;
-            }
-          })()
-        : null;
-      if (sequence !== analysisSequenceRef.current) return;
-
-      if (!res.ok) {
-        setAnalyzeError(data?.message || data?.error || `Analysis failed (HTTP ${res.status}).`);
-        return;
-      }
-      if (!data) {
-        setAnalyzeError("The analysis service returned an invalid response.");
-        return;
-      }
-      if (data.status === "neutral") {
-        setAnalyzeError(null);
-        activeSetupRef.current = [];
-        drawBoxes();
-        setAnalysis({
-          status: "neutral",
-          message: data.message,
-          analysis: data.analysis,
-          signal: null,
-          signals: [],
-          pair,
-          timeframe: tf,
-        });
-        if (voiceEnabledRef.current && voiceSupported) {
-          const narration = generateAnalysisNarration(null, data.message ?? "No valid setup.");
-          speakVoice(narration.message, { rate: 1.05 });
-        }
-        return;
-      }
-      if (data.status !== "signal") {
-        setAnalyzeError(data.message || "The analysis service returned an invalid response.");
-        return;
-      }
-      showResult(data);
-    } catch (e: any) {
-      if (sequence !== analysisSequenceRef.current) return;
-      setAnalyzeError(
-        e?.name === "AbortError"
-          ? "Analysis timed out. Please try again."
-          : "Could not reach the analysis service.",
-      );
-    } finally {
-      clearTimeout(timeout);
-      if (sequence === analysisSequenceRef.current) {
-        analysisControllerRef.current = null;
-        setAnalyzing(false);
-      }
-    }
-  };
-
   const change = lastPrice != null && prevClose != null ? lastPrice - prevClose : null;
   const changePct = change != null && prevClose ? (change / prevClose) * 100 : null;
   const feedLabel =
@@ -1247,32 +1276,67 @@ export function LiveChart({
         </button>
 
         {voiceSupported && (
-          <button
-            onClick={() => {
-              setVoiceEnabled((v) => {
-                const next = !v;
-                if (next) {
-                  speakVoice("Voice co-pilot activated. I will narrate zone approaches, sweeps, and trade events.", { rate: 1.05 });
-                } else {
-                  stopVoice();
-                }
-                return next;
-              });
-            }}
-            className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold transition ${
-              voiceEnabled
-                ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                : "border-border text-foreground hover:bg-accent"
-            }`}
-            title={voiceEnabled ? "Voice co-pilot is ON — click to stop" : "Click to activate voice co-pilot"}
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                voiceEnabled ? (voiceSpeaking ? "bg-emerald-500 animate-pulse" : "bg-emerald-500") : "bg-muted-foreground"
+          <>
+            <button
+              onClick={() => {
+                setVoiceEnabled((v) => {
+                  const next = !v;
+                  if (next) {
+                    speakVoice(
+                      `Voice co-pilot activated with ${voiceGender} voice. I will keep analyzing on every candle close and whenever structure shifts. I will tell you exactly when to place, wait, hold, or cancel.`,
+                      { rate: 1.05 },
+                    );
+                  } else {
+                    stopVoice();
+                  }
+                  return next;
+                });
+              }}
+              className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold transition ${
+                voiceEnabled
+                  ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                  : "border-border text-foreground hover:bg-accent"
               }`}
-            />
-            {voiceEnabled ? (voiceSpeaking ? "Speaking…" : "Voice ON") : "Voice OFF"}
-          </button>
+              title={voiceEnabled ? "Voice co-pilot is ON — click to stop" : "Click to activate voice co-pilot"}
+            >
+              {voiceEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  voiceEnabled
+                    ? voiceSpeaking
+                      ? "bg-emerald-500 animate-pulse"
+                      : "bg-emerald-500"
+                    : "bg-muted-foreground"
+                }`}
+              />
+              {voiceEnabled ? (voiceSpeaking ? "Speaking…" : "Voice ON") : "Voice OFF"}
+            </button>
+
+            {voiceEnabled && (
+              <div className="inline-flex overflow-hidden rounded-lg border border-border">
+                <button
+                  onClick={() => setVoiceGender("female")}
+                  className={`px-2.5 py-1.5 text-xs font-semibold transition ${
+                    voiceGender === "female"
+                      ? "bg-primary text-primary-foreground"
+                      : "bg-background text-foreground hover:bg-accent"
+                  }`}
+                >
+                  ♀ Female
+                </button>
+                <button
+                  onClick={() => setVoiceGender("male")}
+                  className={`px-2.5 py-1.5 text-xs font-semibold transition ${
+                    voiceGender === "male"
+                      ? "bg-primary text-primary-foreground"
+                      : "bg-background text-foreground hover:bg-accent"
+                  }`}
+                >
+                  ♂ Male
+                </button>
+              </div>
+            )}
+          </>
         )}
 
         <button

@@ -1,23 +1,56 @@
 // src/hooks/useSpeechSynthesis.ts
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 export interface SpeakOptions {
   rate?: number;
   pitch?: number;
   volume?: number;
   lang?: string;
+  voiceName?: string;
   onEnd?: () => void;
 }
 
-export function useSpeechSynthesis() {
+export type VoiceGender = "male" | "female";
+
+const FEMALE_HINTS = ["female", "woman", "samantha", "zira", "aria", "jenny", "susan", "karen", "victoria", "moira", "tessa", "fiona"];
+const MALE_HINTS = ["male", "man", "david", "daniel", "alex", "mark", "george", "james", "ryan", "tom", "oliver"];
+
+function pickGenderVoice(
+  voices: SpeechSynthesisVoice[],
+  gender: VoiceGender,
+  lang = "en",
+): SpeechSynthesisVoice | null {
+  const english = voices.filter((v) => v.lang.toLowerCase().startsWith(lang));
+  const pool = english.length > 0 ? english : voices;
+  if (pool.length === 0) return null;
+
+  const hints = gender === "female" ? FEMALE_HINTS : MALE_HINTS;
+  for (const hint of hints) {
+    const match = pool.find((v) => v.name.toLowerCase().includes(hint));
+    if (match) return match;
+  }
+  // If only one English voice exists, return it
+  return pool.find((v) => v.lang.toLowerCase().startsWith("en")) ?? pool[0] ?? null;
+}
+
+export function useSpeechSynthesis(initialGender: VoiceGender = "female") {
   const [supported, setSupported] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [gender, setGender] = useState<VoiceGender>(initialGender);
+  const genderRef = useRef<VoiceGender>(initialGender);
   const queueRef = useRef<string[]>([]);
   const speakingRef = useRef(false);
   const preferredVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
+  const optionsRef = useRef<SpeakOptions>({});
+
+  useEffect(() => {
+    genderRef.current = gender;
+    const v = window.speechSynthesis?.getVoices?.() ?? [];
+    preferredVoiceRef.current = pickGenderVoice(v, gender);
+  }, [gender]);
 
   useEffect(() => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
@@ -29,8 +62,7 @@ export function useSpeechSynthesis() {
     const loadVoices = () => {
       const v = window.speechSynthesis.getVoices();
       setVoices(v);
-      const en = v.find((x) => x.lang.startsWith("en")) ?? v[0] ?? null;
-      preferredVoiceRef.current = en;
+      preferredVoiceRef.current = pickGenderVoice(v, genderRef.current);
     };
 
     loadVoices();
@@ -44,18 +76,20 @@ export function useSpeechSynthesis() {
   const speakNow = useCallback(
     (text: string, options: SpeakOptions = {}) => {
       if (!supported || !text.trim()) return;
-      const clean = text
-        .replace(/[*#_`~]/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
+      const clean = text.replace(/[*#_`~]/g, "").replace(/\s+/g, " ").trim();
       if (!clean) return;
 
       const utterance = new SpeechSynthesisUtterance(clean);
-      utterance.rate = options.rate ?? 1.0;
-      utterance.pitch = options.pitch ?? 1.0;
+      utterance.rate = options.rate ?? 1.05;
+      utterance.pitch = options.pitch ?? (genderRef.current === "female" ? 1.05 : 0.95);
       utterance.volume = options.volume ?? 1.0;
-      utterance.lang = options.lang ?? "en-US";
-      if (preferredVoiceRef.current) utterance.voice = preferredVoiceRef.current;
+      utterance.lang = options.lang ?? preferredVoiceRef.current?.lang ?? "en-US";
+
+      const voice =
+        options.voiceName
+          ? voices.find((v) => v.name === options.voiceName) ?? preferredVoiceRef.current
+          : preferredVoiceRef.current;
+      if (voice) utterance.voice = voice;
 
       utterance.onstart = () => setSpeaking(true);
       utterance.onend = () => {
@@ -65,7 +99,7 @@ export function useSpeechSynthesis() {
         const next = queueRef.current.shift();
         if (next) {
           speakingRef.current = true;
-          speakNow(next, options);
+          speakNow(next, optionsRef.current);
         }
       };
       utterance.onerror = () => {
@@ -76,14 +110,15 @@ export function useSpeechSynthesis() {
       window.speechSynthesis.cancel();
       window.speechSynthesis.speak(utterance);
     },
-    [supported],
+    [supported, voices],
   );
 
   const speak = useCallback(
     (text: string, options: SpeakOptions = {}) => {
       if (!supported || !text.trim()) return;
+      optionsRef.current = options;
       if (speakingRef.current) {
-        if (queueRef.current.length < 3) {
+        if (queueRef.current.length < 4) {
           queueRef.current.push(text);
         }
         return;
@@ -102,5 +137,19 @@ export function useSpeechSynthesis() {
     setSpeaking(false);
   }, []);
 
-  return { supported, speaking, voices, speak, stop };
+  const availableVoices = useMemo(
+    () => voices.filter((v) => v.lang.toLowerCase().startsWith("en")),
+    [voices],
+  );
+
+  return {
+    supported,
+    speaking,
+    voices: availableVoices,
+    allVoices: voices,
+    gender,
+    setGender,
+    speak,
+    stop,
+  };
 }
