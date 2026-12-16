@@ -10,6 +10,8 @@ export type VoiceAction =
   | "HOLD"
   | "MANAGE"
   | "CANCEL"
+  | "EXIT"
+  | "BREAKEVEN"
   | "TP"
   | "SL"
   | "INFO";
@@ -28,6 +30,8 @@ export type VoiceEventType =
   | "no_setup"
   | "trade_manage"
   | "cancel_setup"
+  | "exit_warning"
+  | "breakeven"
   | "idle";
 
 export interface VoiceEvent {
@@ -53,6 +57,8 @@ export interface VoiceState {
   lastTPHit: number;
   lastSLHit: number;
   lastEntryHit: boolean;
+  lastBreakeven: number;
+  lastExitWarn: number;
 }
 
 export function createVoiceState(): VoiceState {
@@ -70,6 +76,8 @@ export function createVoiceState(): VoiceState {
     lastTPHit: 0,
     lastSLHit: 0,
     lastEntryHit: false,
+    lastBreakeven: 0,
+    lastExitWarn: 0,
   };
 }
 
@@ -139,6 +147,107 @@ function detectStructureShift(candles: Candle[]): StructureShift | null {
   };
 }
 
+/**
+ * Analyse price movement for breakeven and exit warnings on an active setup.
+ * Returns a high-priority event when action is needed.
+ */
+function analyzeTradeManagement(params: {
+  pair: string;
+  price: number;
+  activeSetup: TradingSignal;
+  state: VoiceState;
+  sequence: StructureShift | null;
+}): VoiceEvent | null {
+  const { pair, price, activeSetup, state, sequence } = params;
+  const isLong = activeSetup.direction === "long";
+  const setupKey = `${activeSetup.pair}-${activeSetup.direction}-${activeSetup.entry}`;
+
+  const entry = activeSetup.entry;
+  const sl = activeSetup.stopLoss;
+  const tp1 = activeSetup.takeProfit1;
+  const risk = Math.abs(entry - sl) || 0.0001;
+
+  // How far has price moved in our favour (in risk multiples)?
+  const moveInFavour = isLong ? price - entry : entry - price;
+  const rr = moveInFavour / risk;
+
+  // 1. BREAKEVEN — price has moved 1R in our favour; lock SL at entry
+  const oneRReached = rr >= 1;
+  if (oneRReached && canSpeak(state, `breakeven-${setupKey}`, 300_000) && rr < 2) {
+    markSpoken(state, `breakeven-${setupKey}`);
+    state.lastBreakeven = Date.now();
+    return {
+      type: "breakeven",
+      action: "BREAKEVEN",
+      message: `TradeVault AI: price has moved one full risk in your favour on ${pair}. Move stop loss to breakeven at ${fmt(pair, entry)}. You are now risk-free.`,
+      priority: 93,
+      cooldownMs: 300_000,
+      timestamp: Date.now(),
+    };
+  }
+
+  // 2. EXIT — CHoCH against trade direction while in profit
+  if (sequence && sequence.kind === "choch") {
+    const against =
+      (isLong && sequence.direction === "bearish") ||
+      (!isLong && sequence.direction === "bullish");
+    if (against && canSpeak(state, `exit-choch-${setupKey}`, 120_000)) {
+      markSpoken(state, `exit-choch-${setupKey}`);
+      state.lastExitWarn = Date.now();
+      const inProfit = moveInFavour > 0;
+      return {
+        type: "exit_warning",
+        action: "EXIT",
+        message: `TradeVault AI: change of character against your ${isLong ? "long" : "short"} on ${pair}. Price broke structure ${sequence.direction === "bullish" ? "upward" : "downward"} at ${fmt(pair, sequence.level)}. ${inProfit ? "Close the trade now and lock in profit." : "Exit before the reversal hits your stop."} Do not wait for the stop loss to trigger.`,
+        priority: 99,
+        cooldownMs: 120_000,
+        timestamp: Date.now(),
+      };
+    }
+  }
+
+  // 3. EXIT — price closed beyond zone invalidation (against setup) before entry
+  if (!state.lastEntryHit && canSpeak(state, `cancel-invalid-${setupKey}`, 60_000)) {
+    const zone = activeSetup.zone;
+    if (zone) {
+      const zTop = Math.max(zone.top, zone.bottom);
+      const zBottom = Math.min(zone.top, zone.bottom);
+      const invalidated = isLong ? price < zBottom - risk * 0.5 : price > zTop + risk * 0.5;
+      if (invalidated) {
+        markSpoken(state, `cancel-invalid-${setupKey}`);
+        state.lastExitWarn = Date.now();
+        return {
+          type: "exit_warning",
+          action: "CANCEL",
+          message: `TradeVault AI: zone invalidated. Price moved more than half a risk beyond the ${isLong ? "demand" : "supply"} zone on ${pair}. Cancel the pending ${activeSetup.signalLabel} at ${fmt(pair, entry)}. Wait for a fresh setup.`,
+          priority: 92,
+          cooldownMs: 60_000,
+          timestamp: Date.now(),
+        };
+      }
+    }
+  }
+
+  // 4. EXIT — price reversed past a soft-fail threshold against the setup after entry was hit
+  if (state.lastEntryHit && canSpeak(state, `exit-reverse-${setupKey}`, 60_000)) {
+    const reversedBy = isLong ? entry - price : price - entry;
+    if (reversedBy >= risk * 0.7) {
+      markSpoken(state, `exit-reverse-${setupKey}`);
+      state.lastExitWarn = Date.now();
+      return {
+        type: "exit_warning",
+        action: "EXIT",
+        message: `TradeVault AI: ${pair} has reversed ${(reversedBy / risk).toFixed(1)} times your risk against your ${isLong ? "long" : "short"}. Direction has changed. Exit now — do not wait for the stop at ${fmt(pair, sl)}.`,
+        priority: 98,
+        cooldownMs: 60_000,
+        timestamp: Date.now(),
+      };
+    }
+  }
+
+  return null;
+}
+
 export function evaluateVoiceTriggers(params: {
   pair: string;
   price: number;
@@ -161,7 +270,10 @@ export function evaluateVoiceTriggers(params: {
   const prevPrice = state.lastPrice;
   state.lastPrice = price;
 
-  // 1. ACTIVE TRADE MANAGEMENT
+  // Detect structure shift once for reuse across event checks
+  const sequence = detectStructureShift(candles);
+
+  // 1. ACTIVE TRADE MANAGEMENT — highest priority
   if (activeSetup && activeSetup.entry > 0 && activeSetup.stopLoss > 0) {
     const isLong = activeSetup.direction === "long";
     const setupKey = `${activeSetup.pair}-${activeSetup.direction}-${activeSetup.entry}`;
@@ -169,6 +281,7 @@ export function evaluateVoiceTriggers(params: {
       ? price <= activeSetup.entry && price > activeSetup.stopLoss
       : price >= activeSetup.entry && price < activeSetup.stopLoss;
 
+    // --- SL hit
     if (canSpeak(state, `sl-${setupKey}`, 120_000)) {
       const hitSl = isLong ? price <= activeSetup.stopLoss : price >= activeSetup.stopLoss;
       if (hitSl) {
@@ -186,24 +299,43 @@ export function evaluateVoiceTriggers(params: {
       }
     }
 
-    if (canSpeak(state, `tp1-${setupKey}`, 120_000)) {
-      const hitTp1 = isLong
-        ? price >= activeSetup.takeProfit1
-        : price <= activeSetup.takeProfit1;
-      if (hitTp1) {
-        markSpoken(state, `tp1-${setupKey}`);
-        state.lastTPHit = Date.now();
+    // --- TP4 hit
+    if (canSpeak(state, `tp4-${setupKey}`, 120_000)) {
+      const hitTp4 = isLong
+        ? price >= activeSetup.takeProfit4
+        : price <= activeSetup.takeProfit4;
+      if (hitTp4) {
+        markSpoken(state, `tp4-${setupKey}`);
         return {
           type: "tp_hit",
           action: "MANAGE",
-          message: `TradeVault AI: TP1 hit at ${fmt(pair, activeSetup.takeProfit1)}. Take partials, move stop to breakeven, and hold the rest for TP2 at ${fmt(pair, activeSetup.takeProfit2)}.`,
-          priority: 96,
+          message: `TradeVault AI: TP4 hit at ${fmt(pair, activeSetup.takeProfit4)}. Full target reached. Close the position and lock in the full move.`,
+          priority: 97,
           cooldownMs: 120_000,
           timestamp: Date.now(),
         };
       }
     }
 
+    // --- TP3 hit
+    if (canSpeak(state, `tp3-${setupKey}`, 120_000)) {
+      const hitTp3 = isLong
+        ? price >= activeSetup.takeProfit3
+        : price <= activeSetup.takeProfit3;
+      if (hitTp3) {
+        markSpoken(state, `tp3-${setupKey}`);
+        return {
+          type: "tp_hit",
+          action: "MANAGE",
+          message: `TradeVault AI: TP3 reached at ${fmt(pair, activeSetup.takeProfit3)}. Take most of the profit and trail the rest toward TP4 at ${fmt(pair, activeSetup.takeProfit4)}.`,
+          priority: 95,
+          cooldownMs: 120_000,
+          timestamp: Date.now(),
+        };
+      }
+    }
+
+    // --- TP2 hit
     if (canSpeak(state, `tp2-${setupKey}`, 120_000)) {
       const hitTp2 = isLong
         ? price >= activeSetup.takeProfit2
@@ -221,6 +353,26 @@ export function evaluateVoiceTriggers(params: {
       }
     }
 
+    // --- TP1 hit
+    if (canSpeak(state, `tp1-${setupKey}`, 120_000)) {
+      const hitTp1 = isLong
+        ? price >= activeSetup.takeProfit1
+        : price <= activeSetup.takeProfit1;
+      if (hitTp1) {
+        markSpoken(state, `tp1-${setupKey}`);
+        state.lastTPHit = Date.now();
+        return {
+          type: "tp_hit",
+          action: "MANAGE",
+          message: `TradeVault AI: TP1 hit at ${fmt(pair, activeSetup.takeProfit1)}. Take partials, move stop to breakeven at ${fmt(pair, activeSetup.entry)}, and hold the rest for TP2 at ${fmt(pair, activeSetup.takeProfit2)}.`,
+          priority: 96,
+          cooldownMs: 120_000,
+          timestamp: Date.now(),
+        };
+      }
+    }
+
+    // --- Entry filled
     if (!state.lastEntryHit && canSpeak(state, `entry-${setupKey}`, 60_000) && entryTouched) {
       state.lastEntryHit = true;
       markSpoken(state, `entry-${setupKey}`);
@@ -234,6 +386,19 @@ export function evaluateVoiceTriggers(params: {
       };
     }
 
+    // --- Trade management (breakeven + exit warnings) — only when in trade
+    if (state.lastEntryHit) {
+      const mgmt = analyzeTradeManagement({
+        pair,
+        price,
+        activeSetup,
+        state,
+        sequence,
+      });
+      if (mgmt) return mgmt;
+    }
+
+    // --- Cancel pending if price moved far away
     if (canSpeak(state, `cancel-${setupKey}`, 60_000) && !state.lastEntryHit) {
       const risk = Math.abs(activeSetup.entry - activeSetup.stopLoss) || 0.0001;
       const distance = isLong ? activeSetup.entry - price : price - activeSetup.entry;
@@ -250,6 +415,7 @@ export function evaluateVoiceTriggers(params: {
       }
     }
 
+    // --- Zone approach
     if (canSpeak(state, `zone-approach-${setupKey}`, 30_000)) {
       const atr = Math.abs(activeSetup.entry - activeSetup.stopLoss) || 0.0001;
       const zone = activeSetup.zone;
@@ -274,31 +440,33 @@ export function evaluateVoiceTriggers(params: {
     }
   }
 
-  // 2. CHoCH / BOS
-  const shift = detectStructureShift(candles);
-  if (shift) {
-    if (shift.kind === "choch" && canSpeak(state, "choch", 60_000) && state.lastChochKey !== shift.key) {
-      state.lastChochKey = shift.key;
+  // 2. CHoCH / BOS — structure events (also trigger exits when in trade — handled above)
+  if (sequence) {
+    if (sequence.kind === "choch" && canSpeak(state, "choch", 60_000) && state.lastChochKey !== sequence.key) {
+      state.lastChochKey = sequence.key;
       markSpoken(state, "choch");
-      const dirWord = shift.direction === "bullish" ? "bullish" : "bearish";
-      return {
-        type: "choch",
-        action: "WAIT",
-        message: `TradeVault AI: change of character — ${dirWord} break above ${fmt(pair, shift.level)}. Structure flipped. Wait for a pullback into a ${shift.direction === "bullish" ? "demand" : "supply"} zone before entering ${shift.direction === "bullish" ? "long" : "short"}.`,
-        priority: 84,
-        cooldownMs: 60_000,
-        timestamp: Date.now(),
-      };
+      const dirWord = sequence.direction === "bullish" ? "bullish" : "bearish";
+      // Only announce CHoCH structure event if no active trade (active-trade CHoCH is handled above as exit_warning)
+      if (!activeSetup) {
+        return {
+          type: "choch",
+          action: "WAIT",
+          message: `TradeVault AI: change of character — ${dirWord} break above ${fmt(pair, sequence.level)}. Structure flipped. Wait for a pullback into a ${sequence.direction === "bullish" ? "demand" : "supply"} zone before entering ${sequence.direction === "bullish" ? "long" : "short"}.`,
+          priority: 84,
+          cooldownMs: 60_000,
+          timestamp: Date.now(),
+        };
+      }
     }
 
-    if (shift.kind === "bos" && canSpeak(state, "bos", 60_000) && state.lastBosKey !== shift.key) {
-      state.lastBosKey = shift.key;
+    if (sequence.kind === "bos" && canSpeak(state, "bos", 60_000) && state.lastBosKey !== sequence.key) {
+      state.lastBosKey = sequence.key;
       markSpoken(state, "bos");
-      const dirWord = shift.direction === "bullish" ? "bullish" : "bearish";
+      const dirWord = sequence.direction === "bullish" ? "bullish" : "bearish";
       return {
         type: "bos",
         action: "HOLD",
-        message: `TradeVault AI: break of structure — ${dirWord} continuation above ${fmt(pair, shift.level)}. Trend is continuing ${dirWord}. Hold existing ${shift.direction === "bullish" ? "longs" : "shorts"} and look for the next retest entry.`,
+        message: `TradeVault AI: break of structure — ${dirWord} continuation above ${fmt(pair, sequence.level)}. Trend is continuing ${dirWord}. Hold existing ${sequence.direction === "bullish" ? "longs" : "shorts"} and look for the next retest entry.`,
         priority: 80,
         cooldownMs: 60_000,
         timestamp: Date.now(),
