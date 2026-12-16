@@ -25,6 +25,12 @@ import {
 import { PAIR_GROUPS, formatPrice, pipSize } from "@/lib/pairs";
 import { computeOverlays, type Overlays } from "@/lib/overlays";
 import type { Candle } from "@/lib/data/candles";
+import { useSpeechSynthesis } from "@/hooks/useSpeechSynthesis";
+import {
+  createVoiceState,
+  evaluateVoiceTriggers,
+  generateAnalysisNarration,
+} from "@/lib/voice/co-pilot";
 
 const TIMEFRAMES = ["5m", "15m", "1H", "4H", "1D"];
 
@@ -116,6 +122,9 @@ export function LiveChart({
   const overlaysRef = useRef<Overlays | null>(null);
   const activeSetupRef = useRef<ChartSetup[]>([]);
 
+  const voiceStateRef = useRef(createVoiceState());
+  const voiceEnabledRef = useRef(false);
+
   const onDataLoadedRef = useRef(onDataLoaded);
   onDataLoadedRef.current = onDataLoaded;
   const onPairChangeRef = useRef(onPairChange);
@@ -140,6 +149,14 @@ export function LiveChart({
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const [voiceEnabled, setVoiceEnabled] = useState(false);
+  const { supported: voiceSupported, speak: speakVoice, stop: stopVoice, speaking: voiceSpeaking } =
+    useSpeechSynthesis();
+
+  useEffect(() => {
+    voiceEnabledRef.current = voiceEnabled;
+  }, [voiceEnabled]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -820,9 +837,27 @@ export function LiveChart({
       lastTickAtRef.current = nowMs;
       setLastUpdate(new Date(nowMs));
       setCandleCount(candles.length);
+
+      // ---- VOICE CO-PILOT ----
+      if (voiceEnabledRef.current && voiceSupported) {
+        const setup = activeSetupRef.current[0] ?? null;
+        const event = evaluateVoiceTriggers({
+          price,
+          candles,
+          overlays: overlaysRef.current,
+          activeSetup: setup as any,
+          state: voiceStateRef.current,
+          feedFresh: true,
+          currentTime: nowMs,
+        });
+        if (event) {
+          speakVoice(event.message, { rate: 1.05 });
+        }
+      }
+
       return true;
     },
-    [selectedPair, timeframe, drawBoxes],
+    [selectedPair, timeframe, drawBoxes, voiceSupported, speakVoice],
   );
 
   useEffect(() => {
@@ -1004,6 +1039,14 @@ export function LiveChart({
         pair,
         timeframe: tf,
       });
+
+      if (voiceEnabledRef.current && voiceSupported) {
+        const narration = generateAnalysisNarration(
+          data.signal ? (data.signal as any) : null,
+          data.message ?? "",
+        );
+        speakVoice(narration.message, { rate: 1.05 });
+      }
     };
 
     try {
@@ -1046,6 +1089,10 @@ export function LiveChart({
           pair,
           timeframe: tf,
         });
+        if (voiceEnabledRef.current && voiceSupported) {
+          const narration = generateAnalysisNarration(null, data.message ?? "No valid setup.");
+          speakVoice(narration.message, { rate: 1.05 });
+        }
         return;
       }
       if (data.status !== "signal") {
@@ -1198,6 +1245,36 @@ export function LiveChart({
           {analyzing ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />}
           {analyzing ? "Analyzing S&D…" : "Analyze S&D Setup"}
         </button>
+
+        {voiceSupported && (
+          <button
+            onClick={() => {
+              setVoiceEnabled((v) => {
+                const next = !v;
+                if (next) {
+                  speakVoice("Voice co-pilot activated. I will narrate zone approaches, sweeps, and trade events.", { rate: 1.05 });
+                } else {
+                  stopVoice();
+                }
+                return next;
+              });
+            }}
+            className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold transition ${
+              voiceEnabled
+                ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                : "border-border text-foreground hover:bg-accent"
+            }`}
+            title={voiceEnabled ? "Voice co-pilot is ON — click to stop" : "Click to activate voice co-pilot"}
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                voiceEnabled ? (voiceSpeaking ? "bg-emerald-500 animate-pulse" : "bg-emerald-500") : "bg-muted-foreground"
+              }`}
+            />
+            {voiceEnabled ? (voiceSpeaking ? "Speaking…" : "Voice ON") : "Voice OFF"}
+          </button>
+        )}
+
         <button
           onClick={handleScreenshot}
           className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm font-semibold text-foreground transition hover:bg-accent"
