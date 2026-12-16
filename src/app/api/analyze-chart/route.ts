@@ -122,9 +122,16 @@ export async function POST(request: Request) {
     const h1Structure = h1Candles.length >= 20 ? detectMarketStructure(h1Candles) : { trend: "neutral" };
     const m15Structure = m15Candles.length >= 20 ? detectMarketStructure(m15Candles) : undefined;
 
+    // ---- OVERLAYS (VOLUME PROFILE + M5/M15 ZONES + FVG + OB + LIQUIDITY SWEEPS) ----
     const m5Overlays = computeOverlays(pair, m5Candles);
     const m15Overlays =
       m15Candles.length >= 20 ? computeOverlays(pair, m15Candles) : undefined;
+
+    const m5ZoneCount = (m5Overlays as any).sdZones?.length ?? 0;
+    const m15ZoneCount = (m15Overlays as any)?.sdZones?.length ?? 0;
+    const m5SupplyCount = (m5Overlays as any).sdZones?.filter((z: any) => z.type === "supply").length ?? 0;
+    const m5DemandCount = (m5Overlays as any).sdZones?.filter((z: any) => z.type === "demand").length ?? 0;
+    const vp = (m5Overlays as any).volumeProfile ?? null;
 
     const mtf: MTFContext = {
       d1Structure,
@@ -142,7 +149,8 @@ export async function POST(request: Request) {
     console.log(
       `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · ` +
         `D1=${d1Structure.trend} · H4=${h4Structure.trend} · H1=${h1Structure.trend} · M15=${m15Structure?.trend ?? "n/a"} · ` +
-        `M5 zones=${(m5Overlays as any).sdZones?.length ?? 0} · M15 zones=${(m15Overlays as any)?.sdZones?.length ?? 0} · tier=${userTier}`,
+        `M5 zones=${m5ZoneCount} (supply=${m5SupplyCount}, demand=${m5DemandCount}) · M15 zones=${m15ZoneCount} · ` +
+        `M5 POC=${vp?.poc ?? "n/a"} · tier=${userTier}`,
     );
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
@@ -225,6 +233,7 @@ export async function POST(request: Request) {
       }
     }
 
+    // ---- ORDER FLOW (candle-proxy delta/CVD/absorption) ----
     const orderFlow = computeOrderFlow(m5Candles, 20);
 
     const result = buildInstitutionalSignal({
@@ -299,7 +308,10 @@ export async function POST(request: Request) {
     const mapSignal = (s: any) => ({
       direction: s.direction,
       orderType: s.orderType,
-      orderTypeDescription: "Place Pending Limit Order",
+      orderTypeDescription:
+        s.orderType === "market"
+          ? "Place Market Order Immediately"
+          : "Place Pending Limit Order",
       signalLabel: s.signalLabel,
       entryPrice: s.entry,
       stopLossPrice: s.stopLoss,
