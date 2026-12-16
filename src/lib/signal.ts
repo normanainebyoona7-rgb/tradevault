@@ -659,8 +659,9 @@ function computeZoneEntrySL(params: {
   m15Atr: number;
   lastCandle: Candle;
   recentCandles: Candle[];
+  m15Swings: { kind: "high" | "low"; price: number; index: number }[];
 }): ZoneEntrySLResult {
-  const { direction, chosenZone, currentPrice, atr, m15Atr, recentCandles } = params;
+  const { direction, chosenZone, currentPrice, atr, m15Atr, recentCandles, m15Swings } = params;
   const zoneBottom = Math.min(chosenZone.bottom, chosenZone.top);
   const zoneTop = Math.max(chosenZone.bottom, chosenZone.top);
 
@@ -670,9 +671,31 @@ function computeZoneEntrySL(params: {
 
   const last3 = recentCandles.slice(-3);
 
+  // Find the most recent M15 swing BEFORE the zone formed (index < zone.index)
+  // Supply (short): most recent swing HIGH before the zone
+  // Demand (long): most recent swing LOW before the zone
+  const zoneIndex =
+    typeof chosenZone.index === "number" ? chosenZone.index : recentCandles.length - 1;
+
+  const swingsBeforeZone = (m15Swings ?? []).filter((s) => s.index < zoneIndex);
+
+  const priorSwingHigh = [...swingsBeforeZone]
+    .filter((s) => s.kind === "high")
+    .sort((a, b) => b.index - a.index)[0];
+  const priorSwingLow = [...swingsBeforeZone]
+    .filter((s) => s.kind === "low")
+    .sort((a, b) => b.index - a.index)[0];
+
   if (direction === "short") {
     const limitEntry = zoneBottom - entryBuffer;
-    const slPrice = zoneTop + slBuffer;
+
+    const useSwing = !!(priorSwingHigh && priorSwingHigh.price > zoneTop);
+    const swingAnchor = useSwing ? priorSwingHigh!.price : zoneTop;
+    const slPrice = swingAnchor + slBuffer;
+    const slBasis = useSwing ? "priorSwingHigh+0.5M15ATR" : "zoneTop+0.5M15ATR";
+    const slNote = useSwing
+      ? "above prior M15 swing high before supply + 0.5 M15 ATR buffer"
+      : "above supply zone top + 0.5 M15 ATR";
 
     const brokeBelowSoft =
       currentPrice < zoneBottom && currentPrice > zoneBottom - retestBuffer;
@@ -692,8 +715,8 @@ function computeZoneEntrySL(params: {
         entryNote: brokeBelowSoft
           ? "immediate SELL — price broke below supply within 0.5 ATR buffer (zone soft-fail)"
           : "immediate SELL — price wicked into supply and rejected (retest confirmed)",
-        slBasis: "zoneTop+0.5M15ATR",
-        slNote: "above supply zone top + 0.5 M15 ATR",
+        slBasis,
+        slNote,
       };
     }
 
@@ -703,13 +726,20 @@ function computeZoneEntrySL(params: {
       entryLevel: "limit-near-edge",
       immediate: false,
       entryNote: "SELL LIMIT below supply zone bottom + 0.1 ATR buffer",
-      slBasis: "zoneTop+0.5M15ATR",
-      slNote: "above supply zone top + 0.5 M15 ATR",
+      slBasis,
+      slNote,
     };
   }
 
   const limitEntry = zoneTop + entryBuffer;
-  const slPrice = zoneBottom - slBuffer;
+
+  const useSwing = !!(priorSwingLow && priorSwingLow.price < zoneBottom);
+  const swingAnchor = useSwing ? priorSwingLow!.price : zoneBottom;
+  const slPrice = swingAnchor - slBuffer;
+  const slBasis = useSwing ? "priorSwingLow-0.5M15ATR" : "zoneBottom-0.5M15ATR";
+  const slNote = useSwing
+    ? "below prior M15 swing low before demand − 0.5 M15 ATR buffer"
+    : "below demand zone bottom + 0.5 M15 ATR";
 
   const brokeAboveSoft =
     currentPrice > zoneTop && currentPrice < zoneTop + retestBuffer;
@@ -729,8 +759,8 @@ function computeZoneEntrySL(params: {
       entryNote: brokeAboveSoft
         ? "immediate BUY — price broke above demand within 0.5 ATR buffer (zone soft-fail)"
         : "immediate BUY — price wicked into demand and rejected (retest confirmed)",
-      slBasis: "zoneBottom-0.5M15ATR",
-      slNote: "below demand zone bottom + 0.5 M15 ATR",
+      slBasis,
+      slNote,
     };
   }
 
@@ -740,8 +770,8 @@ function computeZoneEntrySL(params: {
     entryLevel: "limit-near-edge",
     immediate: false,
     entryNote: "BUY LIMIT above demand zone top + 0.1 ATR buffer",
-    slBasis: "zoneBottom-0.5M15ATR",
-    slNote: "below demand zone bottom + 0.5 M15 ATR",
+    slBasis,
+    slNote,
   };
 }
 
@@ -1038,6 +1068,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     m15Atr,
     lastCandle,
     recentCandles: candles,
+    m15Swings,
   });
 
   const entry = zoneEntrySL.entry;
