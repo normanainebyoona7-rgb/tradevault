@@ -550,17 +550,14 @@ function resolveZone(params: {
 }): ZonePick {
   const { targetType, currentPrice, m5Zones, m15Zones, obs, fvgs, candles } = params;
 
-  // 1) M5 same-type zone
   const m5Match = (m5Zones ?? []).filter((z) => z.type === targetType);
   const m5Pick = pickClosestByTop(m5Match, currentPrice);
   if (m5Pick) return { zone: m5Pick, source: "5m", penalty: 0 };
 
-  // 2) M15 same-type zone
   const m15Match = (m15Zones ?? []).filter((z) => z.type === targetType);
   const m15Pick = pickClosestByTop(m15Match, currentPrice);
   if (m15Pick) return { zone: m15Pick, source: "15m", penalty: 5 };
 
-  // 3) Order block
   const obCandidates = (obs ?? []).filter((o: any) => {
     if (typeof o?.top !== "number" || typeof o?.bottom !== "number") return false;
     const top = Math.max(o.top, o.bottom);
@@ -596,7 +593,6 @@ function resolveZone(params: {
     };
   }
 
-  // 4) FVG
   const fvgCandidates = (fvgs ?? []).filter((f: any) => {
     if (typeof f?.top !== "number" || typeof f?.bottom !== "number") return false;
     const top = Math.max(f.top, f.bottom);
@@ -632,11 +628,9 @@ function resolveZone(params: {
     };
   }
 
-  // 5) Structure swing
   const sw = zoneFromStructure(candles, targetType);
   if (sw) return { zone: sw, source: "swing", penalty: 15 };
 
-  // 6) Synthetic (always works)
   return { zone: syntheticZone(candles, targetType), source: "synthetic", penalty: 25 };
 }
 
@@ -665,15 +659,13 @@ function computeZoneEntrySL(params: {
   const zoneBottom = Math.min(chosenZone.bottom, chosenZone.top);
   const zoneTop = Math.max(chosenZone.bottom, chosenZone.top);
 
-  const entryBuffer = atr * 0.1;
+  // Wider entry buffer so limit orders sit further from the zone edge and catch deeper retests
+  const entryBuffer = atr * 0.35;
   const slBuffer = m15Atr * 0.5;
   const retestBuffer = atr * 0.5;
 
   const last3 = recentCandles.slice(-3);
 
-  // Find the most recent M15 swing BEFORE the zone formed (index < zone.index)
-  // Supply (short): most recent swing HIGH before the zone
-  // Demand (long): most recent swing LOW before the zone
   const zoneIndex =
     typeof chosenZone.index === "number" ? chosenZone.index : recentCandles.length - 1;
 
@@ -725,7 +717,7 @@ function computeZoneEntrySL(params: {
       stopLoss: slPrice,
       entryLevel: "limit-near-edge",
       immediate: false,
-      entryNote: "SELL LIMIT below supply zone bottom + 0.1 ATR buffer",
+      entryNote: "SELL LIMIT below supply zone bottom + 0.35 ATR buffer (wider retest capture)",
       slBasis,
       slNote,
     };
@@ -769,7 +761,7 @@ function computeZoneEntrySL(params: {
     stopLoss: slPrice,
     entryLevel: "limit-near-edge",
     immediate: false,
-    entryNote: "BUY LIMIT above demand zone top + 0.1 ATR buffer",
+    entryNote: "BUY LIMIT above demand zone top + 0.35 ATR buffer (wider retest capture)",
     slBasis,
     slNote,
   };
@@ -848,7 +840,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const atr = calcATR(candles, 14);
   const lastCandle = candles[candles.length - 1];
 
-  // ---- LOCKED SETUP BYPASS ----
   if (input.lockedSetup) {
     const ls = input.lockedSetup;
     const zone: SupplyDemandZone = {
@@ -1012,7 +1003,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const vah = vp?.vah ?? null;
   const val = vp?.val ?? null;
 
-  // ---- ZONE RESOLUTION (NEVER NULL — FALLBACK CHAIN) ----
   const m5Zones = input.overlays?.sdZones ?? [];
   const m15Zones = (input.m15Overlays as any)?.sdZones ?? mtf?.m15Zones ?? [];
   const allObs = (input.overlays as any)?.orderBlocks ?? mtf?.orderBlocks ?? [];
@@ -1059,7 +1049,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       ? calcATR(input.m15Candles, 14)
       : atr;
 
-  // ---- ZONE-ANCHORED ENTRY + SL ----
   const zoneEntrySL = computeZoneEntrySL({
     direction,
     chosenZone,
@@ -1176,7 +1165,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const midEntry = entryLevel === "limit-near-edge";
 
-  // ---- PROFESSIONAL SEQUENCE CHECKS ----
   const dealingRangeM15 = getDealingRange(m15CandlesForSwings);
   const dealingRangeM5 = getDealingRange(candles);
   const dealing = dealingRangeM15 ?? dealingRangeM5;
