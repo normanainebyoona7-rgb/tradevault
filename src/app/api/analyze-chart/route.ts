@@ -161,78 +161,6 @@ export async function POST(request: Request) {
       time: m5Candles[m5Candles.length - 1].time,
     });
 
-    // ---- ACTIVE SETUP LOCK ----
-    type ActiveRec = NonNullable<typeof cfg.activeSetups>[number];
-    const activeForPair: ActiveRec | undefined = (cfg.activeSetups ?? []).find(
-      (s: any) => s.pair === pair && s.status === "active",
-    );
-
-    let lockedSetup: any = null;
-    let setupClosedReason: "tp1_hit" | "sl_hit" | "zone_invalidated" | "" = "";
-
-    if (activeForPair) {
-      const atrBuffer = (() => {
-        if (m5Candles.length < 15) return 0;
-        const sample = m5Candles.slice(-15);
-        let total = 0;
-        for (let i = 1; i < sample.length; i++) {
-          total += Math.max(
-            sample[i].high - sample[i].low,
-            Math.abs(sample[i].high - sample[i - 1].close),
-            Math.abs(sample[i].low - sample[i - 1].close),
-          );
-        }
-        return (total / 14) * 0.5;
-      })();
-
-      const dir = activeForPair.direction;
-      const tp1Hit =
-        dir === "long" ? currentPrice >= activeForPair.takeProfit1 : currentPrice <= activeForPair.takeProfit1;
-      const slHit =
-        dir === "long" ? currentPrice <= activeForPair.stopLoss : currentPrice >= activeForPair.stopLoss;
-      const zoneBroken =
-        dir === "long"
-          ? currentPrice < activeForPair.zoneBottom - atrBuffer
-          : currentPrice > activeForPair.zoneTop + atrBuffer;
-
-      if (tp1Hit) setupClosedReason = "tp1_hit";
-      else if (slHit) setupClosedReason = "sl_hit";
-      else if (zoneBroken) setupClosedReason = "zone_invalidated";
-
-      if (setupClosedReason) {
-        activeForPair.status = "closed";
-        activeForPair.closeReason = setupClosedReason;
-        activeForPair.closedAt = new Date();
-        await cfg.save();
-        console.log(
-          `[analyze-chart] ${pair} active setup CLOSED (${setupClosedReason}) · setupId=${activeForPair.setupId}`,
-        );
-      } else {
-        lockedSetup = {
-          setupId: activeForPair.setupId,
-          pair: activeForPair.pair,
-          direction: activeForPair.direction,
-          entry: activeForPair.entry,
-          stopLoss: activeForPair.stopLoss,
-          takeProfit1: activeForPair.takeProfit1,
-          takeProfit2: activeForPair.takeProfit2,
-          takeProfit3: activeForPair.takeProfit3,
-          takeProfit4: activeForPair.takeProfit4,
-          zoneTop: activeForPair.zoneTop,
-          zoneBottom: activeForPair.zoneBottom,
-          zoneType: activeForPair.zoneType,
-          createdAt: new Date(activeForPair.createdAt).getTime(),
-          originalNotes: activeForPair.originalNotes,
-          originalInstitutional: activeForPair.originalInstitutional,
-          originalConfidence: activeForPair.originalConfidence,
-          originalScore: activeForPair.originalScore,
-        };
-        console.log(
-          `[analyze-chart] ${pair} LOCKED to active setup ${activeForPair.setupId} (${activeForPair.direction})`,
-        );
-      }
-    }
-
     // ---- ORDER FLOW (candle-proxy delta/CVD/absorption) ----
     const orderFlow = computeOrderFlow(m5Candles, 20);
 
@@ -251,7 +179,7 @@ export async function POST(request: Request) {
       m15Overlays,
       m1Candles,
       sniperMode: cfg.sniperMode,
-      lockedSetup,
+      lockedSetup: null,
       orderFlow,
     });
 
@@ -266,44 +194,6 @@ export async function POST(request: Request) {
     }
 
     const primary = result.setup;
-
-    if (!lockedSetup && primary) {
-      try {
-        const newId = `sd-${Date.now()}`;
-        const newRec = {
-          pair,
-          setupId: newId,
-          direction: primary.direction,
-          entry: primary.entry,
-          stopLoss: primary.stopLoss,
-          takeProfit1: primary.takeProfit1,
-          takeProfit2: primary.takeProfit2,
-          takeProfit3: primary.takeProfit3,
-          takeProfit4: primary.takeProfit4,
-          zoneTop: primary.zone?.top ?? primary.entry,
-          zoneBottom: primary.zone?.bottom ?? primary.entry,
-          zoneType: (primary.zone?.type ?? (primary.direction === "long" ? "demand" : "supply")) as "demand" | "supply",
-          createdAt: new Date(),
-          status: "active" as const,
-          closeReason: "" as const,
-          closedAt: null,
-          originalNotes: primary.notes,
-          originalInstitutional: primary.institutional,
-          originalConfidence: primary.confidence,
-          originalScore: primary.score,
-        };
-        (cfg as any).activeSetups = [
-          ...((cfg.activeSetups ?? []).filter((s: any) => s.pair !== pair)),
-          newRec,
-        ];
-        await cfg.save();
-        console.log(
-          `[analyze-chart] ${pair} NEW active setup SAVED · id=${newId} · ${primary.direction} @ ${primary.entry}`,
-        );
-      } catch (e: any) {
-        console.warn(`[analyze-chart] failed to save active setup: ${e?.message ?? e}`);
-      }
-    }
 
     const mapSignal = (s: any) => ({
       direction: s.direction,
@@ -327,7 +217,7 @@ export async function POST(request: Request) {
       notes: s.notes,
       institutional: s.institutional,
       fibonacci: s.fibonacci,
-      setupId: lockedSetup?.setupId ?? `sd-${Date.now()}`,
+      setupId: `sd-${Date.now()}`,
       zone: s.zone,
     });
 
