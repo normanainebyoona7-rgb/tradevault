@@ -2,26 +2,50 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  createChart, ColorType, CrosshairMode, LineStyle,
-  type IChartApi, type IPriceLine, type ISeriesApi, type UTCTimestamp,
+  createChart,
+  ColorType,
+  CrosshairMode,
+  LineStyle,
+  type IChartApi,
+  type IPriceLine,
+  type ISeriesApi,
+  type UTCTimestamp,
 } from "lightweight-charts";
 import {
-  Activity, Camera, Loader2, Maximize2, Minimize2, ScanSearch,
-  TrendingDown, TrendingUp, Volume2, VolumeX, X,
+  Activity,
+  Camera,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  ScanSearch,
+  TrendingDown,
+  TrendingUp,
+  Volume2,
+  VolumeX,
+  X,
 } from "lucide-react";
 import { PAIR_GROUPS, formatPrice, pipSize } from "@/lib/pairs";
 import { computeOverlays, type Overlays } from "@/lib/overlays";
 import type { Candle } from "@/lib/data/candles";
 import { useSpeechSynthesis, type VoiceGender } from "@/hooks/useSpeechSynthesis";
 import {
-  createVoiceState, evaluateVoiceTriggers, generateAnalysisNarration,
+  createVoiceState,
+  evaluateVoiceTriggers,
+  generateAnalysisNarration,
 } from "@/lib/voice/co-pilot";
 
 const TIMEFRAMES = ["5m", "15m", "1H", "4H", "1D"];
+
 const TF_SECONDS: Record<string, number> = {
-  "1m": 60, "5m": 300, "15m": 900, "30m": 1800,
-  "1H": 3600, "4H": 14400, "1D": 86400,
+  "1m": 60,
+  "5m": 300,
+  "15m": 900,
+  "30m": 1800,
+  "1H": 3600,
+  "4H": 14400,
+  "1D": 86400,
 };
+
 const TICK_INTERVAL_MS = 4000;
 
 export type ViewerRole = "admin" | "vvip" | "vip" | "free";
@@ -72,8 +96,13 @@ function palette() {
 }
 
 export function LiveChart({
-  onPairChange, onTimeframeChange, initialPair, initialTimeframe,
-  onDataLoaded, online = true, onSaveSnapshot,
+  onPairChange,
+  onTimeframeChange,
+  initialPair,
+  initialTimeframe,
+  onDataLoaded,
+  online = true,
+  onSaveSnapshot,
 }: {
   onPairChange?: (pair: string) => void;
   onTimeframeChange?: (tf: string) => void;
@@ -132,8 +161,12 @@ export function LiveChart({
 
   const [voiceEnabled, setVoiceEnabled] = useState(false);
   const {
-    supported: voiceSupported, speak: speakVoice, stop: stopVoice,
-    speaking: voiceSpeaking, gender: voiceGender, setGender: setVoiceGender,
+    supported: voiceSupported,
+    speak: speakVoice,
+    stop: stopVoice,
+    speaking: voiceSpeaking,
+    gender: voiceGender,
+    setGender: setVoiceGender,
   } = useSpeechSynthesis("female");
 
   useEffect(() => {
@@ -160,13 +193,19 @@ export function LiveChart({
   }, [isFullscreen]);
 
   const feedFresh =
-    online && networkOnline && tickStatus === "live" &&
-    lastTickAt != null && Date.now() - lastTickAt.getTime() < 20_000;
+    online &&
+    networkOnline &&
+    tickStatus === "live" &&
+    lastTickAt != null &&
+    Date.now() - lastTickAt.getTime() < 20_000;
 
   useEffect(() => {
     setNetworkOnline(navigator.onLine);
     const handleOnline = () => setNetworkOnline(true);
-    const handleOffline = () => { setNetworkOnline(false); setTickStatus("offline"); };
+    const handleOffline = () => {
+      setNetworkOnline(false);
+      setTickStatus("offline");
+    };
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
     return () => {
@@ -177,7 +216,9 @@ export function LiveChart({
 
   const clearPriceLines = useCallback(() => {
     for (const entry of priceLinesRef.current) {
-      try { entry.series.removePriceLine(entry.line); } catch {}
+      try {
+        entry.series.removePriceLine(entry.line);
+      } catch {}
     }
     priceLinesRef.current = [];
   }, []);
@@ -185,7 +226,9 @@ export function LiveChart({
   const clearChartVisuals = useCallback(() => {
     const candleSeries = candleSeriesRef.current;
     clearPriceLines();
-    try { candleSeries?.setMarkers([]); } catch {}
+    try {
+      candleSeries?.setMarkers([]);
+    } catch {}
     if (overlayRef.current) overlayRef.current.innerHTML = "";
   }, [clearPriceLines]);
 
@@ -205,7 +248,9 @@ export function LiveChart({
     const theme = palette();
 
     const addBox = (
-      startTime: number, top: number, bottom: number,
+      startTime: number,
+      top: number,
+      bottom: number,
       opts: { fill: string; border: string; label: string; labelColor: string; dashed?: boolean },
     ) => {
       const xRaw = timeScale.timeToCoordinate(startTime as UTCTimestamp);
@@ -249,8 +294,14 @@ export function LiveChart({
     };
 
     const drawHorizontalLine = (
-      price: number | null | undefined, label: string, color: string,
-      dashed = true, width = 1, rightOffset = 6, leftPx = 0, widthPx = right,
+      price: number | null | undefined,
+      label: string,
+      color: string,
+      dashed = true,
+      width = 1,
+      rightOffset = 6,
+      leftPx = 0,
+      widthPx = right,
     ) => {
       if (price == null || !Number.isFinite(price)) return;
       const yRaw = series.priceToCoordinate(price);
@@ -270,7 +321,10 @@ export function LiveChart({
 
       if (label) {
         const tag = document.createElement("span");
-        tag.textContent = `${label} ${formatPrice(activeSetupRef.current[0]?.pair || selectedPair, price)}`;
+        tag.textContent = `${label} ${formatPrice(
+          activeSetupRef.current[0]?.pair || selectedPair,
+          price,
+        )}`;
         tag.style.position = "absolute";
         tag.style.right = `${rightOffset}px`;
         tag.style.top = `${y - 9}px`;
@@ -312,6 +366,7 @@ export function LiveChart({
         const maxVol = Math.max(...vp.bins.map((b) => b.volume), 1);
         const vpWidth = Math.min(120, Math.max(70, right * 0.14));
         const step = vp.bins.length > 1 ? vp.bins[1].price - vp.bins[0].price : 0;
+
         for (const bin of vp.bins) {
           const yTopRaw = series.priceToCoordinate(bin.price + step / 2);
           const yBottomRaw = series.priceToCoordinate(bin.price - step / 2);
@@ -328,10 +383,13 @@ export function LiveChart({
           bar.style.height = `${Math.max(1, Math.abs(yBottom - yTop) + 1)}px`;
           bar.style.background = isPoc
             ? "rgba(245,158,11,0.55)"
-            : inVA ? "rgba(14,165,233,0.28)" : "rgba(100,116,139,0.18)";
+            : inVA
+              ? "rgba(14,165,233,0.28)"
+              : "rgba(100,116,139,0.18)";
           bar.style.pointerEvents = "none";
           host.appendChild(bar);
         }
+
         drawHorizontalLine(vp.poc, "POC", "#f59e0b", true, 1);
         drawHorizontalLine(vp.vah, "VAH", "#0ea5e9", true, 1);
         drawHorizontalLine(vp.val, "VAL", "#0ea5e9", true, 1);
@@ -341,8 +399,14 @@ export function LiveChart({
       const recentHighs = swings.filter((s: any) => s.kind === "high").slice(-2);
       const recentLows = swings.filter((s: any) => s.kind === "low").slice(-2);
       for (const s of [...recentHighs, ...recentLows]) {
-        drawHorizontalLine(s.price, s.kind === "high" ? "R" : "S",
-          s.kind === "high" ? "#ef4444" : "#22c55e", true, 1, 64);
+        drawHorizontalLine(
+          s.price,
+          s.kind === "high" ? "R" : "S",
+          s.kind === "high" ? "#ef4444" : "#22c55e",
+          true,
+          1,
+          64,
+        );
       }
     }
 
@@ -350,6 +414,7 @@ export function LiveChart({
     if (swingsAll.length >= 2) {
       const highs = swingsAll.filter((s: any) => s.kind === "high").slice(-2);
       const lows = swingsAll.filter((s: any) => s.kind === "low").slice(-2);
+
       const drawTrend = (a: any, b: any, color: string) => {
         if (!a || !b) return;
         const ca = candles[Math.min(a.index, candles.length - 1)];
@@ -364,6 +429,7 @@ export function LiveChart({
         const x2 = x2Raw as unknown as number;
         const y1 = y1Raw as unknown as number;
         const y2 = y2Raw as unknown as number;
+
         const len = Math.hypot(x2 - x1, y2 - y1);
         const angle = Math.atan2(y2 - y1, x2 - x1);
         const line = document.createElement("div");
@@ -378,6 +444,7 @@ export function LiveChart({
         line.style.pointerEvents = "none";
         host.appendChild(line);
       };
+
       if (highs.length === 2) drawTrend(highs[0], highs[1], "#f97316");
       if (lows.length === 2) drawTrend(lows[0], lows[1], "#06b6d4");
     }
@@ -416,7 +483,12 @@ export function LiveChart({
         const boxRight = Math.min(right - 4, boxLeft + Math.max(180, right * 0.38));
         const boxWidth = Math.max(80, boxRight - boxLeft);
 
-        const drawPositionBox = (yA: number | null, yB: number | null, fill: string, border: string) => {
+        const drawPositionBox = (
+          yA: number | null,
+          yB: number | null,
+          fill: string,
+          border: string,
+        ) => {
           if (yA == null || yB == null) return;
           const top = Math.min(yA, yB);
           const height = Math.max(2, Math.abs(yB - yA));
@@ -437,6 +509,7 @@ export function LiveChart({
         const rewardBorder = isLong ? "rgba(13,148,136,0.9)" : "rgba(220,38,38,0.9)";
         const riskFill = isLong ? "rgba(239,68,68,0.28)" : "rgba(20,184,166,0.28)";
         const riskBorder = isLong ? "rgba(220,38,38,0.9)" : "rgba(13,148,136,0.9)";
+
         drawPositionBox(yEntry, yTP4, rewardFill, rewardBorder);
         drawPositionBox(yEntry, ySL, riskFill, riskBorder);
 
@@ -465,6 +538,7 @@ export function LiveChart({
           arrow.style.transform = `rotate(${angle}rad)`;
           arrow.style.pointerEvents = "none";
           host.appendChild(arrow);
+
           const tip = document.createElement("div");
           tip.textContent = "▼";
           tip.style.position = "absolute";
@@ -539,6 +613,7 @@ export function LiveChart({
   useEffect(() => {
     if (!containerRef.current) return;
     const theme = palette();
+
     const chart = createChart(containerRef.current, {
       layout: {
         background: { type: ColorType.Solid, color: theme.bg },
@@ -552,13 +627,21 @@ export function LiveChart({
       timeScale: { timeVisible: true, secondsVisible: false, borderColor: theme.border },
       rightPriceScale: { borderColor: theme.border },
     });
+
     const candleSeries = chart.addCandlestickSeries({
-      upColor: "#10b981", downColor: "#f43f5e",
-      borderUpColor: "#10b981", borderDownColor: "#f43f5e",
-      wickUpColor: "#10b981", wickDownColor: "#f43f5e",
-      priceLineVisible: true, priceLineColor: "#10b981", priceLineStyle: LineStyle.Dotted,
+      upColor: "#10b981",
+      downColor: "#f43f5e",
+      borderUpColor: "#10b981",
+      borderDownColor: "#f43f5e",
+      wickUpColor: "#10b981",
+      wickDownColor: "#f43f5e",
+      priceLineVisible: true,
+      priceLineColor: "#10b981",
+      priceLineStyle: LineStyle.Dotted,
     });
+
     chart.timeScale().subscribeVisibleLogicalRangeChange(() => drawBoxes());
+
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
 
@@ -596,7 +679,7 @@ export function LiveChart({
     };
   }, [drawBoxes]);
 
-  // ---- LOAD SAVED AI SIGNALS FROM HISTORY (no analyze click needed) ----
+  // ---- LOAD SAVED AI SIGNALS FROM HISTORY (always keeps at least 1 most recent) ----
   const loadHistorySignals = useCallback(async (pair: string, tf: string) => {
     try {
       const res = await fetch(
@@ -605,7 +688,31 @@ export function LiveChart({
       );
       const data = await res.json();
       if (!res.ok || !data.ok) return;
-      const historySignals = (data.signals ?? []).map((s: any) => ({
+
+      const all: any[] = data.signals ?? [];
+      if (all.length === 0) return;
+
+      // Sort newest first
+      const sorted = [...all].sort((a, b) => {
+        const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+        const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+        return tb - ta;
+      });
+
+      // Recency window: 3h OR 10 candles of the current TF — whichever is tighter
+      const tfSeconds = TF_SECONDS[tf] ?? 300;
+      const tfWindowMs = tfSeconds * 10 * 1000;
+      const maxAgeMs = Math.min(3 * 60 * 60 * 1000, tfWindowMs);
+      const cutoff = Date.now() - maxAgeMs;
+
+      // Keep: every signal within the window, PLUS always the single most recent one
+      const filtered = sorted.filter((s, idx) => {
+        if (idx === 0) return true; // always keep the newest
+        const created = s.createdAt ? new Date(s.createdAt).getTime() : 0;
+        return Number.isFinite(created) && created >= cutoff;
+      });
+
+      const historySignals = filtered.map((s: any) => ({
         pair: s.pair,
         direction: s.direction,
         zone: s.zone,
@@ -624,12 +731,10 @@ export function LiveChart({
         confidenceScore: s.score,
         fromHistory: true,
       }));
+
       if (historySignals.length > 0) {
-        // Merge with any existing setups, dedupe by entry+direction
         const existing = activeSetupRef.current;
-        const seen = new Set(
-          existing.map((e) => `${e.direction}-${e.entryPrice}`),
-        );
+        const seen = new Set(existing.map((e) => `${e.direction}-${e.entryPrice}`));
         const merged = [...existing];
         for (const s of historySignals) {
           const k = `${s.direction}-${s.entryPrice}`;
@@ -648,9 +753,11 @@ export function LiveChart({
 
   useEffect(() => {
     let cancelled = false;
+
     const load = async (fit: boolean) => {
       const series = candleSeriesRef.current;
       if (!series) return;
+
       if (fit) {
         analysisControllerRef.current?.abort();
         analysisControllerRef.current = null;
@@ -673,6 +780,7 @@ export function LiveChart({
         setLastPrice(null);
         setPrevClose(null);
       }
+
       try {
         const res = await fetch(
           `/api/test-candles?pair=${encodeURIComponent(selectedPair)}&tf=${timeframe}&overlays=1`,
@@ -681,6 +789,7 @@ export function LiveChart({
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
         if (cancelled) return;
+
         const candles: Candle[] = json.candles ?? [];
         if (candles.length === 0) {
           if (fit) {
@@ -691,15 +800,22 @@ export function LiveChart({
           return;
         }
         const ov: Overlays = json.overlays ?? computeOverlays(selectedPair, candles);
+
         candlesReadyRef.current = false;
         clearChartVisuals();
         candlesRef.current = candles;
         overlaysRef.current = ov;
 
-        series.setData(candles.map((c) => ({
-          time: c.time as UTCTimestamp,
-          open: c.open, high: c.high, low: c.low, close: c.close,
-        })));
+        series.setData(
+          candles.map((c) => ({
+            time: c.time as UTCTimestamp,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+          })),
+        );
+
         if (fit) chartRef.current?.timeScale().fitContent();
 
         requestAnimationFrame(() => {
@@ -715,7 +831,6 @@ export function LiveChart({
             setLoading(false);
             onDataLoadedRef.current?.({ pair: selectedPair, timeframe, candleCount: candles.length });
 
-            // Auto-load saved AI signals from history — only once per pair/tf combo
             const histKey = `${selectedPair}|${timeframe}`;
             if (historyLoadedKeyRef.current !== histKey) {
               historyLoadedKeyRef.current = histKey;
@@ -733,6 +848,7 @@ export function LiveChart({
         }
       }
     };
+
     load(true);
     const reload = setInterval(() => load(false), 120000);
     return () => {
@@ -761,7 +877,9 @@ export function LiveChart({
         const returnedSignals =
           Array.isArray(data.signals) && data.signals.length > 0
             ? data.signals
-            : data.signal ? [data.signal] : [];
+            : data.signal
+              ? [data.signal]
+              : [];
 
         activeSetupRef.current = returnedSignals
           .filter((signal: any) => Number.isFinite(signal?.entryPrice))
@@ -775,7 +893,6 @@ export function LiveChart({
           });
 
         drawBoxes();
-        // Only show the analysis card for manual clicks; silent auto-analysis draws only
         if (!silent) {
           setAnalysis({
             status: data.status,
@@ -805,11 +922,21 @@ export function LiveChart({
           body: JSON.stringify({ pair, timeframe: tf, autoSave: silent }),
         });
         const text = await res.text();
-        const data = text ? (() => { try { return JSON.parse(text); } catch { return null; } })() : null;
+        const data = text
+          ? (() => {
+              try {
+                return JSON.parse(text);
+              } catch {
+                return null;
+              }
+            })()
+          : null;
         if (sequence !== analysisSequenceRef.current) return;
 
         if (!res.ok) {
-          if (!silent) setAnalyzeError(data?.message || data?.error || `Analysis failed (HTTP ${res.status}).`);
+          if (!silent) {
+            setAnalyzeError(data?.message || data?.error || `Analysis failed (HTTP ${res.status}).`);
+          }
           return;
         }
         if (!data) {
@@ -822,8 +949,13 @@ export function LiveChart({
             activeSetupRef.current = [];
             drawBoxes();
             setAnalysis({
-              status: "neutral", message: data.message, analysis: data.analysis,
-              signal: null, signals: [], pair, timeframe: tf,
+              status: "neutral",
+              message: data.message,
+              analysis: data.analysis,
+              signal: null,
+              signals: [],
+              pair,
+              timeframe: tf,
             });
           }
           if (voiceEnabledRef.current && voiceSupported && !silent) {
@@ -858,7 +990,7 @@ export function LiveChart({
   );
 
   const handleAnalyze = useCallback(() => {
-    runAnalyze(false); // manual click — no autoSave
+    runAnalyze(false);
   }, [runAnalyze]);
 
   const applyTick = useCallback(
@@ -866,24 +998,36 @@ export function LiveChart({
       const series = candleSeriesRef.current;
       const candles = candlesRef.current;
       if (!series || candles.length === 0 || !Number.isFinite(price) || price <= 0) return false;
+
       const last = candles[candles.length - 1];
       if (last.close > 0 && Math.abs(price - last.close) / last.close > 0.02) {
-        setTickStatus("stale"); return false;
+        setTickStatus("stale");
+        return false;
       }
       const bucket = TF_SECONDS[timeframe] ?? 3600;
       const now = Math.floor(Date.now() / 1000);
       const barTime = Math.floor(now / bucket) * bucket;
       const lastBucket = Math.floor(last.time / bucket) * bucket;
-      if (lastBucket > barTime) { setTickStatus("stale"); return false; }
-      if (now - last.time >= bucket * 3) { setTickStatus("stale"); return false; }
+      if (lastBucket > barTime) {
+        setTickStatus("stale");
+        return false;
+      }
+      if (now - last.time >= bucket * 3) {
+        setTickStatus("stale");
+        return false;
+      }
 
       const startedNewBar = barTime > lastBucket;
       let bar: Candle;
       if (startedNewBar) {
         bar = {
-          time: barTime, open: last.close,
-          high: Math.max(price, last.close), low: Math.min(price, last.close),
-          close: price, volume: 0, is_green: price >= last.close,
+          time: barTime,
+          open: last.close,
+          high: Math.max(price, last.close),
+          low: Math.min(price, last.close),
+          close: price,
+          volume: 0,
+          is_green: price >= last.close,
         };
         candles.push(bar);
         if (candles.length > 400) candles.shift();
@@ -894,12 +1038,19 @@ export function LiveChart({
         last.is_green = last.close >= last.open;
         bar = last;
       }
+
       try {
         series.update({
           time: bar.time as UTCTimestamp,
-          open: bar.open, high: bar.high, low: bar.low, close: bar.close,
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
         });
-      } catch { setTickStatus("stale"); return false; }
+      } catch {
+        setTickStatus("stale");
+        return false;
+      }
 
       const nowMs = Date.now();
       if (startedNewBar || nowMs - lastOverlayAtRef.current >= 1000) {
@@ -921,20 +1072,25 @@ export function LiveChart({
       if (voiceEnabledRef.current && voiceSupported) {
         const setup = activeSetupRef.current[0] ?? null;
         const event = evaluateVoiceTriggers({
-          pair: selectedPair, price, candles,
+          pair: selectedPair,
+          price,
+          candles,
           overlays: overlaysRef.current,
           activeSetup: setup as any,
           state: voiceStateRef.current,
           feedFresh: true,
           currentTime: nowMs,
         });
-        if (event) speakVoice(event.message, { rate: 1.05 });
+        if (event) {
+          speakVoice(event.message, { rate: 1.05 });
+        }
       }
 
-      // ---- AUTO-ANALYZE on every new candle close (draws IMMEDIATE on chart + saves via autoSave) ----
-      if (startedNewBar) {
+      // Auto-analyze on close only when voice AI is ON.
+      // With voice OFF, chart stays clean — user clicks Analyze manually.
+      if (startedNewBar && autoAnalyzeOnCloseRef.current) {
         setTimeout(() => {
-          runAnalyze(true); // silent = true → autoSave to AutoSignal, no card open, no spinner
+          runAnalyze(true);
         }, 1500);
       }
 
@@ -948,13 +1104,17 @@ export function LiveChart({
     let inFlight = false;
     const poll = async () => {
       if (stopped || inFlight || document.hidden) return;
-      if (!online || !navigator.onLine) { setTickStatus("offline"); return; }
+      if (!online || !navigator.onLine) {
+        setTickStatus("offline");
+        return;
+      }
       inFlight = true;
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 7000);
       try {
         const res = await fetch(`/api/tick?pair=${encodeURIComponent(selectedPair)}`, {
-          cache: "no-store", signal: controller.signal,
+          cache: "no-store",
+          signal: controller.signal,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
@@ -963,20 +1123,30 @@ export function LiveChart({
         const fetchedAge = Date.now() - Number(json.fetchedAt);
         const sourceAge = json.time != null ? Date.now() - Number(json.time) * 1000 : 0;
         const maxSourceAge = json.source === "yahoo" ? 120_000 : 15_000;
-        if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(fetchedAge) ||
-            fetchedAge > 12_000 || sourceAge > maxSourceAge) {
-          setTickStatus("stale"); return;
+        if (
+          !Number.isFinite(price) ||
+          price <= 0 ||
+          !Number.isFinite(fetchedAge) ||
+          fetchedAge > 12_000 ||
+          sourceAge > maxSourceAge
+        ) {
+          setTickStatus("stale");
+          return;
         }
         applyTick(price, json.source ?? "—");
       } catch {
         if (!stopped) setTickStatus("stale");
       } finally {
-        clearTimeout(timeout); inFlight = false;
+        clearTimeout(timeout);
+        inFlight = false;
       }
     };
     poll();
     const interval = setInterval(poll, TICK_INTERVAL_MS);
-    return () => { stopped = true; clearInterval(interval); };
+    return () => {
+      stopped = true;
+      clearInterval(interval);
+    };
   }, [selectedPair, applyTick, online]);
 
   const captureCanvas = useCallback((): HTMLCanvasElement | null => {
@@ -991,6 +1161,7 @@ export function LiveChart({
     ctx.fillStyle = palette().bg;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(main, 0, 0);
+
     const overlayHost = overlayRef.current;
     if (overlayHost) {
       const hostRect = overlayHost.getBoundingClientRect();
@@ -1017,7 +1188,11 @@ export function LiveChart({
             if (style.borderTopStyle && style.borderTopStyle !== "none") {
               ctx.strokeStyle = style.borderTopColor || style.color || "#fff";
               ctx.lineWidth = bw;
-              ctx.setLineDash(style.borderTopStyle === "dashed" ? [4 * scaleX, 4 * scaleX] : []);
+              ctx.setLineDash(
+                style.borderTopStyle === "dashed"
+                  ? [4 * scaleX, 4 * scaleX]
+                  : []
+              );
               ctx.strokeRect(x, y, width, height);
               ctx.setLineDash([]);
             }
@@ -1041,10 +1216,16 @@ export function LiveChart({
     setActionError(null);
     try {
       const canvas = captureCanvas();
-      if (!canvas) { setActionError("Could not capture the chart. Please try again."); return; }
+      if (!canvas) {
+        setActionError("Could not capture the chart. Please try again.");
+        return;
+      }
       const filename = `${selectedPair.replace("/", "")}-${timeframe}-${Date.now()}.png`;
       const dataUrl = canvas.toDataURL("image/png");
-      if (onSaveSnapshot) { await onSaveSnapshot(dataUrl, filename); return; }
+      if (onSaveSnapshot) {
+        await onSaveSnapshot(dataUrl, filename);
+        return;
+      }
       const link = document.createElement("a");
       link.download = filename;
       link.href = dataUrl;
@@ -1065,9 +1246,11 @@ export function LiveChart({
   const isShort = s?.direction === "short";
 
   return (
-    <div className={`overflow-hidden bg-card shadow-card ${
-      isFullscreen ? "fixed inset-0 z-50 flex flex-col rounded-none border-0" : "rounded-2xl border border-border"
-    }`}>
+    <div
+      className={`overflow-hidden bg-card shadow-card ${
+        isFullscreen ? "fixed inset-0 z-50 flex flex-col rounded-none border-0" : "rounded-2xl border border-border"
+      }`}
+    >
       <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface/60 px-3 py-3">
         <select
           value={selectedPair}
@@ -1080,7 +1263,9 @@ export function LiveChart({
         >
           {PAIR_GROUPS.map((group) => (
             <optgroup key={group.label} label={group.label}>
-              {group.pairs.map((p) => (<option key={p} value={p}>{p}</option>))}
+              {group.pairs.map((p) => (
+                <option key={p} value={p}>{p}</option>
+              ))}
             </optgroup>
           ))}
         </select>
@@ -1095,10 +1280,13 @@ export function LiveChart({
                 historyLoadedKeyRef.current = "";
               }}
               className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                timeframe === tf ? "bg-primary text-primary-foreground shadow-glow"
+                timeframe === tf
+                  ? "bg-primary text-primary-foreground shadow-glow"
                   : "bg-muted text-muted-foreground hover:text-foreground"
               }`}
-            >{tf}</button>
+            >
+              {tf}
+            </button>
           ))}
         </div>
 
@@ -1112,26 +1300,33 @@ export function LiveChart({
 
         <div className="ml-auto flex items-center gap-3">
           <div className="flex items-center gap-1.5">
-            <span className={`h-2 w-2 rounded-full ${
-              error ? "bg-destructive" : feedFresh ? "bg-emerald-500" : "bg-warning"
-            }`} />
+            <span
+              className={`h-2 w-2 rounded-full ${
+                error ? "bg-destructive" : feedFresh ? "bg-emerald-500" : "bg-warning"
+              }`}
+            />
             <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
               {error ? "Offline" : `${feedLabel}${feedFresh ? ` · ${tickSource}` : ""}`}
             </span>
           </div>
           <div className="text-right">
-            <div className={`text-sm font-bold tabular-nums ${
-              change == null ? "text-foreground"
-                : change >= 0 ? "text-emerald-600 dark:text-emerald-400"
-                : "text-rose-600 dark:text-rose-400"
-            }`}>
+            <div
+              className={`text-sm font-bold tabular-nums ${
+                change == null
+                  ? "text-foreground"
+                  : change >= 0
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-rose-600 dark:text-rose-400"
+              }`}
+            >
               {lastPrice != null ? formatPrice(selectedPair, lastPrice) : "—"}
             </div>
             <div className="flex items-center justify-end gap-1 text-[11px] text-muted-foreground">
               {change != null && (change >= 0 ? <TrendingUp className="h-3 w-3" /> : <TrendingDown className="h-3 w-3" />)}
               {changePct != null && (
                 <span className="tabular-nums">
-                  {changePct >= 0 ? "+" : ""}{changePct.toFixed(3)}%
+                  {changePct >= 0 ? "+" : ""}
+                  {changePct.toFixed(3)}%
                 </span>
               )}
             </div>
@@ -1140,7 +1335,10 @@ export function LiveChart({
       </div>
 
       <div className={`relative flex-1 ${isFullscreen ? "min-h-0" : ""}`}>
-        <div ref={containerRef} className={`relative w-full ${isFullscreen ? "h-full" : "h-[380px] md:h-[480px]"}`} />
+        <div
+          ref={containerRef}
+          className={`relative w-full ${isFullscreen ? "h-full" : "h-[380px] md:h-[480px]"}`}
+        />
         <div ref={overlayRef} className="pointer-events-none absolute inset-0 z-10 overflow-hidden" />
         {loading && !error && (
           <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-card text-sm font-medium text-muted-foreground backdrop-blur-sm">
@@ -1155,9 +1353,11 @@ export function LiveChart({
         )}
       </div>
 
-      <div className={`flex flex-wrap items-center gap-2 border-t border-border bg-surface/60 px-3 py-3 ${
-        isFullscreen ? "shrink-0" : ""
-      }`}>
+      <div
+        className={`flex flex-wrap items-center gap-2 border-t border-border bg-surface/60 px-3 py-3 ${
+          isFullscreen ? "shrink-0" : ""
+        }`}
+      >
         <button
           onClick={handleAnalyze}
           disabled={!feedFresh || analyzing || loading || !!error || candleCount === 0}
@@ -1185,15 +1385,21 @@ export function LiveChart({
                 });
               }}
               className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold transition ${
-                voiceEnabled ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                voiceEnabled
+                  ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
                   : "border-border text-foreground hover:bg-accent"
               }`}
             >
               {voiceEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
-              <span className={`h-2 w-2 rounded-full ${
-                voiceEnabled ? (voiceSpeaking ? "bg-emerald-500 animate-pulse" : "bg-emerald-500")
-                  : "bg-muted-foreground"
-              }`} />
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  voiceEnabled
+                    ? voiceSpeaking
+                      ? "bg-emerald-500 animate-pulse"
+                      : "bg-emerald-500"
+                    : "bg-muted-foreground"
+                }`}
+              />
               {voiceEnabled ? (voiceSpeaking ? "Speaking…" : "AI ON") : "AI OFF"}
             </button>
 
@@ -1202,17 +1408,23 @@ export function LiveChart({
                 <button
                   onClick={() => setVoiceGender("female")}
                   className={`px-2.5 py-1.5 text-xs font-semibold transition ${
-                    voiceGender === "female" ? "bg-primary text-primary-foreground"
+                    voiceGender === "female"
+                      ? "bg-primary text-primary-foreground"
                       : "bg-background text-foreground hover:bg-accent"
                   }`}
-                >♀ Female</button>
+                >
+                  ♀ Female
+                </button>
                 <button
                   onClick={() => setVoiceGender("male")}
                   className={`px-2.5 py-1.5 text-xs font-semibold transition ${
-                    voiceGender === "male" ? "bg-primary text-primary-foreground"
+                    voiceGender === "male"
+                      ? "bg-primary text-primary-foreground"
                       : "bg-background text-foreground hover:bg-accent"
                   }`}
-                >♂ Male</button>
+                >
+                  ♂ Male
+                </button>
               </div>
             )}
           </>
@@ -1234,35 +1446,53 @@ export function LiveChart({
       </div>
 
       {actionError && (
-        <div className="border-t border-destructive/30 bg-destructive/5 px-4 py-2 text-xs font-medium text-destructive">{actionError}</div>
+        <div className="border-t border-destructive/30 bg-destructive/5 px-4 py-2 text-xs font-medium text-destructive">
+          {actionError}
+        </div>
       )}
 
       {analyzeError && !isFullscreen && (
-        <div className="border-t border-destructive/30 bg-destructive/5 px-4 py-3 text-sm font-medium text-destructive">{analyzeError}</div>
+        <div className="border-t border-destructive/30 bg-destructive/5 px-4 py-3 text-sm font-medium text-destructive">
+          {analyzeError}
+        </div>
       )}
 
       {analysis && !isFullscreen && (
         <div className="border-t border-border bg-background px-4 py-4 max-h-[500px] overflow-y-auto">
           <div className="mb-3 flex items-start justify-between gap-2">
             <div>
-              <h3 className="text-sm font-bold text-foreground">{analysis.pair} · {analysis.timeframe}</h3>
+              <h3 className="text-sm font-bold text-foreground">
+                {analysis.pair} · {analysis.timeframe}
+              </h3>
               <p className="text-xs text-muted-foreground">
-                {signals.length > 1 ? `${signals.length} trades`
+                {signals.length > 1
+                  ? `${signals.length} trades`
                   : s?.signalLabel || analysis.message || "No setup"}
               </p>
             </div>
-            <div className={`rounded-full px-3 py-1 text-xs font-bold ${
-              isLong ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                : isShort ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
-                : "bg-muted text-muted-foreground"
-            }`}>
-              {signals.length > 1 ? `${signals.length} TRADES`
+            <div
+              className={`rounded-full px-3 py-1 text-xs font-bold ${
+                isLong
+                  ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                  : isShort
+                    ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                    : "bg-muted text-muted-foreground"
+              }`}
+            >
+              {signals.length > 1
+                ? `${signals.length} TRADES`
                 : s?.signalLabel || (analysis.status === "neutral" ? "NO TRADE" : "SIGNAL")}
             </div>
             <button
-              onClick={() => { activeSetupRef.current = []; setAnalysis(null); drawBoxes(); }}
+              onClick={() => {
+                activeSetupRef.current = [];
+                setAnalysis(null);
+                drawBoxes();
+              }}
               className="rounded-md p-1 text-muted-foreground hover:bg-muted"
-            ><X className="h-4 w-4" /></button>
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
 
           {analysis.status === "neutral" && (
@@ -1275,47 +1505,73 @@ export function LiveChart({
             </div>
           )}
 
-          {analysis.status === "signal" && signals.map((signal) => {
-            const rows: Array<{ label: string; value: any; tone: string; suffix?: string }> = [
-              { label: "Entry", value: signal.entryPrice, tone: "text-foreground" },
-              { label: "Stop loss", value: signal.stopLossPrice, tone: "text-rose-600 dark:text-rose-400" },
-              ...(signal.takeProfit1Price != null ? [{ label: "TP1 · Fib 1.272", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" }] : []),
-              ...(signal.takeProfit2Price != null ? [{ label: "TP2 · Fib 1.618", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }] : []),
-              ...(signal.takeProfit3Price != null ? [{ label: "TP3 · Fib 2.0", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }] : []),
-              ...(signal.takeProfit4Price != null ? [{ label: "TP4 · Fib 2.618", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" }] : []),
-              { label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" },
-            ];
-            return (
-              <div key={signal.setupId || `${signal.signalLabel}-${signal.entryPrice}`} className="mb-3 rounded-xl border border-border bg-card p-3">
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <span className={`text-sm font-extrabold ${
-                    signal.direction === "long" ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"
-                  }`}>{signal.signalLabel}</span>
-                </div>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                  {rows.map((item) => (
-                    <div key={item.label} className={`rounded-lg border bg-background px-3 py-2 ${
-                      item.label.startsWith("TP4") ? "border-sky-500/40" : "border-border"
-                    }`}>
-                      <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{item.label}</div>
-                      <div className={`text-sm font-bold tabular-nums ${item.tone}`}>
-                        {item.suffix ? `${item.value ?? 0}${item.suffix}`
-                          : typeof item.value === "string" ? item.value
-                          : formatPrice(analysis.pair, Number(item.value))}
+          {analysis.status === "signal" &&
+            signals.map((signal) => {
+              const rows: Array<{ label: string; value: any; tone: string; suffix?: string }> = [
+                { label: "Entry", value: signal.entryPrice, tone: "text-foreground" },
+                { label: "Stop loss", value: signal.stopLossPrice, tone: "text-rose-600 dark:text-rose-400" },
+                ...(signal.takeProfit1Price != null
+                  ? [{ label: "TP1 · Fib 1.272", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  : []),
+                ...(signal.takeProfit2Price != null
+                  ? [{ label: "TP2 · Fib 1.618", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  : []),
+                ...(signal.takeProfit3Price != null
+                  ? [{ label: "TP3 · Fib 2.0", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  : []),
+                ...(signal.takeProfit4Price != null
+                  ? [{ label: "TP4 · Fib 2.618", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" }]
+                  : []),
+                { label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" },
+              ];
+
+              return (
+                <div
+                  key={signal.setupId || `${signal.signalLabel}-${signal.entryPrice}`}
+                  className="mb-3 rounded-xl border border-border bg-card p-3"
+                >
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span
+                      className={`text-sm font-extrabold ${
+                        signal.direction === "long"
+                          ? "text-emerald-600 dark:text-emerald-400"
+                          : "text-rose-600 dark:text-rose-400"
+                      }`}
+                    >
+                      {signal.signalLabel}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {rows.map((item) => (
+                      <div
+                        key={item.label}
+                        className={`rounded-lg border bg-background px-3 py-2 ${
+                          item.label.startsWith("TP4") ? "border-sky-500/40" : "border-border"
+                        }`}
+                      >
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                          {item.label}
+                        </div>
+                        <div className={`text-sm font-bold tabular-nums ${item.tone}`}>
+                          {item.suffix
+                            ? `${item.value ?? 0}${item.suffix}`
+                            : typeof item.value === "string"
+                              ? item.value
+                              : formatPrice(analysis.pair, Number(item.value))}
+                        </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
-                {signal.notes && signal.notes.length > 0 && (
-                  <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
-                    {signal.notes.map((note: string, i: number) => (
-                      <li key={i} className="truncate" title={note}>· {note}</li>
                     ))}
-                  </ul>
-                )}
-              </div>
-            );
-          })}
+                  </div>
+                  {signal.notes && signal.notes.length > 0 && (
+                    <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
+                      {signal.notes.map((note: string, i: number) => (
+                        <li key={i} className="truncate" title={note}>· {note}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              );
+            })}
         </div>
       )}
     </div>
