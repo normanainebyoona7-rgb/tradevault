@@ -137,7 +137,7 @@ export async function POST(request: Request) {
       d1Structure,
       h4Structure,
       h1Structure,
-      h1Zones: (m5Overlays as any).sdZones ?? [],
+      h1Zones: [], // not used — M5 copy removed
       m15Structure,
       m15Zones: (m15Overlays as any)?.sdZones ?? [],
       fvgs: (m5Overlays as any).fvgs ?? [],

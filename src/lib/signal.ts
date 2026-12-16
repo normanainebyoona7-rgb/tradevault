@@ -299,6 +299,347 @@ function directionFromUsdStrength(pair: string, bias: UsdStrength["bias"]): Sign
   return role === "quote" ? "long" : "short";
 }
 
+// ---- DISCOUNT / PREMIUM (dealing range) ----
+function getDealingRange(candles: Candle[]): {
+  high: number;
+  low: number;
+  mid: number;
+  range: number;
+} | null {
+  if (!candles || candles.length < 10) return null;
+  const sample = candles.slice(-80);
+  let high = -Infinity;
+  let low = Infinity;
+  for (const c of sample) {
+    if (c.high > high) high = c.high;
+    if (c.low < low) low = c.low;
+  }
+  if (!Number.isFinite(high) || !Number.isFinite(low) || high <= low) return null;
+  return { high, low, mid: (high + low) / 2, range: high - low };
+}
+
+// ---- SWEEP → DISPLACEMENT → RECLAIM SEQUENCE ----
+interface SequenceResult {
+  ok: boolean;
+  sweepIndex: number | null;
+  sweepPrice: number | null;
+  displacementBars: number;
+  displacementAtr: number;
+  reclaimed: boolean;
+  reason: string;
+}
+
+function detectSweepSequence(params: {
+  candles: Candle[];
+  direction: SignalDirection;
+  atr: number;
+  lookback?: number;
+}): SequenceResult {
+  const { candles, direction, atr } = params;
+  const lookback = params.lookback ?? 30;
+  const fail = (reason: string): SequenceResult => ({
+    ok: false,
+    sweepIndex: null,
+    sweepPrice: null,
+    displacementBars: 0,
+    displacementAtr: 0,
+    reclaimed: false,
+    reason,
+  });
+
+  if (!candles || candles.length < 12) return fail("not enough candles");
+  if (!Number.isFinite(atr) || atr <= 0) return fail("atr invalid");
+
+  const start = Math.max(5, candles.length - lookback);
+  const isLong = direction === "long";
+
+  let sweepIndex = -1;
+  let sweepPrice = NaN;
+
+  for (let i = start; i < candles.length - 1; i++) {
+    const c = candles[i];
+    const swingWindow = candles.slice(Math.max(0, i - 8), i);
+    if (swingWindow.length < 3) continue;
+
+    const priorHigh = Math.max(...swingWindow.map((x) => x.high));
+    const priorLow = Math.min(...swingWindow.map((x) => x.low));
+
+    if (!isLong) {
+      const wickedAbove = c.high > priorHigh;
+      const closedBack = c.close < priorHigh;
+      if (wickedAbove && closedBack) {
+        sweepIndex = i;
+        sweepPrice = priorHigh;
+      }
+    } else {
+      const wickedBelow = c.low < priorLow;
+      const closedBack = c.close > priorLow;
+      if (wickedBelow && closedBack) {
+        sweepIndex = i;
+        sweepPrice = priorLow;
+      }
+    }
+  }
+
+  if (sweepIndex < 0 || !Number.isFinite(sweepPrice)) {
+    return fail("no recent liquidity sweep");
+  }
+
+  const after = candles.slice(sweepIndex + 1, Math.min(candles.length, sweepIndex + 4));
+  if (after.length === 0) return fail("no displacement bars after sweep");
+
+  const sweepCandle = candles[sweepIndex];
+  const lastAfter = after[after.length - 1];
+
+  let displacement = 0;
+  if (!isLong) {
+    displacement = sweepCandle.high - Math.min(...after.map((c) => c.low));
+  } else {
+    displacement = Math.max(...after.map((c) => c.high)) - sweepCandle.low;
+  }
+  const displacementAtr = displacement / atr;
+  const hasDisplacement = displacementAtr >= 0.8;
+
+  const lastClose = lastAfter.close;
+  const reclaimed = isLong ? lastClose > sweepPrice : lastClose < sweepPrice;
+
+  if (!hasDisplacement) {
+    return {
+      ok: false,
+      sweepIndex,
+      sweepPrice,
+      displacementBars: after.length,
+      displacementAtr,
+      reclaimed,
+      reason: `sweep found but displacement only ${displacementAtr.toFixed(2)}x ATR`,
+    };
+  }
+  if (!reclaimed) {
+    return {
+      ok: false,
+      sweepIndex,
+      sweepPrice,
+      displacementBars: after.length,
+      displacementAtr,
+      reclaimed,
+      reason: "sweep found but price failed to reclaim the level",
+    };
+  }
+
+  return {
+    ok: true,
+    sweepIndex,
+    sweepPrice,
+    displacementBars: after.length,
+    displacementAtr,
+    reclaimed,
+    reason: "valid sweep → displacement → reclaim",
+  };
+}
+
+// ---- ZONE FALLBACK CHAIN (never return null if we can synthesize one) ----
+interface ZonePick {
+  zone: SupplyDemandZone;
+  source: "5m" | "15m" | "ob" | "fvg" | "swing" | "synthetic";
+  penalty: number;
+}
+
+function pickClosestByTop(zones: SupplyDemandZone[], price: number): SupplyDemandZone | null {
+  if (!zones || zones.length === 0) return null;
+  return [...zones].sort(
+    (a, b) => Math.abs(price - a.top) - Math.abs(price - b.top),
+  )[0];
+}
+
+function zoneFromStructure(
+  candles: Candle[],
+  type: "demand" | "supply",
+): SupplyDemandZone | null {
+  if (!candles || candles.length < 10) return null;
+  const sample = candles.slice(-40);
+  const last = candles[candles.length - 1];
+  const isDemand = type === "demand";
+
+  if (isDemand) {
+    let lowIdx = -1;
+    for (let i = sample.length - 3; i >= 2; i--) {
+      const c = sample[i];
+      const prev = sample[i - 1];
+      const next = sample[i + 1];
+      if (c.low < prev.low && c.low < next.low && c.low < last.close) {
+        lowIdx = candles.length - sample.length + i;
+        break;
+      }
+    }
+    const lvl =
+      lowIdx >= 0
+        ? candles[lowIdx].low
+        : Math.min(...sample.map((c) => c.low));
+    const top = lvl + Math.max((last.high - last.low) * 0.25, 1e-9);
+    return {
+      type: "demand",
+      top,
+      bottom: lvl,
+      index: lowIdx >= 0 ? lowIdx : candles.length - 1,
+      formedAt: (lowIdx >= 0 ? candles[lowIdx].time : last.time) * 1000,
+      swingHigh: top,
+      swingLow: lvl,
+      distanceToPrice: Math.abs(last.close - top),
+      atZone: last.close >= lvl && last.close <= top,
+    } as unknown as SupplyDemandZone;
+  }
+
+  let highIdx = -1;
+  for (let i = sample.length - 3; i >= 2; i--) {
+    const c = sample[i];
+    const prev = sample[i - 1];
+    const next = sample[i + 1];
+    if (c.high > prev.high && c.high > next.high && c.high > last.close) {
+      highIdx = candles.length - sample.length + i;
+      break;
+    }
+  }
+  const lvl =
+    highIdx >= 0
+      ? candles[highIdx].high
+      : Math.max(...sample.map((c) => c.high));
+  const bottom = lvl - Math.max((last.high - last.low) * 0.25, 1e-9);
+  return {
+    type: "supply",
+    top: lvl,
+    bottom,
+    index: highIdx >= 0 ? highIdx : candles.length - 1,
+    formedAt: (highIdx >= 0 ? candles[highIdx].time : last.time) * 1000,
+    swingHigh: lvl,
+    swingLow: bottom,
+    distanceToPrice: Math.abs(last.close - bottom),
+    atZone: last.close >= bottom && last.close <= lvl,
+  } as unknown as SupplyDemandZone;
+}
+
+function syntheticZone(candles: Candle[], type: "demand" | "supply"): SupplyDemandZone {
+  const last = candles[candles.length - 1];
+  const prev = candles[candles.length - 2] ?? last;
+  const isDemand = type === "demand";
+  const low = Math.min(prev.low, last.low);
+  const high = Math.max(prev.high, last.high);
+  const pad = Math.max((high - low) * 0.25, 1e-9);
+  const top = isDemand ? low + pad : high;
+  const bottom = isDemand ? low : high - pad;
+  return {
+    type,
+    top,
+    bottom,
+    index: candles.length - 1,
+    formedAt: last.time * 1000,
+    swingHigh: top,
+    swingLow: bottom,
+    distanceToPrice: Math.abs(last.close - top),
+    atZone: true,
+  } as unknown as SupplyDemandZone;
+}
+
+function resolveZone(params: {
+  targetType: "demand" | "supply";
+  currentPrice: number;
+  m5Zones: SupplyDemandZone[];
+  m15Zones: SupplyDemandZone[];
+  obs: any[];
+  fvgs: any[];
+  candles: Candle[];
+}): ZonePick {
+  const { targetType, currentPrice, m5Zones, m15Zones, obs, fvgs, candles } = params;
+
+  // 1) M5 same-type zone
+  const m5Match = (m5Zones ?? []).filter((z) => z.type === targetType);
+  const m5Pick = pickClosestByTop(m5Match, currentPrice);
+  if (m5Pick) return { zone: m5Pick, source: "5m", penalty: 0 };
+
+  // 2) M15 same-type zone
+  const m15Match = (m15Zones ?? []).filter((z) => z.type === targetType);
+  const m15Pick = pickClosestByTop(m15Match, currentPrice);
+  if (m15Pick) return { zone: m15Pick, source: "15m", penalty: 5 };
+
+  // 3) Order block
+  const obCandidates = (obs ?? []).filter((o: any) => {
+    if (typeof o?.top !== "number" || typeof o?.bottom !== "number") return false;
+    const top = Math.max(o.top, o.bottom);
+    const bot = Math.min(o.top, o.bottom);
+    const below = top < currentPrice;
+    const above = bot > currentPrice;
+    return targetType === "demand" ? below : above;
+  });
+  if (obCandidates.length > 0) {
+    const ob = [...obCandidates].sort(
+      (a: any, b: any) =>
+        Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top),
+    )[0] as any;
+    const top = Math.max(ob.top, ob.bottom);
+    const bot = Math.min(ob.top, ob.bottom);
+    return {
+      zone: {
+        type: targetType,
+        top,
+        bottom: bot,
+        index: typeof ob.index === "number" ? ob.index : candles.length - 1,
+        formedAt:
+          typeof ob.formedAt === "number"
+            ? ob.formedAt
+            : candles[candles.length - 1].time * 1000,
+        swingHigh: top,
+        swingLow: bot,
+        distanceToPrice: Math.abs(currentPrice - top),
+        atZone: currentPrice >= bot && currentPrice <= top,
+      } as unknown as SupplyDemandZone,
+      source: "ob",
+      penalty: 8,
+    };
+  }
+
+  // 4) FVG
+  const fvgCandidates = (fvgs ?? []).filter((f: any) => {
+    if (typeof f?.top !== "number" || typeof f?.bottom !== "number") return false;
+    const top = Math.max(f.top, f.bottom);
+    const bot = Math.min(f.top, f.bottom);
+    const below = top < currentPrice;
+    const above = bot > currentPrice;
+    return targetType === "demand" ? below : above;
+  });
+  if (fvgCandidates.length > 0) {
+    const fv = [...fvgCandidates].sort(
+      (a: any, b: any) =>
+        Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top),
+    )[0] as any;
+    const top = Math.max(fv.top, fv.bottom);
+    const bot = Math.min(fv.top, fv.bottom);
+    return {
+      zone: {
+        type: targetType,
+        top,
+        bottom: bot,
+        index: typeof fv.index === "number" ? fv.index : candles.length - 1,
+        formedAt:
+          typeof fv.formedAt === "number"
+            ? fv.formedAt
+            : candles[candles.length - 1].time * 1000,
+        swingHigh: top,
+        swingLow: bot,
+        distanceToPrice: Math.abs(currentPrice - top),
+        atZone: currentPrice >= bot && currentPrice <= top,
+      } as unknown as SupplyDemandZone,
+      source: "fvg",
+      penalty: 10,
+    };
+  }
+
+  // 5) Structure swing
+  const sw = zoneFromStructure(candles, targetType);
+  if (sw) return { zone: sw, source: "swing", penalty: 15 };
+
+  // 6) Synthetic (always works)
+  return { zone: syntheticZone(candles, targetType), source: "synthetic", penalty: 25 };
+}
+
 // ---- ZONE-ANCHORED ENTRY + SL ----
 interface ZoneEntrySLResult {
   entry: number;
@@ -641,29 +982,27 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const vah = vp?.vah ?? null;
   const val = vp?.val ?? null;
 
-  // ---- M5-ONLY ZONE SELECTION ----
+  // ---- ZONE RESOLUTION (NEVER NULL — FALLBACK CHAIN) ----
   const m5Zones = input.overlays?.sdZones ?? [];
+  const m15Zones = (input.m15Overlays as any)?.sdZones ?? mtf?.m15Zones ?? [];
+  const allObs = (input.overlays as any)?.orderBlocks ?? mtf?.orderBlocks ?? [];
+  const allFvgs = (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
 
-  const pickClosest = (zones: SupplyDemandZone[]) =>
-    [...zones].sort(
-      (a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top),
-    )[0];
-
-  let chosenZone: SupplyDemandZone | null = null;
-  const zoneSource: "5m" | "15m" | "synthetic" = "5m";
   let biasOverride = false;
 
-  const m5Match = m5Zones.filter((z) => z.type === targetZoneType);
+  const zonePick = resolveZone({
+    targetType: targetZoneType,
+    currentPrice,
+    m5Zones,
+    m15Zones,
+    obs: allObs,
+    fvgs: allFvgs,
+    candles,
+  });
 
-  if (m5Match.length > 0) {
-    chosenZone = pickClosest(m5Match);
-  } else {
-    return {
-      setup: null,
-      reason: `No M5 ${targetZoneType} zone available — entry timeframe requires an M5 zone. Wait for M5 structure to form a ${targetZoneType} zone.`,
-      notes: [],
-    };
-  }
+  const chosenZone: SupplyDemandZone = zonePick.zone;
+  const zoneSource: "5m" | "15m" | "ob" | "fvg" | "swing" | "synthetic" = zonePick.source;
+  const zonePenalty = zonePick.penalty;
 
   if (chosenZone && !usdDirection) {
     const zoneDir: SignalDirection = chosenZone.type === "demand" ? "long" : "short";
@@ -713,8 +1052,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const slBasis = zoneEntrySL.slBasis;
   const slNote = zoneEntrySL.slNote;
 
-  const fvgs = (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
-  const obs = (input.overlays as any)?.orderBlocks ?? mtf?.orderBlocks ?? [];
+  const fvgs = allFvgs;
+  const obs = allObs;
   const sweeps = (input.overlays as any)?.liquiditySweeps ?? mtf?.liquiditySweeps ?? [];
 
   const confirmation = getCandleConfirmation(confirmationCandles, direction, entry, atr);
@@ -806,6 +1145,37 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const midEntry = entryLevel === "limit-near-edge";
 
+  // ---- PROFESSIONAL SEQUENCE CHECKS ----
+  const dealingRangeM15 = getDealingRange(m15CandlesForSwings);
+  const dealingRangeM5 = getDealingRange(candles);
+  const dealing = dealingRangeM15 ?? dealingRangeM5;
+  const inDiscount = dealing ? currentPrice < dealing.mid : true;
+  const inPremium = dealing ? currentPrice > dealing.mid : true;
+  const discountPremiumOk = direction === "long" ? inDiscount : inPremium;
+
+  const sequence = detectSweepSequence({
+    candles,
+    direction,
+    atr,
+    lookback: 30,
+  });
+
+  const swingPointsForTp = detectSwingPoints(candles, 2);
+  const nextOppositeSwing = swingPointsForTp
+    .filter((s) =>
+      direction === "long"
+        ? s.kind === "high" && s.price > entry
+        : s.kind === "low" && s.price < entry,
+    )
+    .sort((a, b) =>
+      direction === "long" ? a.price - b.price : b.price - a.price,
+    )[0];
+  const tp1BlockedByLiquidity =
+    !!nextOppositeSwing &&
+    (direction === "long"
+      ? takeProfit1 > nextOppositeSwing.price
+      : takeProfit1 < nextOppositeSwing.price);
+
   const gates = {
     biasAligned,
     m15Aligned,
@@ -825,6 +1195,11 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     absorptionAligned,
     stackedAligned,
     divergenceAgainst,
+    discountPremiumOk,
+    sweepSequence: sequence.ok,
+    sweepDisplacement: sequence.displacementAtr >= 0.8,
+    sweepReclaimed: sequence.reclaimed,
+    tp1ClearOfLiquidity: !tp1BlockedByLiquidity,
   };
 
   if (mode === "strict" && usdRole && usdStrength && usdStrength.bias !== "mixed" && !usdAligned) {
@@ -836,13 +1211,21 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   }
 
   const strictPassed = isImmediate
-    ? gates.biasAligned && gates.m15Aligned && gates.usdAligned && !gates.divergenceAgainst
+    ? gates.biasAligned &&
+      gates.m15Aligned &&
+      gates.usdAligned &&
+      gates.discountPremiumOk &&
+      gates.sweepSequence &&
+      !gates.divergenceAgainst
     : gates.biasAligned &&
       gates.m15Aligned &&
       gates.midEntry &&
       gates.confirmation &&
       gates.strongConfirmation &&
       gates.sessionGood &&
+      gates.discountPremiumOk &&
+      gates.sweepSequence &&
+      gates.tp1ClearOfLiquidity &&
       (gates.fvgOverlap || gates.obOverlap) &&
       gates.liquiditySweep &&
       gates.volumeStrong &&
@@ -883,6 +1266,12 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (gates.stackedAligned) score += 5;
   if (gates.divergenceAgainst) score -= 10;
   if (isImmediate) score += 5;
+  if (gates.discountPremiumOk) score += 8;
+  else score -= 5;
+  if (gates.sweepSequence) score += 12;
+  if (gates.sweepDisplacement) score += 5;
+  if (gates.tp1ClearOfLiquidity) score += 5;
+  score -= zonePenalty;
   score = Math.max(0, Math.min(100, score));
 
   const highProfile = gates.midEntry && gates.confirmation && gates.sessionGood;
@@ -943,6 +1332,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         `Entry: ${roundTo(pair, entry)} (${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Session: ${session}${sessionGood ? " ✓" : " ✗"} · Sweep: ${recentSweep ? "yes" : "no"} · FVG: ${hasFvgOverlap ? "yes" : "no"} · OB: ${hasObOverlap ? "yes" : "no"} · Vol: ${volumeStrong ? "yes" : "no"}`,
+        `Sweep sequence: ${sequence.ok ? "✓" : "✗"} · ${sequence.reason} · displacement ${sequence.displacementAtr.toFixed(2)}x ATR`,
+        `Dealing range: ${dealing ? `${roundTo(pair, dealing.low)} – ${roundTo(pair, dealing.high)} (mid ${roundTo(pair, dealing.mid)})` : "n/a"} · ${direction === "long" ? (inDiscount ? "discount ✓" : "premium ✗") : (inPremium ? "premium ✓" : "discount ✗")}`,
+        `Zone source: ${zoneSource.toUpperCase()}${zonePenalty > 0 ? ` (fallback −${zonePenalty} score)` : ""}`,
         of
           ? `Order Flow: Δ ${of.lastDeltaPct >= 0 ? "+" : ""}${of.lastDeltaPct.toFixed(0)}% · CVD ${of.cvdSlope >= 0 ? "↗" : "↘"} · Absorb ${of.absorption ?? "—"} · Diverg ${of.divergence ?? "—"} · Stack ${of.stackedImbalance ?? "—"}`
           : "Order Flow: n/a",
@@ -969,6 +1361,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       institutional: {
         analysisTimeframe: "1H",
         setupTimeframe: zoneSource,
+        zoneTimeframe: zoneSource,
         entryTimeframe: "5m",
         slSource: slBasis,
         slBasis,
@@ -986,9 +1379,15 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         biasOverride,
         zoneConfidence: zoneConf.confidence,
         zoneConfidenceBreakdown: zoneConf.breakdown,
+        zoneSource,
+        zonePenalty,
         volumeProfile: vp,
         sniperMode: mode,
         gates,
+        sequence,
+        dealingRange: dealing,
+        discountPremiumOk,
+        tp1BlockedByLiquidity,
         candleConfirmation: {
           tf: confirmationTf,
           confirmed: confirmation.confirmed,
@@ -998,7 +1397,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         orderFlow: of,
       },
     },
-    reason: `MTF Sniper (${mode}): ${direction.toUpperCase()} (${directionSource}) score=${score} · zoneConf=${zoneConf.confidence}%${isImmediate ? " · IMMEDIATE" : ""}${usdStrength ? ` · USD ${usdStrength.bias}` : ""} · ${slNote}.`,
+    reason: `MTF Sniper (${mode}): ${direction.toUpperCase()} (${directionSource}) score=${score} · zoneConf=${zoneConf.confidence}% · zone=${zoneSource}${isImmediate ? " · IMMEDIATE" : ""}${usdStrength ? ` · USD ${usdStrength.bias}` : ""} · ${slNote}.`,
     notes: [],
   };
 }

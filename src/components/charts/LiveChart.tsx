@@ -220,11 +220,13 @@ export function LiveChart({
       bottom: number,
       opts: { fill: string; border: string; label: string; labelColor: string; dashed?: boolean },
     ) => {
-      const x = timeScale.timeToCoordinate(startTime as UTCTimestamp);
-      if (x === null) return;
-      const yTop = series.priceToCoordinate(top);
-      const yBottom = series.priceToCoordinate(bottom);
-      if (yTop === null || yBottom === null) return;
+      const xRaw = timeScale.timeToCoordinate(startTime as UTCTimestamp);
+      const x: number = xRaw === null ? 0 : (xRaw as unknown as number);
+      const yTopRaw = series.priceToCoordinate(top);
+      const yBottomRaw = series.priceToCoordinate(bottom);
+      if (yTopRaw === null || yBottomRaw === null) return;
+      const yTop = yTopRaw as unknown as number;
+      const yBottom = yBottomRaw as unknown as number;
 
       const left = Math.max(0, x);
       const width = Math.max(2, right - left);
@@ -269,8 +271,9 @@ export function LiveChart({
       widthPx = right,
     ) => {
       if (price == null || !Number.isFinite(price)) return;
-      const y = series.priceToCoordinate(price);
-      if (y == null) return;
+      const yRaw = series.priceToCoordinate(price);
+      if (yRaw == null) return;
+      const y = yRaw as unknown as number;
 
       const line = document.createElement("div");
       line.style.position = "absolute";
@@ -332,9 +335,11 @@ export function LiveChart({
         const step = vp.bins.length > 1 ? vp.bins[1].price - vp.bins[0].price : 0;
 
         for (const bin of vp.bins) {
-          const yTop = series.priceToCoordinate(bin.price + step / 2);
-          const yBottom = series.priceToCoordinate(bin.price - step / 2);
-          if (yTop == null || yBottom == null) continue;
+          const yTopRaw = series.priceToCoordinate(bin.price + step / 2);
+          const yBottomRaw = series.priceToCoordinate(bin.price - step / 2);
+          if (yTopRaw == null || yBottomRaw == null) continue;
+          const yTop = yTopRaw as unknown as number;
+          const yBottom = yBottomRaw as unknown as number;
           const isPoc = Math.abs(bin.price - vp.poc) < step / 2;
           const inVA = bin.price >= vp.val && bin.price <= vp.vah;
           const bar = document.createElement("div");
@@ -382,11 +387,15 @@ export function LiveChart({
         const ca = candles[Math.min(a.index, candles.length - 1)];
         const cb = candles[Math.min(b.index, candles.length - 1)];
         if (!ca || !cb) return;
-        const x1 = timeScale.timeToCoordinate(ca.time as UTCTimestamp);
-        const x2 = timeScale.timeToCoordinate(cb.time as UTCTimestamp);
-        const y1 = series.priceToCoordinate(a.price);
-        const y2 = series.priceToCoordinate(b.price);
-        if (x1 == null || x2 == null || y1 == null || y2 == null) return;
+        const x1Raw = timeScale.timeToCoordinate(ca.time as UTCTimestamp);
+        const x2Raw = timeScale.timeToCoordinate(cb.time as UTCTimestamp);
+        const y1Raw = series.priceToCoordinate(a.price);
+        const y2Raw = series.priceToCoordinate(b.price);
+        if (x1Raw == null || x2Raw == null || y1Raw == null || y2Raw == null) return;
+        const x1 = x1Raw as unknown as number;
+        const x2 = x2Raw as unknown as number;
+        const y1 = y1Raw as unknown as number;
+        const y2 = y2Raw as unknown as number;
 
         const len = Math.hypot(x2 - x1, y2 - y1);
         const angle = Math.atan2(y2 - y1, x2 - x1);
@@ -425,13 +434,17 @@ export function LiveChart({
       const tp3 = setup.takeProfit3Price ?? tp2;
       const tp4 = setup.takeProfit4Price ?? tp3;
 
-      const yEntry = series.priceToCoordinate(setup.entryPrice);
-      const ySL = series.priceToCoordinate(setup.stopLossPrice);
-      const yTP4 = series.priceToCoordinate(tp4);
+      const yEntryRaw = series.priceToCoordinate(setup.entryPrice);
+      const ySLRaw = series.priceToCoordinate(setup.stopLossPrice);
+      const yTP4Raw = series.priceToCoordinate(tp4);
+      const yEntry = yEntryRaw == null ? null : (yEntryRaw as unknown as number);
+      const ySL = ySLRaw == null ? null : (ySLRaw as unknown as number);
+      const yTP4 = yTP4Raw == null ? null : (yTP4Raw as unknown as number);
 
       if (yEntry != null && ySL != null) {
         const lastCandle = candles[candles.length - 1];
-        const xCandle = timeScale.timeToCoordinate(lastCandle.time as UTCTimestamp) ?? right * 0.55;
+        const xCandleRaw = timeScale.timeToCoordinate(lastCandle.time as UTCTimestamp);
+        const xCandle = xCandleRaw == null ? right * 0.55 : (xCandleRaw as unknown as number);
         const boxLeft = Math.max(0, Math.min(xCandle - 8, right * 0.55));
         const boxRight = Math.min(right - 4, boxLeft + Math.max(180, right * 0.38));
         const boxWidth = Math.max(80, boxRight - boxLeft);
@@ -544,9 +557,11 @@ export function LiveChart({
       }
 
       const lastCandle = candles[candles.length - 1];
-      const arrowX = timeScale.timeToCoordinate(lastCandle.time as UTCTimestamp);
-      const arrowY = series.priceToCoordinate(setup.entryPrice);
-      if (arrowX != null && arrowY != null) {
+      const arrowXRaw = timeScale.timeToCoordinate(lastCandle.time as UTCTimestamp);
+      const arrowYRaw = series.priceToCoordinate(setup.entryPrice);
+      if (arrowXRaw != null && arrowYRaw != null) {
+        const arrowX = arrowXRaw as unknown as number;
+        const arrowY = arrowYRaw as unknown as number;
         const arrow = document.createElement("div");
         arrow.textContent = isLong ? "▲" : "▼";
         arrow.style.position = "absolute";
