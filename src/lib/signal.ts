@@ -8,8 +8,8 @@ import { computeOrderFlow, type OrderFlowSummary } from "@/lib/order-flow";
 
 export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
-export type SignalLabel = "BUY LIMIT" | "SELL LIMIT";
-export type OrderType = "limit";
+export type SignalLabel = "BUY LIMIT" | "SELL LIMIT" | "BUY" | "SELL";
+export type OrderType = "limit" | "market";
 export type SniperMode = "scoring" | "strict";
 
 export interface FibonacciData {
@@ -133,28 +133,6 @@ function calcATR(candles: Candle[], period = 14): number {
 
 function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
-}
-
-function syntheticZone(
-  direction: SignalDirection,
-  entry: number,
-  atr: number,
-  lastCandle: Candle,
-): SupplyDemandZone {
-  const half = atr * 0.5;
-  const top = direction === "long" ? entry + half * 0.5 : entry + half;
-  const bottom = direction === "long" ? entry - half : entry - half * 0.5;
-  return {
-    type: direction === "long" ? "demand" : "supply",
-    top,
-    bottom,
-    index: 0,
-    formedAt: lastCandle?.time ?? 0,
-    swingHigh: top,
-    swingLow: bottom,
-    distanceToPrice: 0,
-    atZone: true,
-  } as SupplyDemandZone;
 }
 
 function buildTrendFibonacci(
@@ -321,111 +299,184 @@ function directionFromUsdStrength(pair: string, bias: UsdStrength["bias"]): Sign
   return role === "quote" ? "long" : "short";
 }
 
-// ---- STOP LOSS: beyond furthest structural invalidation level ----
-interface StructuralLevel {
-  price: number;
-  basis: string;
+// ---- ZONE-ANCHORED ENTRY + SL ----
+interface ZoneEntrySLResult {
+  entry: number;
+  stopLoss: number;
+  entryLevel: "limit-near-edge" | "market-retest" | "market-soft-fail" | "synthetic";
+  immediate: boolean;  // true => market order
+  entryNote: string;
+  slBasis: string;
+  slNote: string;
 }
 
-function pickStopLoss(params: {
+function computeZoneEntrySL(params: {
   direction: SignalDirection;
-  entry: number;
   chosenZone: SupplyDemandZone;
-  m15Swings: { kind: string; price: number; index: number }[];
+  currentPrice: number;
+  atr: number;        // M5 ATR
   m15Atr: number;
-  orderBlocks: any[];
-  fvgs: any[];
-  liquiditySweeps: any[];
-}): { stopLoss: number; slBasis: string; slSource: string } {
-  const {
-    direction,
-    entry,
-    chosenZone,
-    m15Swings,
-    m15Atr,
-    orderBlocks,
-    fvgs,
-    liquiditySweeps,
-  } = params;
+  lastCandle: Candle;
+  recentCandles: Candle[];  // for retest detection
+}): ZoneEntrySLResult {
+  const { direction, chosenZone, currentPrice, atr, m15Atr, recentCandles } = params;
+  const zoneBottom = Math.min(chosenZone.bottom, chosenZone.top);
+  const zoneTop = Math.max(chosenZone.bottom, chosenZone.top);
 
-  const buffer = m15Atr * 0.5;
-  const candidates: StructuralLevel[] = [];
+  const entryBuffer = atr * 0.1;   // 0.1 ATR for limit offset
+  const slBuffer = m15Atr * 0.5;   // 0.5 M15 ATR SL buffer
+  const retestBuffer = atr * 0.5;  // 0.5 ATR for "retest within buffer"
 
-  // 1. Order blocks strictly on the invalidation side of the zone
-  for (const ob of orderBlocks) {
-    if (typeof ob?.bottom !== "number" || typeof ob?.top !== "number") continue;
-    const obBottom = Math.min(ob.bottom, ob.top);
-    const obTop = Math.max(ob.bottom, ob.top);
-    if (direction === "long" && obBottom < chosenZone.bottom) {
-      candidates.push({ price: obBottom, basis: "orderBlock" });
+  // Look at last 3 candles to detect a retest / rejection
+  const last3 = recentCandles.slice(-3);
+  const lastCandle = recentCandles[recentCandles.length - 1];
+
+  if (direction === "short") {
+    // SELL setup on supply zone
+    const limitEntry = zoneBottom - entryBuffer;         // below supply zone + ATR buffer
+    const slPrice = zoneTop + slBuffer;                  // above supply zone + ATR buffer
+
+    // Condition A: price broke BELOW supply zone by < 0.5 ATR (soft fail → immediate sell)
+    const brokeBelowSoft =
+      currentPrice < zoneBottom && currentPrice > zoneBottom - retestBuffer;
+
+    // Condition B: price wicked INTO the zone and rejected (close back below zone bottom)
+    const wickedAndRejected = last3.some((c) => {
+      const wickedIn = c.high >= zoneBottom && c.low <= zoneTop;
+      const closedBelow = c.close < zoneBottom;
+      return wickedIn && closedBelow;
+    });
+
+    if (brokeBelowSoft || wickedAndRejected) {
+      return {
+        entry: currentPrice,
+        stopLoss: slPrice,
+        entryLevel: "market-retest",
+        immediate: true,
+        entryNote: brokeBelowSoft
+          ? "immediate SELL — price broke below supply within 0.5 ATR buffer (zone soft-fail)"
+          : "immediate SELL — price wicked into supply and rejected (retest confirmed)",
+        slBasis: "zoneTop+0.5M15ATR",
+        slNote: "above supply zone top + 0.5 M15 ATR",
+      };
     }
-    if (direction === "short" && obTop > chosenZone.top) {
-      candidates.push({ price: obTop, basis: "orderBlock" });
-    }
+
+    // Otherwise: SELL LIMIT below zone + 0.1 ATR buffer
+    return {
+      entry: limitEntry,
+      stopLoss: slPrice,
+      entryLevel: "limit-near-edge",
+      immediate: false,
+      entryNote: "SELL LIMIT below supply zone bottom + 0.1 ATR buffer",
+      slBasis: "zoneTop+0.5M15ATR",
+      slNote: "above supply zone top + 0.5 M15 ATR",
+    };
   }
 
-  // 2. FVGs strictly on the invalidation side of the zone
-  for (const f of fvgs) {
-    if (typeof f?.bottom !== "number" || typeof f?.top !== "number") continue;
-    const fBottom = Math.min(f.bottom, f.top);
-    const fTop = Math.max(f.bottom, f.top);
-    if (direction === "long" && fBottom < chosenZone.bottom) {
-      candidates.push({ price: fBottom, basis: "fvg" });
-    }
-    if (direction === "short" && fTop > chosenZone.top) {
-      candidates.push({ price: fTop, basis: "fvg" });
-    }
-  }
+  // direction === "long" — BUY setup on demand zone
+  const limitEntry = zoneTop + entryBuffer;             // above demand zone + ATR buffer
+  const slPrice = zoneBottom - slBuffer;                // below demand zone + ATR buffer
 
-  // 3. Liquidity sweeps — beyond the sweep extreme
-  for (const sw of liquiditySweeps) {
-    const swPrice = typeof sw?.price === "number" ? sw.price : null;
-    const swLow = typeof sw?.low === "number" ? sw.low : swPrice;
-    const swHigh = typeof sw?.high === "number" ? sw.high : swPrice;
-    if (direction === "long" && typeof swLow === "number" && swLow < chosenZone.bottom) {
-      candidates.push({ price: swLow, basis: "liquiditySweep" });
-    }
-    if (direction === "short" && typeof swHigh === "number" && swHigh > chosenZone.top) {
-      candidates.push({ price: swHigh, basis: "liquiditySweep" });
-    }
-  }
+  const brokeAboveSoft =
+    currentPrice > zoneTop && currentPrice < zoneTop + retestBuffer;
 
-  // 4. M15 swing — current logic
-  const recentSwing =
-    direction === "long"
-      ? [...m15Swings]
-          .filter((s) => s.kind === "low" && s.price < chosenZone.bottom)
-          .sort((a, b) => b.index - a.index)[0]
-      : [...m15Swings]
-          .filter((s) => s.kind === "high" && s.price > chosenZone.top)
-          .sort((a, b) => b.index - a.index)[0];
-  if (recentSwing) {
-    candidates.push({ price: recentSwing.price, basis: "m15Swing" });
-  }
-
-  // 5. Zone edge fallback
-  candidates.push({
-    price: direction === "long" ? chosenZone.bottom : chosenZone.top,
-    basis: "zoneEdge",
+  const wickedAndRejected = last3.some((c) => {
+    const wickedIn = c.low <= zoneTop && c.high >= zoneBottom;
+    const closedAbove = c.close > zoneTop;
+    return wickedIn && closedAbove;
   });
 
-  // Pick the FURTHEST structural level from entry (most conservative SL)
-  const furthest =
-    direction === "long"
-      ? candidates.reduce((a, b) => (a.price < b.price ? a : b))
-      : candidates.reduce((a, b) => (a.price > b.price ? a : b));
-
-  let stopLoss = direction === "long" ? furthest.price - buffer : furthest.price + buffer;
-  let slBasis = furthest.basis;
-
-  // Min ATR floor
-  const minDistance = m15Atr * 1.25;
-  if (Math.abs(entry - stopLoss) < minDistance) {
-    stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
-    slBasis = "min-atr-floor";
+  if (brokeAboveSoft || wickedAndRejected) {
+    return {
+      entry: currentPrice,
+      stopLoss: slPrice,
+      entryLevel: "market-retest",
+      immediate: true,
+      entryNote: brokeAboveSoft
+        ? "immediate BUY — price broke above demand within 0.5 ATR buffer (zone soft-fail)"
+        : "immediate BUY — price wicked into demand and rejected (retest confirmed)",
+      slBasis: "zoneBottom-0.5M15ATR",
+      slNote: "below demand zone bottom + 0.5 M15 ATR",
+    };
   }
 
-  return { stopLoss, slBasis, slSource: furthest.basis };
+  return {
+    entry: limitEntry,
+    stopLoss: slPrice,
+    entryLevel: "limit-near-edge",
+    immediate: false,
+    entryNote: "BUY LIMIT above demand zone top + 0.1 ATR buffer",
+    slBasis: "zoneBottom-0.5M15ATR",
+    slNote: "below demand zone bottom + 0.5 M15 ATR",
+  };
+}
+
+// ---- Zone confidence (%): how good is this zone itself ----
+function computeZoneConfidence(params: {
+  chosenZone: SupplyDemandZone;
+  direction: SignalDirection;
+  d1Trend: string;
+  h4Trend: string;
+  h1Trend: string;
+  m15Trend: string;
+  usdAligned: boolean;
+  hasFvgOverlap: boolean;
+  hasObOverlap: boolean;
+  recentSweep: boolean;
+  volumeStrong: boolean;
+  pocAligned: boolean;
+  deltaAligned: boolean;
+  cvdAligned: boolean;
+  recentCandles: Candle[];
+}): { confidence: number; breakdown: string[] } {
+  const {
+    chosenZone, direction, d1Trend, h4Trend, h1Trend, m15Trend,
+    usdAligned, hasFvgOverlap, hasObOverlap, recentSweep,
+    volumeStrong, pocAligned, deltaAligned, cvdAligned,
+  } = params;
+
+  let conf = 40;
+  const breakdown: string[] = ["base=40"];
+
+  // 1. Zone freshness — how many times has price wicked into it?
+  // Count candles whose high/low overlaps the zone in last 100 candles
+  const zoneTop = Math.max(chosenZone.top, chosenZone.bottom);
+  const zoneBottom = Math.min(chosenZone.top, chosenZone.bottom);
+  const touches = params.recentCandles.slice(-100).filter((c) => {
+    const overlaps = c.high >= zoneBottom && c.low <= zoneTop;
+    return overlaps;
+  }).length;
+
+  if (touches <= 2) { conf += 10; breakdown.push("fresh(+10)"); }
+  else if (touches <= 5) { conf += 5; breakdown.push("tested few(+5)"); }
+  else { conf -= 5; breakdown.push("heavily tested(-5)"); }
+
+  // 2. HTF trend alignment
+  const dirLong = direction === "long";
+  const d1Aligned = (dirLong && d1Trend === "bullish") || (!dirLong && d1Trend === "bearish");
+  const h4Aligned = (dirLong && h4Trend === "bullish") || (!dirLong && h4Trend === "bearish");
+  const h1Aligned = (dirLong && h1Trend === "bullish") || (!dirLong && h1Trend === "bearish");
+  const m15Aligned = (dirLong && m15Trend === "bullish") || (!dirLong && m15Trend === "bearish");
+
+  if (d1Aligned) { conf += 10; breakdown.push("D1 aligned(+10)"); }
+  if (h4Aligned) { conf += 8; breakdown.push("H4 aligned(+8)"); }
+  if (h1Aligned) { conf += 5; breakdown.push("H1 aligned(+5)"); }
+  if (m15Aligned) { conf += 5; breakdown.push("M15 aligned(+5)"); }
+
+  // 3. USD strength alignment (only for USD pairs)
+  if (usdAligned) { conf += 8; breakdown.push("USD aligned(+8)"); }
+
+  // 4. Confluence factors
+  if (hasFvgOverlap) { conf += 5; breakdown.push("FVG overlap(+5)"); }
+  if (hasObOverlap) { conf += 5; breakdown.push("OB overlap(+5)"); }
+  if (recentSweep) { conf += 5; breakdown.push("liquidity sweep(+5)"); }
+  if (volumeStrong) { conf += 5; breakdown.push("volume strong(+5)"); }
+  if (pocAligned) { conf += 5; breakdown.push("POC in zone(+5)"); }
+  if (deltaAligned) { conf += 3; breakdown.push("delta aligned(+3)"); }
+  if (cvdAligned) { conf += 3; breakdown.push("CVD aligned(+3)"); }
+
+  conf = Math.max(0, Math.min(95, conf));
+  return { confidence: conf, breakdown };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
@@ -642,78 +693,74 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     }
   }
 
-  let entry: number;
-  let pocAligned = false;
-  let entryLevel: "poc" | "mid" | "edge-fallback" = "mid";
-
-  if (chosenZone) {
-    const edge = direction === "long" ? chosenZone.top : chosenZone.bottom;
-    const mid = (chosenZone.top + chosenZone.bottom) / 2;
-    const reachable =
-      (direction === "long" && mid < currentPrice) ||
-      (direction === "short" && mid > currentPrice);
-
-    if (poc != null && poc >= chosenZone.bottom && poc <= chosenZone.top) {
-      entry = poc;
-      pocAligned = true;
-      entryLevel = "poc";
-    } else if (reachable) {
-      entry = mid;
-      entryLevel = "mid";
-    } else {
-      entry =
-        direction === "long"
-          ? Math.max(chosenZone.bottom, Math.min(edge, currentPrice - atr * 0.25))
-          : Math.min(chosenZone.top, Math.max(edge, currentPrice + atr * 0.25));
-      entryLevel = "edge-fallback";
-    }
-  } else {
-    entry = direction === "long" ? currentPrice - atr * 1.0 : currentPrice + atr * 1.0;
-    chosenZone = syntheticZone(direction, entry, atr, lastCandle);
+  // Fallback: if no zone, create a synthetic one so computeZoneEntrySL still works
+  if (!chosenZone) {
+    const fallbackEntry =
+      direction === "long" ? currentPrice - atr * 1.0 : currentPrice + atr * 1.0;
+    const half = atr * 0.5;
+    chosenZone = {
+      type: direction === "long" ? "demand" : "supply",
+      top: direction === "long" ? fallbackEntry + half * 0.5 : fallbackEntry + half,
+      bottom: direction === "long" ? fallbackEntry - half : fallbackEntry - half * 0.5,
+      index: 0,
+      formedAt: lastCandle?.time ?? 0,
+      swingHigh: 0,
+      swingLow: 0,
+      distanceToPrice: 0,
+      atZone: true,
+    } as SupplyDemandZone;
     zoneSource = "synthetic";
     biasOverride = true;
-    entryLevel = "edge-fallback";
   }
 
+  // Confirmation candles
   const confirmationCandles =
     input.m1Candles && input.m1Candles.length >= 10
       ? input.m1Candles
       : candles;
   const confirmationTf = input.m1Candles && input.m1Candles.length >= 10 ? "1m" : "5m";
-  const confirmation = getCandleConfirmation(confirmationCandles, direction, entry, atr);
 
+  // M15 swings / ATR
   const m15CandlesForSwings =
     input.m15Candles && input.m15Candles.length >= 20 ? input.m15Candles : candles;
-
   let m15Swings = detectSwingPoints(m15CandlesForSwings, 2);
   if (m15Swings.length === 0) {
     m15Swings = detectSwingPoints(m15CandlesForSwings, 1);
   }
-
   const m15Atr =
     input.m15Candles && input.m15Candles.length >= 20
       ? calcATR(input.m15Candles, 14)
       : atr;
 
-  // Structural overlays (used for BOTH SL placement and confluence gates)
+  // ---- ZONE-ANCHORED ENTRY + SL ----
+  const zoneEntrySL = computeZoneEntrySL({
+    direction,
+    chosenZone,
+    currentPrice,
+    atr,
+    m15Atr,
+    lastCandle,
+    recentCandles: candles,
+  });
+
+  const entry = zoneEntrySL.entry;
+  const stopLoss = zoneEntrySL.stopLoss;
+  const isImmediate = zoneEntrySL.immediate;
+  const orderType: OrderType = isImmediate ? "market" : "limit";
+  const signalLabel: SignalLabel = isImmediate
+    ? direction === "long" ? "BUY" : "SELL"
+    : direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
+  const entryLevel = zoneEntrySL.entryLevel;
+  const entryNote = zoneEntrySL.entryNote;
+  const slBasis = zoneEntrySL.slBasis;
+  const slNote = zoneEntrySL.slNote;
+
+  // Structural overlays
   const fvgs = (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
   const obs = (input.overlays as any)?.orderBlocks ?? mtf?.orderBlocks ?? [];
   const sweeps = (input.overlays as any)?.liquiditySweeps ?? mtf?.liquiditySweeps ?? [];
 
-  // ---- STOP LOSS: furthest structural invalidation level ----
-  const slResult = pickStopLoss({
-    direction,
-    entry,
-    chosenZone: chosenZone!,
-    m15Swings,
-    m15Atr,
-    orderBlocks: obs,
-    fvgs,
-    liquiditySweeps: sweeps,
-  });
-  const stopLoss = slResult.stopLoss;
-  const slBasis = slResult.slBasis;
-  const slSource = slResult.slSource;
+  const confirmation = getCandleConfirmation(confirmationCandles, direction, entry, atr);
 
   const fibSourceCandles =
     zoneSource === "15m" && input.m15Candles && input.m15Candles.length >= 20
@@ -781,9 +828,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     confirmationCandles.slice(-20).reduce((s, c) => s + (c.volume ?? 0), 0) / 20;
   const volumeStrong = confLast && avgVol > 0 && (confLast.volume ?? 0) >= avgVol * 1.5;
 
-  const midEntry = entryLevel === "mid" || entryLevel === "poc";
-
-  // ---- Order flow gates (candle-proxy delta/CVD/absorption) ----
+  // Order flow
   const of = input.orderFlow ?? null;
   const deltaAligned = of
     ? (direction === "long" && of.lastDelta > 0) ||
@@ -806,6 +851,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       (direction === "short" && of.divergence === "bullish")
     : false;
 
+  // midEntry is now: limit at near-edge = true; immediate market-retest = false
+  const midEntry = entryLevel === "limit-near-edge";
+
   const gates = {
     biasAligned,
     m15Aligned,
@@ -818,7 +866,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     obOverlap: hasObOverlap,
     liquiditySweep: recentSweep,
     volumeStrong,
-    pocAligned,
+    pocAligned: false, // POC is no longer the entry basis (zone-anchored now)
     rrOk: rewardPips[0] >= riskPips * 2,
     deltaAligned,
     cvdAligned,
@@ -835,21 +883,23 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     };
   }
 
-  const strictPassed =
-    gates.biasAligned &&
-    gates.m15Aligned &&
-    gates.midEntry &&
-    gates.confirmation &&
-    gates.strongConfirmation &&
-    gates.sessionGood &&
-    (gates.fvgOverlap || gates.obOverlap) &&
-    gates.liquiditySweep &&
-    gates.volumeStrong &&
-    gates.rrOk &&
-    gates.usdAligned &&
-    gates.deltaAligned &&
-    gates.cvdAligned &&
-    !gates.divergenceAgainst;
+  // Strict mode: immediate market orders bypass some gates since they're "confirmation-based"
+  const strictPassed = isImmediate
+    ? gates.biasAligned && gates.m15Aligned && gates.usdAligned && !gates.divergenceAgainst
+    : gates.biasAligned &&
+      gates.m15Aligned &&
+      gates.midEntry &&
+      gates.confirmation &&
+      gates.strongConfirmation &&
+      gates.sessionGood &&
+      (gates.fvgOverlap || gates.obOverlap) &&
+      gates.liquiditySweep &&
+      gates.volumeStrong &&
+      gates.rrOk &&
+      gates.usdAligned &&
+      gates.deltaAligned &&
+      gates.cvdAligned &&
+      !gates.divergenceAgainst;
 
   if (mode === "strict" && !strictPassed) {
     const missed = Object.entries(gates)
@@ -875,37 +925,36 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (gates.obOverlap) score += 5;
   if (gates.liquiditySweep) score += 10;
   if (gates.volumeStrong) score += 5;
-  if (gates.pocAligned) score += 5;
   if (gates.rrOk) score += 5;
   if (gates.deltaAligned) score += 5;
   if (gates.cvdAligned) score += 5;
   if (gates.absorptionAligned) score += 10;
   if (gates.stackedAligned) score += 5;
   if (gates.divergenceAgainst) score -= 10;
+  if (isImmediate) score += 5; // immediate market orders get a small bonus (confirmation already present)
   score = Math.max(0, Math.min(100, score));
 
   const highProfile = gates.midEntry && gates.confirmation && gates.sessionGood;
   const confidence: "HIGH" | "MEDIUM" = highProfile && score >= 80 ? "HIGH" : "MEDIUM";
 
-  const slNote =
-    slBasis === "orderBlock"
-      ? "beyond furthest order block + 0.5 M15 ATR"
-      : slBasis === "fvg"
-        ? "beyond furthest FVG + 0.5 M15 ATR"
-        : slBasis === "liquiditySweep"
-          ? "beyond liquidity sweep extreme + 0.5 M15 ATR"
-          : slBasis === "m15Swing"
-            ? "nearest M15 swing beyond zone + 0.5 M15 ATR"
-            : slBasis === "zoneEdge"
-              ? "zone opposite edge + M15 ATR buffer"
-              : "1.25 M15 ATR min-distance floor";
-
-  const entryNote =
-    entryLevel === "poc"
-      ? "POC inside zone (sniper)"
-      : entryLevel === "mid"
-        ? "50% zone equilibrium"
-        : "zone edge fallback";
+  // ---- ZONE CONFIDENCE ----
+  const zoneConf = computeZoneConfidence({
+    chosenZone,
+    direction,
+    d1Trend,
+    h4Trend,
+    h1Trend,
+    m15Trend,
+    usdAligned,
+    hasFvgOverlap,
+    hasObOverlap,
+    recentSweep,
+    volumeStrong,
+    pocAligned: poc != null && poc >= chosenZone.bottom && poc <= chosenZone.top,
+    deltaAligned,
+    cvdAligned,
+    recentCandles: candles,
+  });
 
   const usdNote = usdStrength
     ? `USD strength: score ${usdStrength.score} (${usdStrength.bias})${usdRole ? ` · pair ${usdAligned ? "aligned" : "conflicts"}` : ""}`
@@ -917,8 +966,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       timeframe: input.timeframe,
       timestamp: lastCandle.time,
       direction,
-      orderType: "limit",
-      signalLabel: direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
+      orderType,
+      signalLabel,
       entry: roundTo(pair, entry),
       stopLoss: roundTo(pair, stopLoss),
       takeProfit1: roundTo(pair, takeProfit1),
@@ -932,14 +981,16 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       score,
       notes: [
         `Mode: ${mode.toUpperCase()} · score ${score}/100 · ${confidence}`,
+        `Zone confidence: ${zoneConf.confidence}% · [${zoneConf.breakdown.join(", ")}]`,
+        `Order: ${signalLabel} (${orderType.toUpperCase()})${isImmediate ? " — IMMEDIATE" : " — pending"}`,
         `Direction source: ${directionSource}${biasOverride ? " (zone override)" : ""}`,
         usdNote,
         `D1: ${d1Trend.toUpperCase()} · H4: ${h4Trend.toUpperCase()} · H1: ${h1Trend.toUpperCase()} · M15: ${m15Trend.toUpperCase()}`,
-        `Zone (${zoneSource.toUpperCase()}): ${targetZoneType.toUpperCase()} ${roundTo(pair, chosenZone!.bottom)} – ${roundTo(pair, chosenZone!.top)}`,
+        `Zone (${zoneSource.toUpperCase()}): ${targetZoneType.toUpperCase()} ${roundTo(pair, chosenZone.bottom)} – ${roundTo(pair, chosenZone.top)}`,
         poc != null
           ? `Volume Profile: POC ${roundTo(pair, poc)} · VAH ${vah != null ? roundTo(pair, vah) : "—"} · VAL ${val != null ? roundTo(pair, val) : "—"}`
           : "Volume Profile: n/a",
-        `Entry: ${roundTo(pair, entry)} (limit · ${entryNote})`,
+        `Entry: ${roundTo(pair, entry)} (${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Session: ${session}${sessionGood ? " ✓" : " ✗"} · Sweep: ${recentSweep ? "yes" : "no"} · FVG: ${hasFvgOverlap ? "yes" : "no"} · OB: ${hasObOverlap ? "yes" : "no"} · Vol: ${volumeStrong ? "yes" : "no"}`,
         of
@@ -969,9 +1020,10 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         analysisTimeframe: "1H",
         setupTimeframe: zoneSource,
         entryTimeframe: "5m",
-        slSource,
+        slSource: slBasis,
         slBasis,
         entryLevel,
+        immediate: isImmediate,
         tpSources: ["fibonacci", "fibonacci", "fibonacci", "fibonacci"],
         directionSource,
         d1Trend,
@@ -982,7 +1034,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         usdStrength,
         usdAligned,
         biasOverride,
-        pocAligned,
+        zoneConfidence: zoneConf.confidence,
+        zoneConfidenceBreakdown: zoneConf.breakdown,
         volumeProfile: vp,
         sniperMode: mode,
         gates,
@@ -995,7 +1048,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         orderFlow: of,
       },
     },
-    reason: `MTF Sniper (${mode}): ${direction.toUpperCase()} (${directionSource}) score=${score}${usdStrength ? ` · USD ${usdStrength.bias}` : ""} · entry=${entryNote} · ${slNote}.`,
+    reason: `MTF Sniper (${mode}): ${direction.toUpperCase()} (${directionSource}) score=${score} · zoneConf=${zoneConf.confidence}%${isImmediate ? " · IMMEDIATE" : ""}${usdStrength ? ` · USD ${usdStrength.bias}` : ""} · ${slNote}.`,
     notes: [],
   };
 }
