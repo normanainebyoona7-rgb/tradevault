@@ -219,9 +219,12 @@ function isOrderBlockUnmitigated(params: {
 }
 
 // ============================================================================
-// STRONGEST DEMAND/SUPPLY ZONE POI SELECTION
-// Scores every M15 OB / FVG / swing by freshness, impulse departure strength,
-// unbroken status, ATR width sanity, distance, and liquidity-pool proximity.
+// INSTITUTIONAL POI ONLY
+// Priority:
+//   1. Fresh unmitigated M15 Order Block
+//   2. Fresh M15 FVG (untouched imbalance)
+//   3. Untapped M15 liquidity pool (recent swing high/low)
+// Mitigated OBs and synthetic mid-range zones are REJECTED.
 // ============================================================================
 function buildM15Liquidity(params: {
   m15Candles: Candle[];
@@ -238,6 +241,7 @@ function buildM15Liquidity(params: {
   poiBottom: number;
   poiType: M15Liquidity["poiType"];
   obMitigated: boolean;
+  institutional: boolean;
 } {
   const { m15Candles, m15Swings, m15OrderBlocks, m15Fvgs, direction, currentPrice, atrM15 } = params;
   const isLong = direction === "long";
@@ -250,154 +254,127 @@ function buildM15Liquidity(params: {
   const sample = m15Candles.slice(-40);
   const recentHigh = Math.max(...sample.map((c) => c.high));
   const recentLow = Math.min(...sample.map((c) => c.low));
-
   const poolHigh = above?.price ?? recentHigh;
   const poolLow = below?.price ?? recentLow;
   const atrSafe = Math.max(atrM15, 1e-9);
 
-  type Cand = {
-    top: number;
-    bottom: number;
-    index: number;
-    fresh: boolean;
-    kind: "ob" | "fvg" | "swing";
-    poiType: M15Liquidity["poiType"];
-  };
+  // 1) Unmitigated M15 Order Blocks (fresh only — mitigated rejected)
+  const freshObs = (m15OrderBlocks ?? [])
+    .filter((o: any) => {
+      if (typeof o?.top !== "number" || typeof o?.bottom !== "number") return false;
+      const top = Math.max(o.top, o.bottom);
+      const bot = Math.min(o.top, o.bottom);
+      const width = top - bot;
+      if (!Number.isFinite(width) || width <= 0) return false;
+      // ATR width sanity — reject giant sloppy zones and micro noise
+      const widthAtr = width / atrSafe;
+      if (widthAtr > 2.5 || widthAtr < 0.08) return false;
+      // Correct side of price (must be at/below price for long, at/above for short)
+      if (isLong && top > currentPrice + atrSafe * 0.1) return false;
+      if (!isLong && bot < currentPrice - atrSafe * 0.1) return false;
+      const index = typeof o.index === "number" ? o.index : m15Candles.length - 1;
+      return isOrderBlockUnmitigated({
+        candles: m15Candles,
+        obTop: top,
+        obBottom: bot,
+        direction,
+        fromIndex: index + 1,
+      });
+    })
+    .map((o: any) => {
+      const top = Math.max(o.top, o.bottom);
+      const bot = Math.min(o.top, o.bottom);
+      const index = typeof o.index === "number" ? o.index : m15Candles.length - 1;
+      // Score by impulse departure + proximity
+      let impulse = 0;
+      for (let i = index + 1; i < Math.min(m15Candles.length, index + 8); i++) {
+        const c = m15Candles[i];
+        const body = Math.abs(c.close - c.open);
+        const dirOk = isLong ? c.close > c.open : c.close < c.open;
+        if (dirOk) impulse = Math.max(impulse, body);
+      }
+      const dist = isLong ? currentPrice - top : bot - currentPrice;
+      const score = (impulse / atrSafe) * 20 - (Math.max(0, dist) / atrSafe) * 5;
+      return { top, bottom: bot, index, score };
+    })
+    .sort((a: any, b: any) => b.score - a.score);
 
-  const candidates: Cand[] = [];
-
-  for (const o of m15OrderBlocks ?? []) {
-    if (typeof o?.top !== "number" || typeof o?.bottom !== "number") continue;
-    const top = Math.max(o.top, o.bottom);
-    const bot = Math.min(o.top, o.bottom);
-    const index = typeof o.index === "number" ? o.index : m15Candles.length - 1;
-    const fresh = isOrderBlockUnmitigated({
-      candles: m15Candles,
-      obTop: top,
-      obBottom: bot,
-      direction,
-      fromIndex: index + 1,
-    });
-    candidates.push({
-      top,
-      bottom: bot,
-      index,
-      fresh,
-      kind: "ob",
-      poiType: fresh ? "unmitigated-ob" : "mitigated-ob",
-    });
-  }
-
-  for (const f of m15Fvgs ?? []) {
-    if (typeof f?.top !== "number" || typeof f?.bottom !== "number") continue;
-    const top = Math.max(f.top, f.bottom);
-    const bot = Math.min(f.top, f.bottom);
-    const index = typeof f.index === "number" ? f.index : m15Candles.length - 1;
-    candidates.push({
-      top,
-      bottom: bot,
-      index,
-      fresh: true,
-      kind: "fvg",
-      poiType: "fvg",
-    });
-  }
-
-  const targetSwing = isLong ? below : above;
-  if (targetSwing) {
-    const lvl = targetSwing.price;
-    const pad = Math.max(atrSafe * 0.5, (recentHigh - recentLow) * 0.08);
-    candidates.push({
-      top: lvl + pad,
-      bottom: lvl - pad,
-      index: targetSwing.index ?? m15Candles.length - 1,
-      fresh: true,
-      kind: "swing",
-      poiType: "swing",
-    });
-  }
-
-  const scoreZone = (z: Cand): number => {
-    const top = z.top;
-    const bot = z.bottom;
-    const width = top - bot;
-    if (!Number.isFinite(width) || width <= 0) return -Infinity;
-
-    // Correct side of price
-    if (isLong && top > currentPrice + atrSafe * 0.25) return -Infinity;
-    if (!isLong && bot < currentPrice - atrSafe * 0.25) return -Infinity;
-
-    // ATR width sanity — reject sloppy giant zones and noise micro-zones
-    const widthAtr = width / atrSafe;
-    if (widthAtr > 2.5) return -Infinity;
-    if (widthAtr < 0.08) return -Infinity;
-
-    let score = 0;
-
-    // Freshness is the biggest edge
-    if (z.fresh) score += 40;
-    else score -= 15;
-
-    // Zone type base
-    if (z.kind === "ob") score += 20;
-    else if (z.kind === "fvg") score += 10;
-    else score += 4;
-
-    // Impulse departure strength after zone index
-    const idx = Math.max(0, Math.min(m15Candles.length - 1, z.index));
-    let impulse = 0;
-    for (let i = idx + 1; i < Math.min(m15Candles.length, idx + 6); i++) {
-      const c = m15Candles[i];
-      const body = Math.abs(c.close - c.open);
-      const dirOk = isLong ? c.close > c.open : c.close < c.open;
-      if (dirOk) impulse = Math.max(impulse, body);
-    }
-    score += Math.min(20, (impulse / atrSafe) * 12);
-
-    // Unbroken = stronger
-    const unbroken = isOrderBlockUnmitigated({
-      candles: m15Candles,
-      obTop: top,
-      obBottom: bot,
-      direction,
-      fromIndex: idx + 1,
-    });
-    if (unbroken) score += 12;
-
-    // Distance preference — nearer zone scored higher, but only up to a point
-    const dist = isLong ? currentPrice - top : bot - currentPrice;
-    const distAtr = Math.max(0, dist) / atrSafe;
-    score += Math.max(0, 18 - distAtr * 6);
-
-    // Liquidity pool touch bonus
-    if (isLong) {
-      if (bot <= poolLow + atrSafe * 0.5) score += 5;
-    } else {
-      if (top >= poolHigh - atrSafe * 0.5) score += 5;
-    }
-
-    return score;
-  };
-
-  let best: (Cand & { score: number }) | null = null;
-  for (const c of candidates) {
-    const s = scoreZone(c);
-    if (s === -Infinity) continue;
-    if (!best || s > best.score) best = { ...c, score: s };
-  }
-
-  if (best && best.score > 0) {
+  if (freshObs.length > 0) {
+    const ob = freshObs[0];
     return {
       poolHigh,
       poolLow,
-      poiTop: best.top,
-      poiBottom: best.bottom,
-      poiType: best.poiType,
-      obMitigated: best.poiType === "mitigated-ob",
+      poiTop: ob.top,
+      poiBottom: ob.bottom,
+      poiType: "unmitigated-ob",
+      obMitigated: false,
+      institutional: true,
     };
   }
 
-  // Fallback synthetic around midpoint
+  // 2) Fresh FVGs (untouched imbalance)
+  const freshFvgs = (m15Fvgs ?? [])
+    .filter((f: any) => {
+      if (typeof f?.top !== "number" || typeof f?.bottom !== "number") return false;
+      const top = Math.max(f.top, f.bottom);
+      const bot = Math.min(f.top, f.bottom);
+      const width = top - bot;
+      if (!Number.isFinite(width) || width <= 0) return false;
+      const widthAtr = width / atrSafe;
+      if (widthAtr > 2.5 || widthAtr < 0.05) return false;
+      // Correct side
+      if (isLong && top > currentPrice + atrSafe * 0.1) return false;
+      if (!isLong && bot < currentPrice - atrSafe * 0.1) return false;
+      const index = typeof f.index === "number" ? f.index : m15Candles.length - 1;
+      // Untouched: no candle body closed through the gap
+      return isOrderBlockUnmitigated({
+        candles: m15Candles,
+        obTop: top,
+        obBottom: bot,
+        direction,
+        fromIndex: index + 1,
+      });
+    })
+    .map((f: any) => {
+      const top = Math.max(f.top, f.bottom);
+      const bot = Math.min(f.top, f.bottom);
+      const index = typeof f.index === "number" ? f.index : m15Candles.length - 1;
+      const dist = isLong ? currentPrice - top : bot - currentPrice;
+      const score = -(Math.max(0, dist) / atrSafe) * 6;
+      return { top, bottom: bot, index, score };
+    })
+    .sort((a: any, b: any) => b.score - a.score);
+
+  if (freshFvgs.length > 0) {
+    const fv = freshFvgs[0];
+    return {
+      poolHigh,
+      poolLow,
+      poiTop: fv.top,
+      poiBottom: fv.bottom,
+      poiType: "fvg",
+      obMitigated: false,
+      institutional: true,
+    };
+  }
+
+  // 3) Untapped M15 liquidity pool (recent swing low/high on correct side)
+  const targetSwing = isLong ? below : above;
+  if (targetSwing) {
+    const lvl = targetSwing.price;
+    const pad = Math.max(atrSafe * 0.35, (recentHigh - recentLow) * 0.05);
+    return {
+      poolHigh,
+      poolLow,
+      poiTop: lvl + pad,
+      poiBottom: lvl - pad,
+      poiType: "swing",
+      obMitigated: false,
+      institutional: true,
+    };
+  }
+
+  // No institutional zone available — return synthetic marker but flag institutional=false
   const mid = (recentHigh + recentLow) / 2;
   const pad = Math.max(atrSafe * 0.4, 1e-9);
   return {
@@ -407,6 +384,7 @@ function buildM15Liquidity(params: {
     poiBottom: mid - pad,
     poiType: "synthetic",
     obMitigated: true,
+    institutional: false,
   };
 }
 
@@ -508,6 +486,9 @@ function detectM15Apa(params: {
     direction, currentPrice, atrM15,
   });
 
+  // Reject synthetic — only institutional zones allowed
+  if (!(liq as any).institutional) return null;
+
   if (!Number.isFinite(liq.poiTop) || !Number.isFinite(liq.poiBottom) || liq.poiTop <= liq.poiBottom) {
     return null;
   }
@@ -570,7 +551,7 @@ function buildM15Fallback(params: {
   direction: SignalDirection;
   currentPrice: number;
   atrM15: number;
-}): M15Liquidity {
+}): M15Liquidity | null {
   const { m15Candles, m15Swings, m15OrderBlocks, m15Fvgs, direction, currentPrice, atrM15 } = params;
   const isLong = direction === "long";
   const sample = m15Candles.slice(-40);
@@ -582,6 +563,9 @@ function buildM15Fallback(params: {
     m15Candles, m15Swings, m15OrderBlocks, m15Fvgs,
     direction, currentPrice, atrM15,
   });
+
+  // Reject synthetic — only institutional zones in fallback too
+  if (!(liq as any).institutional) return null;
 
   const highs = m15Swings.filter((s) => s.kind === "high").sort((a, b) => b.index - a.index);
   const lows = m15Swings.filter((s) => s.kind === "low").sort((a, b) => b.index - a.index);
@@ -615,7 +599,7 @@ function buildM15Fallback(params: {
     strict: false,
     regime,
     m15Swings,
-    reason: `M15 Liquidity POI ${liq.poiType} · Regime ${regime.toUpperCase()}`,
+    reason: `M15 Institutional POI ${liq.poiType} · Regime ${regime.toUpperCase()}`,
   };
 }
 
@@ -668,10 +652,6 @@ function getM1Confirmation(params: {
   return { confirmed: false, strong: false, type: "awaiting M1 confirmation" };
 }
 
-// ============================================================================
-// BALANCED TREND FIB
-// TPs are compressed (TP1 ~1.15x, TP2 1.5x, TP3 1.9x) so TP1 is reachable.
-// ============================================================================
 function buildTrendFib(params: {
   m15Candles: Candle[];
   direction: SignalDirection;
@@ -708,7 +688,7 @@ function buildTrendFib(params: {
   const ret_0_5 = swingEnd - dirSign * range * 0.5;
   const ret_0_618 = swingEnd - dirSign * range * 0.618;
 
-  // Balanced extensions (TP1 no longer 1.272× the giant wick range)
+  // Balanced extensions
   const ext_1_272 = swingStart + dirSign * range * 1.15;
   const ext_1_618 = swingStart + dirSign * range * 1.5;
   const ext_2_0 = swingStart + dirSign * range * 1.9;
@@ -804,6 +784,15 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     });
   }
 
+  // NO INSTITUTIONAL ZONE → refuse signal. No mitigated zones, no synthetic.
+  if (!liq) {
+    return {
+      setup: null,
+      reason: `No institutional POI available (no fresh unmitigated M15 order block, no fresh FVG, no untapped liquidity pool on the ${direction} side). Waiting for genuine institutional zone.`,
+      notes: [],
+    };
+  }
+
   const isLong = direction === "long";
   const poiTop = Math.max(liq.poiTop, liq.poiBottom);
   const poiBottom = Math.min(liq.poiTop, liq.poiBottom);
@@ -884,18 +873,28 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     atrM15,
   });
 
-  // Enforce monotonic TP ordering and minimum 1R for TP1
+  // Balanced TP enforcement
   const riskRaw = Math.max(Math.abs(entry - stopLoss), 1e-9);
   let fTp1 = tp1, fTp2 = tp2, fTp3 = tp3;
   if (isLong) {
     fTp1 = Math.max(fTp1, entry + riskRaw * 1.0);
-    fTp2 = Math.max(fTp2, fTp1 + atrM15 * 0.5);
-    fTp3 = Math.max(fTp3, fTp2 + atrM15 * 0.5);
+    fTp2 = Math.max(fTp2, fTp1 + riskRaw * 0.5);
+    fTp3 = Math.max(fTp3, fTp2 + riskRaw * 0.5);
   } else {
     fTp1 = Math.min(fTp1, entry - riskRaw * 1.0);
-    fTp2 = Math.min(fTp2, fTp1 - atrM15 * 0.5);
-    fTp3 = Math.min(fTp3, fTp2 - atrM15 * 0.5);
+    fTp2 = Math.min(fTp2, fTp1 - riskRaw * 0.5);
+    fTp3 = Math.min(fTp3, fTp2 - riskRaw * 0.5);
   }
+
+  const balancedFib: FibonacciData = {
+    ...fib,
+    ext_1_272: fTp1,
+    ext_1_618: fTp2,
+    ext_2_0: fTp3,
+    tp1: fTp1,
+    tp2: fTp2,
+    tp3: fTp3,
+  };
 
   const risk = riskRaw;
   const riskPips = Math.max(1, Math.round(risk / pipSize(pair)));
@@ -904,7 +903,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const rr = (r: number) => `1:${(r / (riskPips || 1)).toFixed(2)}`;
   const riskReward: [string, string, string] = [rr(rewardPips[0]), rr(rewardPips[1]), rr(rewardPips[2])];
 
-  let score = liq.strict ? 85 : 65;
+  let score = liq.strict ? 85 : 70;
   if (m1Conf.confirmed) score += 8;
   if (m1Conf.strong) score += 4;
   if (directionSource !== "M5") score += 3;
@@ -945,7 +944,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     confidence,
     score,
     notes: [
-      `M15 LIQUIDITY APA · ${liq.strict ? "COMPLETE" : "STRUCTURE"} · Pattern: ${liq.pattern} · POI: ${liq.poiType}${liq.obMitigated ? " (mitigated)" : " (FRESH)"} · Inv X: ${liq.invalidationXType} · New Inv: ${liq.newInvalidationType ?? "n/a"} · Retest: ${liq.structureRetestType} · Regime: ${liq.regime.toUpperCase()}`,
+      `M15 INSTITUTIONAL APA · ${liq.strict ? "COMPLETE" : "STRUCTURE"} · Pattern: ${liq.pattern} · POI: ${liq.poiType}${liq.obMitigated ? "" : " (FRESH)"} · Inv X: ${liq.invalidationXType} · New Inv: ${liq.newInvalidationType ?? "n/a"} · Retest: ${liq.structureRetestType} · Regime: ${liq.regime.toUpperCase()}`,
       liq.reason,
       `M15 Liquidity pools — Pool High (sell-side): ${roundTo(pair, liq.poolHigh)} · Pool Low (buy-side): ${roundTo(pair, liq.poolLow)}`,
       `Invalidation X: ${roundTo(pair, liq.invalidationX)} · Hidden Inv: ${roundTo(pair, liq.hiddenInvalidation)} · Hidden Structure: ${roundTo(pair, liq.hiddenStructureLevel)}`,
@@ -954,26 +953,26 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       `Daily Confirmation: ${(isLong ? dailyConfirmsLong : dailyConfirmsShort) ? "✓" : "✗"}`,
       `M1 Confirmation: ${m1Conf.confirmed ? m1Conf.type : "pending"}`,
       `SL: ${roundTo(pair, stopLoss)} (beyond M15 liquidity extreme + 0.5 M15 ATR)`,
-      `Fib leg (M15): ${roundTo(pair, fib.swingStart)} → ${roundTo(pair, fib.swingEnd)} (range ${roundTo(pair, fib.range)})`,
+      `Fib leg (M15): ${roundTo(pair, balancedFib.swingStart)} → ${roundTo(pair, balancedFib.swingEnd)} (range ${roundTo(pair, balancedFib.range)})`,
       `TP1 ${roundTo(pair, fTp1)} (1.15 ext) · TP2 ${roundTo(pair, fTp2)} (1.5 ext) · TP3 ${roundTo(pair, fTp3)} (1.9 ext)`,
     ],
     zone,
     fibonacci: {
-      ...fib,
-      swingStart: roundTo(pair, fib.swingStart),
-      swingEnd: roundTo(pair, fib.swingEnd),
-      range: roundTo(pair, fib.range),
-      ret_0_5: roundTo(pair, fib.ret_0_5),
-      ret_0_618: roundTo(pair, fib.ret_0_618),
-      ext_1_272: roundTo(pair, fib.ext_1_272),
-      ext_1_618: roundTo(pair, fib.ext_1_618),
-      ext_2_0: roundTo(pair, fib.ext_2_0),
+      ...balancedFib,
+      swingStart: roundTo(pair, balancedFib.swingStart),
+      swingEnd: roundTo(pair, balancedFib.swingEnd),
+      range: roundTo(pair, balancedFib.range),
+      ret_0_5: roundTo(pair, balancedFib.ret_0_5),
+      ret_0_618: roundTo(pair, balancedFib.ret_0_618),
+      ext_1_272: roundTo(pair, fTp1),
+      ext_1_618: roundTo(pair, fTp2),
+      ext_2_0: roundTo(pair, fTp3),
       tp1: roundTo(pair, fTp1),
       tp2: roundTo(pair, fTp2),
       tp3: roundTo(pair, fTp3),
     },
     institutional: {
-      strategy: "APA_COMPLETE_M15_LIQUIDITY",
+      strategy: "APA_COMPLETE_M15_INSTITUTIONAL",
       pattern: liq.pattern,
       poiType: liq.poiType,
       obMitigated: liq.obMitigated,
@@ -1005,7 +1004,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   return {
     setup,
-    reason: `M15 Liquidity APA ${liq.strict ? "COMPLETE" : "STRUCTURE"} ${liq.pattern} · POI ${liq.poiType}${liq.obMitigated ? "" : " (fresh)"} · ${liq.invalidationXType} Inv X · ${liq.regime}: ${signalLabel} @ ${roundTo(pair, entry)} · SL ${roundTo(pair, stopLoss)} · TP1 ${roundTo(pair, fTp1)} · R:R ${riskReward[0]}`,
+    reason: `M15 Institutional APA ${liq.strict ? "COMPLETE" : "STRUCTURE"} ${liq.pattern} · POI ${liq.poiType}${liq.obMitigated ? "" : " (fresh)"} · ${liq.invalidationXType} Inv X · ${liq.regime}: ${signalLabel} @ ${roundTo(pair, entry)} · SL ${roundTo(pair, stopLoss)} · TP1 ${roundTo(pair, fTp1)} · R:R ${riskReward[0]}`,
     notes: [],
   };
 }
