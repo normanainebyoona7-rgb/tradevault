@@ -7,8 +7,13 @@ import type { SupplyDemandZone } from "@/lib/zone-strategy";
 import type { OrderFlowSummary } from "@/lib/order-flow";
 
 // ============================================================================
-// APA-ONLY ENGINE
-// Horizontal swing levels + market structure + liquidity sweeps + BOS/retest.
+// APA-ONLY ENGINE — MULTI-TIMEFRAME (HTF confluence + LTF entry mechanics)
+//
+//   D1   → regime gate (hard veto on counter-D1 setups)
+//   H4   → bias + HTF targets
+//   H1   → bias + HTF sweep/BOS + targets
+//   TF   → entry mechanics: sweep → BOS → retest → entry level, SL, TP
+//
 // All entries are simulated limit-order proposals. No market orders.
 // ============================================================================
 
@@ -39,12 +44,6 @@ export interface FibonacciData {
   tp3: number;
 }
 
-// ----------------------------------------------------------------------------
-// Institutional metadata attached to every APA signal.
-// Replaces the previous `any` so the scanner / analyze-chart / LiveChart
-// can be typed against it.
-// ----------------------------------------------------------------------------
-
 export interface InstitutionalSweep {
   level: number;
   extreme: number;
@@ -70,10 +69,16 @@ export interface InstitutionalMeta {
   liquiditySweep: InstitutionalSweep | null;
   breakOfStructure: InstitutionalBreak | null;
   retestIndex: number | null;
+  /** Entry-timeframe structure trend (replaces the old m15Trend — kept under
+   *  the same key for backwards compatibility with the chart component). */
   m15Trend: string;
   h1Trend: string;
   h4Trend: string;
   d1Trend: string;
+  /** Higher-timeframe sweep confirmed on H1 (if any). */
+  h1Sweep: InstitutionalSweep | null;
+  /** Higher-timeframe BOS confirmed on H1 (if any). */
+  h1Break: InstitutionalBreak | null;
   marketRegime: MarketRegime;
   sniperMode: SniperMode;
   orderFlow: OrderFlowSummary | null;
@@ -455,33 +460,60 @@ export function buildInstitutionalSignal(
     };
   }
 
+  // ------------------------------------------------------------------
+  // Entry-timeframe candle set.
+  //
+  // The APA entry mechanics (sweep / BOS / retest / entry level) run on
+  // the SELECTED analysis timeframe — not on a hardcoded M15 series.
+  // `m15Candles` remains the fallback if the caller only supplied that.
+  // ------------------------------------------------------------------
+  const entryCandles = candles;
+
   const m15Candles =
     input.m15Candles && input.m15Candles.length >= 20
       ? input.m15Candles
-      : candles;
+      : entryCandles;
 
-  const lastCandle = candles[candles.length - 1];
-  const atr = calcATR(candles) || Math.max(lastCandle.high - lastCandle.low, safePipSize(pair));
-  const atrM15 = calcATR(m15Candles) || atr;
+  const h1Candles = input.h1Candles && input.h1Candles.length >= 20
+    ? input.h1Candles
+    : [];
+
+  const h4Candles = input.h4Candles && input.h4Candles.length >= 20
+    ? input.h4Candles
+    : [];
+
+  const d1Candles = input.d1Candles && input.d1Candles.length >= 20
+    ? input.d1Candles
+    : [];
+
+  const lastCandle = entryCandles[entryCandles.length - 1];
+  const atr =
+    calcATR(entryCandles) ||
+    Math.max(lastCandle.high - lastCandle.low, safePipSize(pair));
+  const atrEntry = atr;
   const pip = safePipSize(pair);
 
-  const levels = getHorizontalLevels(m15Candles);
-  const recent = m15Candles.slice(-40);
+  const levels = getHorizontalLevels(entryCandles);
+  const h1Levels = h1Candles.length >= 20 ? getHorizontalLevels(h1Candles) : [];
+  const h4Levels = h4Candles.length >= 20 ? getHorizontalLevels(h4Candles) : [];
 
+  const recent = entryCandles.slice(-40);
   const recentHigh = Math.max(...recent.map((c) => c.high));
   const recentLow = Math.min(...recent.map((c) => c.low));
 
-  const m15Trend = getStructureTrend(m15Candles, mtf?.m15Structure);
-  const h1Trend = getStructureTrend(input.h1Candles ?? [], mtf?.h1Structure);
-  const h4Trend = getStructureTrend(input.h4Candles ?? [], mtf?.h4Structure);
-  const d1Trend = getStructureTrend(input.d1Candles ?? [], mtf?.d1Structure);
+  const entryTrend = getStructureTrend(entryCandles, mtf?.m15Structure);
+  const h1Trend = getStructureTrend(h1Candles, mtf?.h1Structure);
+  const h4Trend = getStructureTrend(h4Candles, mtf?.h4Structure);
+  const d1Trend = getStructureTrend(d1Candles, mtf?.d1Structure);
 
-  // APA directional assessment: structure first, then the latest candle.
+  // ------------------------------------------------------------------
+  // Direction selection — entry TF → H1 → H4 cascade, last candle fallback.
+  // ------------------------------------------------------------------
   let direction: SignalDirection;
 
-  if (m15Trend === "bullish" && h1Trend !== "bearish") {
+  if (entryTrend === "bullish" && h1Trend !== "bearish") {
     direction = "long";
-  } else if (m15Trend === "bearish" && h1Trend !== "bullish") {
+  } else if (entryTrend === "bearish" && h1Trend !== "bullish") {
     direction = "short";
   } else if (h1Trend === "bullish" && h4Trend !== "bearish") {
     direction = "long";
@@ -491,9 +523,30 @@ export function buildInstitutionalSignal(
     direction = lastCandle.close >= lastCandle.open ? "long" : "short";
   }
 
-  const sweep = findRecentSweep(m15Candles, levels, direction);
+  // ------------------------------------------------------------------
+  // D1 regime gate — hard veto on counter-D1 setups.
+  // A D1-neutral reading does NOT reject; it only removes the D1 bonus.
+  // ------------------------------------------------------------------
+  const d1Expected = direction === "long" ? "bullish" : "bearish";
+  const d1Opposite = direction === "long" ? "bearish" : "bullish";
+
+  if (d1Trend === d1Opposite) {
+    return {
+      setup: null,
+      reason:
+        `Counter-D1 setup rejected: entry-timeframe direction is ` +
+        `${direction.toUpperCase()} but D1 structure is ${d1Trend}. ` +
+        `HTF regime must not oppose the proposed entry.`,
+      notes: [],
+    };
+  }
+
+  // ------------------------------------------------------------------
+  // Entry-TF sweep / BOS / retest.
+  // ------------------------------------------------------------------
+  const sweep = findRecentSweep(entryCandles, levels, direction);
   const breakData = sweep
-    ? findBreakAfterSweep(m15Candles, sweep.index, direction)
+    ? findBreakAfterSweep(entryCandles, sweep.index, direction)
     : null;
 
   const entryLevel = selectEntryLevel(
@@ -503,11 +556,11 @@ export function buildInstitutionalSignal(
     direction === "long" ? recentLow : recentHigh,
   );
 
-  const tolerance = Math.max(atrM15 * 0.15, pip * 2);
+  const tolerance = Math.max(atrEntry * 0.15, pip * 2);
 
   const retestIndex = breakData
     ? findRetest(
-        m15Candles,
+        entryCandles,
         breakData.index,
         breakData.level,
         direction,
@@ -515,42 +568,61 @@ export function buildInstitutionalSignal(
       )
     : -1;
 
-  const strict = Boolean(sweep && breakData && retestIndex >= 0);
+  // ------------------------------------------------------------------
+  // H1 confirmation — a higher-timeframe sweep and/or BOS.
+  // These do NOT replace the entry-TF mechanics; they upgrade strictness
+  // and the score.
+  // ------------------------------------------------------------------
+  const h1Sweep = h1Candles.length >= 20
+    ? findRecentSweep(h1Candles, h1Levels, direction)
+    : null;
+
+  const h1Break = h1Sweep
+    ? findBreakAfterSweep(h1Candles, h1Sweep.index, direction)
+    : null;
+
+  const entryStrict = Boolean(sweep && breakData && retestIndex >= 0);
+  const h1Confirmed = Boolean(h1Sweep && h1Break);
+  const strict = entryStrict || h1Confirmed;
 
   const pattern: ApaPatternType = strict
     ? direction === "long" ? "OBR" : "OBC"
     : direction === "long" ? "BBR" : "BBC1";
 
-  // A limit proposal must always be on the correct side of current price.
-  // If the market has no suitable historical level, use a clearly marked
-  // provisional reference derived from the recent range.
+  // ------------------------------------------------------------------
+  // Limit entry — must be on the correct side of current price.
+  // ------------------------------------------------------------------
   let entry = entryLevel.price;
 
   if (direction === "long" && entry >= currentPrice) {
-    entry = currentPrice - Math.max(atrM15 * 0.25, pip * 2);
+    entry = currentPrice - Math.max(atrEntry * 0.25, pip * 2);
   }
 
   if (direction === "short" && entry <= currentPrice) {
-    entry = currentPrice + Math.max(atrM15 * 0.25, pip * 2);
+    entry = currentPrice + Math.max(atrEntry * 0.25, pip * 2);
   }
 
-  const zoneHalfWidth = Math.max(atrM15 * 0.08, pip);
+  const zoneHalfWidth = Math.max(atrEntry * 0.08, pip);
   const zoneTop = entry + zoneHalfWidth;
   const zoneBottom = entry - zoneHalfWidth;
 
-  const invalidation = direction === "long"
-    ? Math.min(
-        sweep?.extreme ?? recentLow,
-        recentLow,
-        entry - pip,
-      )
-    : Math.max(
-        sweep?.extreme ?? recentHigh,
-        recentHigh,
-        entry + pip,
-      );
+  // ------------------------------------------------------------------
+  // Invalidation — nearest adverse extreme on the entry timeframe, plus
+  // the H1 sweep extreme if present (HTF sweep is the *real* invalidation
+  // in APA).
+  // ------------------------------------------------------------------
+  const invalidationParts: number[] = [];
 
-  const stopBuffer = Math.max(atrM15 * 0.2, pip * 2);
+  if (sweep) invalidationParts.push(sweep.extreme);
+  if (h1Sweep) invalidationParts.push(h1Sweep.extreme);
+  invalidationParts.push(direction === "long" ? recentLow : recentHigh);
+  invalidationParts.push(direction === "long" ? entry - pip : entry + pip);
+
+  const invalidation = direction === "long"
+    ? Math.min(...invalidationParts)
+    : Math.max(...invalidationParts);
+
+  const stopBuffer = Math.max(atrEntry * 0.2, pip * 2);
   let stopLoss = direction === "long"
     ? invalidation - stopBuffer
     : invalidation + stopBuffer;
@@ -558,12 +630,18 @@ export function buildInstitutionalSignal(
   let risk = Math.abs(entry - stopLoss);
 
   if (!Number.isFinite(risk) || risk < pip * 2) {
-    risk = Math.max(atrM15, pip * 5);
+    risk = Math.max(atrEntry, pip * 5);
     stopLoss = direction === "long" ? entry - risk : entry + risk;
   }
 
+  // ------------------------------------------------------------------
+  // HTF target pool — H4 + H1 + entry-TF opposing swings.
+  // TP1/2/3 now land at real HTF liquidity, not only entry-TF swings.
+  // ------------------------------------------------------------------
+  const targetPool = [...h4Levels, ...h1Levels, ...levels];
+
   const structuralTargets = getOpposingTargets(
-    levels,
+    targetPool,
     direction,
     entry,
     risk,
@@ -613,6 +691,28 @@ export function buildInstitutionalSignal(
     rr(rewardPips[2]),
   ];
 
+  // ------------------------------------------------------------------
+  // HTF-weighted score.
+  //
+  //   base                                 45
+  //   entry-TF sweep                        15
+  //   entry-TF BOS                          15
+  //   entry-TF retest                       10
+  //   entry-TF touches >= 2                  5
+  //   entry-TF trend agrees                  5
+  //   H1 trend agrees                        5
+  //   H4 trend agrees                       10
+  //   D1 trend agrees                       10
+  //   H1 sweep                              15
+  //   H1 BOS                                15
+  //                                       -----
+  //   theoretical max                      150  → clamped to 100
+  //
+  // The D1 gate has already rejected the counter-D1 case, so D1 agreement
+  // here is a *bonus* for an already-valid setup.
+  // ------------------------------------------------------------------
+  const expectedEntry = direction === "long" ? "bullish" : "bearish";
+
   const score = Math.min(
     100,
     45 +
@@ -620,8 +720,12 @@ export function buildInstitutionalSignal(
       (breakData ? 15 : 0) +
       (retestIndex >= 0 ? 10 : 0) +
       (entryLevel.touches >= 2 ? 5 : 0) +
-      (m15Trend === (direction === "long" ? "bullish" : "bearish") ? 5 : 0) +
-      (h1Trend === (direction === "long" ? "bullish" : "bearish") ? 5 : 0),
+      (entryTrend === expectedEntry ? 5 : 0) +
+      (h1Trend === expectedEntry ? 5 : 0) +
+      (h4Trend === expectedEntry ? 10 : 0) +
+      (d1Trend === d1Expected ? 10 : 0) +
+      (h1Sweep ? 15 : 0) +
+      (h1Break ? 15 : 0),
   );
 
   const confidence: "HIGH" | "MEDIUM" =
@@ -640,8 +744,11 @@ export function buildInstitutionalSignal(
     invalidation,
   );
 
-  const swingStart = direction === "long" ? stopLoss : stopLoss;
-  const swingEnd = direction === "long" ? tp3 : tp3;
+  // ------------------------------------------------------------------
+  // Fibonacci — derived from the final stop / TP3 range.
+  // ------------------------------------------------------------------
+  const swingStart = stopLoss;
+  const swingEnd = tp3;
   const fibRange = Math.abs(swingEnd - swingStart);
 
   const fibonacci: FibonacciData = {
@@ -660,18 +767,22 @@ export function buildInstitutionalSignal(
   };
 
   const notes = [
-    "APA horizontal-level analysis; simulated limit-order proposal only.",
+    "APA multi-timeframe analysis; simulated limit-order proposal only.",
     `Direction: ${direction.toUpperCase()}.`,
-    `M15 structure: ${m15Trend}. H1: ${h1Trend}. H4: ${h4Trend}. D1: ${d1Trend}.`,
-    `Horizontal ${entryLevel.kind} level: ${roundTo(pair, entryLevel.price)}.`,
-    `Level touches detected: ${entryLevel.touches}.`,
-    `Liquidity sweep: ${sweep ? "detected" : "not confirmed"}.`,
-    `Break of structure: ${breakData ? "detected" : "not confirmed"}.`,
-    `Retest: ${retestIndex >= 0 ? "detected" : "not confirmed"}.`,
+    `D1: ${d1Trend}. H4: ${h4Trend}. H1: ${h1Trend}. Entry-TF (${input.timeframe}): ${entryTrend}.`,
+    `D1 regime gate: passed (D1 ${d1Trend}; ${d1Trend === d1Expected ? "aligned" : "neutral"}).`,
+    `Entry-TF horizontal ${entryLevel.kind} level: ${roundTo(pair, entryLevel.price)}.`,
+    `Entry-TF level touches: ${entryLevel.touches}.`,
+    `Entry-TF liquidity sweep: ${sweep ? "detected" : "not confirmed"}.`,
+    `Entry-TF break of structure: ${breakData ? "detected" : "not confirmed"}.`,
+    `Entry-TF retest: ${retestIndex >= 0 ? "detected" : "not confirmed"}.`,
+    `H1 sweep: ${h1Sweep ? "detected" : "not confirmed"}.`,
+    `H1 BOS: ${h1Break ? "detected" : "not confirmed"}.`,
     `APA classification: ${strict ? "confirmed sequence" : "provisional scenario"}.`,
     `Entry: ${roundTo(pair, entry)}. Stop: ${roundTo(pair, stopLoss)}.`,
     `TP1: ${roundTo(pair, tp1)}. TP2: ${roundTo(pair, tp2)}. TP3: ${roundTo(pair, tp3)}.`,
-    "Targets are structural references or clearly identified fallback estimates, not validated forecasts.",
+    `Target pool: H4 swings (${h4Levels.length}) + H1 swings (${h1Levels.length}) + entry-TF swings (${levels.length}).`,
+    "Targets are structural HTF/entry-TF references or clearly identified fallback estimates, not validated forecasts.",
   ];
 
   const institutional: InstitutionalMeta = {
@@ -699,11 +810,25 @@ export function buildInstitutionalSignal(
         }
       : null,
     retestIndex: retestIndex >= 0 ? retestIndex : null,
-    m15Trend,
+    // Kept under the historical key for the chart component:
+    m15Trend: entryTrend,
     h1Trend,
     h4Trend,
     d1Trend,
-    marketRegime: detectRegime(m15Candles),
+    h1Sweep: h1Sweep
+      ? {
+          level: roundTo(pair, h1Sweep.level),
+          extreme: roundTo(pair, h1Sweep.extreme),
+          index: h1Sweep.index,
+        }
+      : null,
+    h1Break: h1Break
+      ? {
+          level: roundTo(pair, h1Break.level),
+          index: h1Break.index,
+        }
+      : null,
+    marketRegime: detectRegime(entryCandles),
     sniperMode: input.sniperMode ?? "scoring",
     orderFlow: input.orderFlow ?? null,
     simulatedOnly: true,
