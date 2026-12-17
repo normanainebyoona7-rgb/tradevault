@@ -1,6 +1,4 @@
 
-// src/app/api/analyze-chart/route.ts
-
 import { NextResponse } from "next/server";
 
 import { getSession } from "@/lib/auth/session";
@@ -25,10 +23,6 @@ import { isAdminEmail } from "@/lib/admin";
 import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
 import AnalysisEvent from "@/lib/models/analysis-event";
-
-// ============================================================================
-// CONFIGURATION
-// ============================================================================
 
 export const dynamic = "force-dynamic";
 
@@ -164,26 +158,18 @@ function getStructure(candles: any[]) {
 
 export async function POST(request: Request) {
   try {
-    // ------------------------------------------------------------------------
     // 1. AUTHENTICATION
-    // ------------------------------------------------------------------------
 
     const session = await getSession();
 
     if (!session) {
       return NextResponse.json(
-        {
-          error: "Unauthorized",
-        },
-        {
-          status: 401,
-        },
+        { error: "Unauthorized" },
+        { status: 401 },
       );
     }
 
-    // ------------------------------------------------------------------------
-    // 2. DATABASE AND GLOBAL CONFIGURATION
-    // ------------------------------------------------------------------------
+    // 2. DATABASE AND CONFIGURATION
 
     await dbConnect();
 
@@ -195,26 +181,18 @@ export async function POST(request: Request) {
           error: "AI disabled",
           message: cfg.aiDisabledMessage,
         },
-        {
-          status: 423,
-        },
+        { status: 423 },
       );
     }
 
-    // ------------------------------------------------------------------------
     // 3. REQUEST VALIDATION
-    // ------------------------------------------------------------------------
 
     const body = await request.json().catch(() => null);
 
     if (!body || typeof body !== "object") {
       return NextResponse.json(
-        {
-          error: "Invalid JSON",
-        },
-        {
-          status: 400,
-        },
+        { error: "Invalid JSON" },
+        { status: 400 },
       );
     }
 
@@ -226,17 +204,13 @@ export async function POST(request: Request) {
           error: "Unsupported pair",
           pair,
         },
-        {
-          status: 400,
-        },
+        { status: 400 },
       );
     }
 
     const timeframe = ANALYSIS_TIMEFRAME;
 
-    // ------------------------------------------------------------------------
-    // 4. USER SUBSCRIPTION
-    // ------------------------------------------------------------------------
+    // 4. SUBSCRIPTION
 
     const userId =
       (session as any)?.userId ||
@@ -248,9 +222,7 @@ export async function POST(request: Request) {
       String(userId || ""),
     );
 
-    // ------------------------------------------------------------------------
-    // 5. MULTI-TIMEFRAME CANDLE DATA
-    // ------------------------------------------------------------------------
+    // 5. MULTI-TIMEFRAME DATA
 
     const [
       d1Data,
@@ -269,18 +241,12 @@ export async function POST(request: Request) {
     ]);
 
     const d1Candles = (d1Data.candles ?? []).slice(-200);
-
     const h4Candles = (h4Data.candles ?? []).slice(-200);
-
     const h1Candles = (h1Data.candles ?? []).slice(-200);
-
     const m15Candles = (m15Data.candles ?? []).slice(-200);
-
     const m5Candles = (m5Data.candles ?? []).slice(-300);
 
-    // ------------------------------------------------------------------------
     // 6. DATA VALIDATION
-    // ------------------------------------------------------------------------
 
     if (m5Candles.length < 30) {
       return NextResponse.json(
@@ -288,27 +254,20 @@ export async function POST(request: Request) {
           status: "insufficient_data",
           error: "Insufficient M5 data",
           message:
-            "At least 30 M5 candles are required for historical APA analysis.",
+            "At least 30 M5 candles are required for a complete APA historical study.",
           analysis: null,
           signal: null,
           signals: [],
         },
-        {
-          status: 409,
-        },
+        { status: 409 },
       );
     }
 
-    // ------------------------------------------------------------------------
     // 7. MULTI-TIMEFRAME STRUCTURE
-    // ------------------------------------------------------------------------
 
     const d1Structure = getStructure(d1Candles);
-
     const h4Structure = getStructure(h4Candles);
-
     const h1Structure = getStructure(h1Candles);
-
     const m15Structure = getStructure(m15Candles);
 
     const mtf: MTFContext = {
@@ -319,25 +278,9 @@ export async function POST(request: Request) {
       usdStrength,
     };
 
-    console.log(
-      [
-        `[APA Analysis] ${pair}`,
-        `Timeframe=${timeframe}`,
-        `USD=${usdStrength.bias}(${usdStrength.score})`,
-        `D1=${d1Structure.trend}`,
-        `H4=${h4Structure.trend}`,
-        `H1=${h1Structure.trend}`,
-        `M15=${m15Structure.trend}`,
-        `Tier=${userTier}`,
-      ].join(" | "),
-    );
-
-    // ------------------------------------------------------------------------
     // 8. CURRENT MARKET DATA
-    // ------------------------------------------------------------------------
 
-    const latestCandle =
-      m5Candles[m5Candles.length - 1];
+    const latestCandle = m5Candles[m5Candles.length - 1];
 
     const currentPrice = Number(latestCandle.close);
 
@@ -348,18 +291,13 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           error: "Invalid market price",
-          message:
-            "The latest candle does not contain a valid closing price.",
+          message: "Latest candle has no valid closing price.",
         },
-        {
-          status: 409,
-        },
+        { status: 409 },
       );
     }
 
-    // ------------------------------------------------------------------------
-    // 9. HISTORICAL APA ANALYSIS
-    // ------------------------------------------------------------------------
+    // 9. APA ENGINE
 
     const result = buildInstitutionalSignal({
       pair,
@@ -373,6 +311,9 @@ export async function POST(request: Request) {
       m15Candles,
     });
 
+    // The analysis engine should always return an analysis object.
+    // Still handle unexpected failures safely.
+
     if (!result.analysis) {
       return NextResponse.json(
         {
@@ -385,15 +326,13 @@ export async function POST(request: Request) {
           currentPrice,
           mtf,
         },
-        {
-          status: 200,
-        },
+        { status: 200 },
       );
     }
 
-    // ------------------------------------------------------------------------
-    // 10. ANALYSIS EVENT LOGGING
-    // ------------------------------------------------------------------------
+    const analysis = result.analysis;
+
+    // 10. ANALYSIS LOGGING
 
     try {
       await AnalysisEvent.create({
@@ -406,10 +345,9 @@ export async function POST(request: Request) {
         ),
 
         pair,
-
         timeframe,
 
-        direction: "neutral",
+        direction: analysis.bias,
 
         tierAtTime: userTier,
       });
@@ -420,40 +358,74 @@ export async function POST(request: Request) {
       );
     }
 
-    // ------------------------------------------------------------------------
-    // 11. RESPONSE
-    // ------------------------------------------------------------------------
+    // 11. PROFESSIONAL APA RESPONSE
 
     const payload = {
       status: "analysis",
+      success: true,
 
       strategy: "APA_HORIZONTAL_LEVELS",
 
       simulatedOnly: true,
 
-      message:
-        "Historical APA analysis completed. This response contains chart-study information, not trading instructions.",
+      message: result.reason,
 
       pair,
-
       timeframe,
-
       currentPrice,
 
-      timestamp: result.analysis.timestamp,
+      timestamp: analysis.timestamp,
 
-      analysis: result.analysis,
+      // Complete historical APA report.
+      analysis,
+
+      // Convenient fields for dashboard components.
+      marketOverview: {
+        bias: analysis.bias,
+        regime: analysis.regime,
+        confidence: analysis.confidence,
+        pattern: analysis.pattern,
+      },
+
+      marketStructure: analysis.structure,
+
+      keyLevels: {
+        support: analysis.nearestSupport,
+        resistance: analysis.nearestResistance,
+        all: analysis.horizontalLevels,
+      },
+
+      liquidity: {
+        sweeps: analysis.events.filter(
+          (event) =>
+            event.type === "LIQUIDITY_SWEEP_HIGH" ||
+            event.type === "LIQUIDITY_SWEEP_LOW",
+        ),
+      },
+
+      structureEvents: analysis.events.filter(
+        (event) =>
+          event.type === "BULLISH_BOS" ||
+          event.type === "BEARISH_BOS" ||
+          event.type === "RETEST",
+      ),
+
+      fibonacci: analysis.fibonacci,
+
+      evidence: analysis.evidence,
+
+      observations: analysis.observations,
+
+      dataQuality: analysis.dataQuality,
 
       mtf,
 
+      // No executable orders are generated.
       signal: null,
-
       signals: [],
     };
 
-    // ------------------------------------------------------------------------
     // 12. ADMIN ACCESS
-    // ------------------------------------------------------------------------
 
     const email = String(
       (session as any)?.email ?? "",
@@ -467,28 +439,20 @@ export async function POST(request: Request) {
       return NextResponse.json(payload);
     }
 
-    // ------------------------------------------------------------------------
     // 13. SUBSCRIPTION GATING
-    // ------------------------------------------------------------------------
 
     return NextResponse.json(
       gateSignal(payload, userTier),
     );
   } catch (error: any) {
-    console.error(
-      "[APA analysis error]",
-      error,
-    );
+    console.error("[APA analysis error]", error);
 
     return NextResponse.json(
       {
         error: "APA analysis failed",
-        message:
-          error?.message ?? String(error),
+        message: error?.message ?? String(error),
       },
-      {
-        status: 500,
-      },
+      { status: 500 },
     );
   }
 }

@@ -8,8 +8,6 @@ import {
   CrosshairMode,
   LineStyle,
   type IChartApi,
-  type IPriceLine,
-  type ISeriesApi,
   type UTCTimestamp,
 } from "lightweight-charts";
 import {
@@ -25,15 +23,10 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { PAIR_GROUPS, formatPrice, pipSize } from "@/lib/pairs";
+import { PAIR_GROUPS, formatPrice } from "@/lib/pairs";
 import { computeOverlays, type Overlays } from "@/lib/overlays";
 import type { Candle } from "@/lib/data/candles";
 import { useSpeechSynthesis } from "@/hooks/useSpeechSynthesis";
-import {
-  createVoiceState,
-  evaluateVoiceTriggers,
-  generateAnalysisNarration,
-} from "@/lib/voice/co-pilot";
 import { buildFibonacciStudyFromCandles } from "@/lib/fibonacci-study";
 
 const TIMEFRAMES = ["5m", "15m", "1H", "4H", "1D"];
@@ -52,38 +45,100 @@ const TICK_INTERVAL_MS = 4000;
 
 export type ViewerRole = "admin" | "vvip" | "vip" | "free";
 
-interface ChartSetup {
+interface HorizontalLevel {
+  price: number;
+  kind: "high" | "low";
+  index: number;
+  time: number;
+  touches: number;
+  confirmed: boolean;
+  strength: "weak" | "moderate" | "strong";
+}
+
+interface ApaEvent {
+  type: string;
+  index: number;
+  time: number;
+  price: number;
+  description: string;
+}
+
+interface FibonacciStudy {
+  anchorA: number;
+  anchorB: number;
+  anchorC: number;
+  direction: "bullish" | "bearish";
+  levels: {
+    ratio: number;
+    label: string;
+    price: number;
+  }[];
+}
+
+interface ApaReport {
   pair: string;
-  direction: "long" | "short";
-  zone?: {
-    top: number;
-    bottom: number;
-    formedAt: number;
-    type?: string;
+  timeframe: string;
+  timestamp: number;
+  currentPrice: number;
+  regime: "uptrend" | "downtrend" | "consolidation";
+  bias: "bullish" | "bearish" | "neutral";
+  structure: {
+    d1: string;
+    h4: string;
+    h1: string;
+    m15: string;
   };
-  entryPrice: number;
-  stopLossPrice: number;
-  takeProfit1Price: number;
-  takeProfit2Price?: number | null;
-  takeProfit3Price?: number | null;
-  fibonacci?: any;
-  institutional?: any;
-  notes?: string[];
-  orderType?: string;
-  signalLabel?: string;
-  confidence?: string;
-  confidenceScore?: number;
-  simulatedOnly?: boolean;
+  horizontalLevels: HorizontalLevel[];
+  nearestSupport: HorizontalLevel | null;
+  nearestResistance: HorizontalLevel | null;
+  events: ApaEvent[];
+  pattern: "ACCUMULATION" | "MANIPULATION" | "DISTRIBUTION" | "UNCONFIRMED";
+  fibonacci: FibonacciStudy | null;
+  evidence: {
+    bullish: number;
+    bearish: number;
+    neutral: number;
+    total: number;
+  };
+  confidence: "LOW" | "MEDIUM" | "HIGH";
+  summary: string[];
+  observations: string[];
+  dataQuality: {
+    sufficientCandles: boolean;
+    confirmedSwings: number;
+    completeStructure: boolean;
+    validPrice: boolean;
+  };
 }
 
 interface AnalysisResult {
-  status?: string;
+  status: string;
   message?: string;
-  analysis?: string;
-  signal?: any;
-  signals?: any[];
+  analysis: ApaReport;
   pair: string;
   timeframe: string;
+  currentPrice?: number;
+  marketOverview?: {
+    bias: string;
+    regime: string;
+    confidence: string;
+    pattern: string;
+  };
+  marketStructure?: ApaReport["structure"];
+  keyLevels?: {
+    support: HorizontalLevel | null;
+    resistance: HorizontalLevel | null;
+    all: HorizontalLevel[];
+  };
+  liquidity?: {
+    sweeps: ApaEvent[];
+  };
+  structureEvents?: ApaEvent[];
+  fibonacci?: FibonacciStudy | null;
+  evidence?: ApaReport["evidence"];
+  observations?: string[];
+  dataQuality?: ApaReport["dataQuality"];
+  mtf?: any;
 }
 
 function isDark(): boolean {
@@ -105,51 +160,49 @@ function palette() {
   };
 }
 
-function numericValue(value: unknown): number | null {
-  const parsed = Number(value);
+function formatTime(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "—";
 
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  return new Date(value * 1000).toLocaleString();
 }
 
-function getApaLevels(setup: ChartSetup): Array<{
-  price: number;
-  label: string;
-  color: string;
-  dashed: boolean;
-}> {
-  const institutional = setup.institutional ?? {};
-  const levels: Array<{
-    price: number;
-    label: string;
-    color: string;
-    dashed: boolean;
-  }> = [];
+function strengthClass(strength: string): string {
+  if (strength === "strong") {
+    return "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400";
+  }
 
-  const add = (
-    value: unknown,
-    label: string,
-    color: string,
-    dashed = true,
-  ) => {
-    const price = numericValue(value);
+  if (strength === "moderate") {
+    return "bg-amber-500/10 text-amber-600 dark:text-amber-400";
+  }
 
-    if (price == null) return;
+  return "bg-muted text-muted-foreground";
+}
 
-    if (levels.some((level) => Math.abs(level.price - price) < 0.00000001)) {
-      return;
-    }
+function trendClass(trend: string): string {
+  if (trend === "bullish") {
+    return "text-emerald-600 dark:text-emerald-400";
+  }
 
-    levels.push({ price, label, color, dashed });
+  if (trend === "bearish") {
+    return "text-rose-600 dark:text-rose-400";
+  }
+
+  return "text-muted-foreground";
+}
+
+function eventLabel(type: string): string {
+  const labels: Record<string, string> = {
+    LIQUIDITY_SWEEP_HIGH: "High-side liquidity sweep",
+    LIQUIDITY_SWEEP_LOW: "Low-side liquidity sweep",
+    BULLISH_BOS: "Bullish structure break",
+    BEARISH_BOS: "Bearish structure break",
+    RETEST: "Historical retest",
+    ACCUMULATION: "Accumulation",
+    MANIPULATION: "Manipulation",
+    DISTRIBUTION: "Distribution",
   };
 
-  add(institutional.poiTop, "APA POI HIGH", "#0d9488");
-  add(institutional.poiBottom, "APA POI LOW", "#0d9488");
-  add(institutional.breakLevel, "BREAK LEVEL", "#d97706");
-  add(institutional.m15PoolHigh, "LIQUIDITY HIGH", "#8b5cf6");
-  add(institutional.m15PoolLow, "LIQUIDITY LOW", "#8b5cf6");
-  add(institutional.hiddenStructureLevel, "STRUCTURE", "#64748b");
-
-  return levels;
+  return labels[type] ?? type.replaceAll("_", " ");
 }
 
 export function LiveChart({
@@ -182,17 +235,12 @@ export function LiveChart({
   const lastOverlayAtRef = useRef(0);
 
   const chartRef = useRef<IChartApi | null>(null);
-  const candleSeriesRef = useRef<ISeriesApi<any> | null>(null);
-  const priceLinesRef = useRef<
-    { series: ISeriesApi<any>; line: IPriceLine }[]
-  >([]);
+  const candleSeriesRef = useRef<any>(null);
 
   const candlesRef = useRef<Candle[]>([]);
   const candlesReadyRef = useRef(false);
   const overlaysRef = useRef<Overlays | null>(null);
-  const activeSetupRef = useRef<ChartSetup[]>([]);
 
-  const voiceStateRef = useRef(createVoiceState());
   const voiceEnabledRef = useRef(false);
   const autoAnalyzeOnCloseRef = useRef(false);
 
@@ -296,21 +344,7 @@ export function LiveChart({
     };
   }, []);
 
-  const clearPriceLines = useCallback(() => {
-    for (const entry of priceLinesRef.current) {
-      try {
-        entry.series.removePriceLine(entry.line);
-      } catch {
-        // Ignore removed chart lines.
-      }
-    }
-
-    priceLinesRef.current = [];
-  }, []);
-
   const clearChartVisuals = useCallback(() => {
-    clearPriceLines();
-
     try {
       candleSeriesRef.current?.setMarkers([]);
     } catch {
@@ -320,7 +354,7 @@ export function LiveChart({
     if (overlayRef.current) {
       overlayRef.current.innerHTML = "";
     }
-  }, [clearPriceLines]);
+  }, []);
 
   const drawBoxes = useCallback(() => {
     const host = overlayRef.current;
@@ -345,9 +379,6 @@ export function LiveChart({
       label: string,
       color: string,
       dashed = true,
-      width = 1,
-      leftPx = 0,
-      widthPx = right,
     ) => {
       if (price == null || !Number.isFinite(price)) return;
 
@@ -355,35 +386,25 @@ export function LiveChart({
 
       if (yRaw == null) return;
 
-      const y = yRaw as unknown as number;
-
       const line = document.createElement("div");
 
       line.style.position = "absolute";
-      line.style.left = `${leftPx}px`;
-      line.style.width = `${Math.max(0, widthPx)}px`;
-      line.style.top = `${y}px`;
+      line.style.left = "0";
+      line.style.width = `${right}px`;
+      line.style.top = `${yRaw}px`;
       line.style.height = "0";
-      line.style.borderTop = `${width}px ${
-        dashed ? "dashed" : "solid"
-      } ${color}`;
+      line.style.borderTop = `1px ${dashed ? "dashed" : "solid"} ${color}`;
       line.style.pointerEvents = "none";
-      line.style.opacity = "0.9";
+      line.style.opacity = "0.85";
 
       host.appendChild(line);
 
-      if (!label) return;
-
       const tag = document.createElement("span");
 
-      tag.textContent = `${label} ${formatPrice(
-        activeSetupRef.current[0]?.pair || selectedPair,
-        price,
-      )}`;
-
+      tag.textContent = `${label} ${formatPrice(selectedPair, price)}`;
       tag.style.position = "absolute";
       tag.style.right = "6px";
-      tag.style.top = `${y - 9}px`;
+      tag.style.top = `${Number(yRaw) - 9}px`;
       tag.style.padding = "1px 6px";
       tag.style.borderRadius = "4px";
       tag.style.background = theme.dark ? "#0b1512e6" : "#ffffffe6";
@@ -398,23 +419,8 @@ export function LiveChart({
       host.appendChild(tag);
     };
 
-    // ---------------------------------------------------------
-    // HISTORICAL TREND-BASED FIBONACCI STUDY
-    // A = beginning of measured move
-    // B = end of measured move
-    // C = retracement point
-    //
-    // 0.0 = C
-    // 0.5 = C + (B - A) * 0.5
-    // 1.0 = C + (B - A)
-    // 2.0 = C + (B - A) * 2
-    // ---------------------------------------------------------
-
-    const fibStudy = buildFibonacciStudyFromCandles(
-      candles,
-      2,
-      5,
-    );
+    // Historical Fibonacci study only.
+    const fibStudy = buildFibonacciStudyFromCandles(candles, 2, 5);
 
     if (fibStudy) {
       const fibColors = {
@@ -437,7 +443,6 @@ export function LiveChart({
           `FIB ${level.ratio.toFixed(1)}`,
           color,
           level.ratio !== 0,
-          1,
         );
       }
 
@@ -459,7 +464,6 @@ export function LiveChart({
         const marker = document.createElement("span");
 
         marker.textContent = `FIB ${anchor.name}`;
-
         marker.style.position = "absolute";
         marker.style.left = `${Number(x)}px`;
         marker.style.top = `${Number(y) - 20}px`;
@@ -475,177 +479,6 @@ export function LiveChart({
         marker.style.zIndex = "5";
 
         host.appendChild(marker);
-      }
-    }
-
-    const drawPositionBox = (
-      yA: number | null,
-      yB: number | null,
-      left: number,
-      width: number,
-      fill: string,
-      border: string,
-    ) => {
-      if (yA == null || yB == null) return;
-
-      const box = document.createElement("div");
-
-      box.style.position = "absolute";
-      box.style.left = `${left}px`;
-      box.style.top = `${Math.min(yA, yB)}px`;
-      box.style.width = `${width}px`;
-      box.style.height = `${Math.max(2, Math.abs(yB - yA))}px`;
-      box.style.background = fill;
-      box.style.border = `1.5px solid ${border}`;
-      box.style.borderRadius = "2px";
-      box.style.pointerEvents = "none";
-
-      host.appendChild(box);
-    };
-
-    for (const setup of activeSetupRef.current) {
-      if (!Number.isFinite(setup.entryPrice)) continue;
-
-      const isLong = setup.direction === "long";
-
-      const levels = getApaLevels(setup);
-
-      // Draw APA horizontal structure and liquidity levels.
-      for (const level of levels) {
-        drawHorizontalLine(
-          level.price,
-          level.label,
-          level.color,
-          level.dashed,
-          1,
-        );
-      }
-
-      // Draw the APA point-of-interest area.
-      if (
-        setup.zone &&
-        Number.isFinite(setup.zone.top) &&
-        Number.isFinite(setup.zone.bottom)
-      ) {
-        const yTopRaw = series.priceToCoordinate(setup.zone.top);
-        const yBottomRaw = series.priceToCoordinate(setup.zone.bottom);
-
-        if (yTopRaw != null && yBottomRaw != null) {
-          const yTop = yTopRaw as unknown as number;
-          const yBottom = yBottomRaw as unknown as number;
-
-          const box = document.createElement("div");
-
-          box.style.position = "absolute";
-          box.style.left = "0";
-          box.style.width = `${right}px`;
-          box.style.top = `${Math.min(yTop, yBottom)}px`;
-          box.style.height = `${Math.max(
-            2,
-            Math.abs(yBottom - yTop),
-          )}px`;
-          box.style.background = isLong
-            ? "rgba(16,185,129,0.12)"
-            : "rgba(244,63,94,0.12)";
-          box.style.border = `1px dashed ${
-            isLong ? "#059669" : "#e11d48"
-          }`;
-          box.style.pointerEvents = "none";
-
-          host.appendChild(box);
-        }
-      }
-
-      const tp1 = setup.takeProfit1Price;
-      const tp2 = setup.takeProfit2Price ?? tp1;
-      const tp3 = setup.takeProfit3Price ?? tp2;
-
-      const yEntryRaw = series.priceToCoordinate(setup.entryPrice);
-      const ySLRaw = series.priceToCoordinate(setup.stopLossPrice);
-      const yTP3Raw = series.priceToCoordinate(tp3);
-
-      const yEntry =
-        yEntryRaw == null ? null : (yEntryRaw as unknown as number);
-
-      const ySL =
-        ySLRaw == null ? null : (ySLRaw as unknown as number);
-
-      const yTP3 =
-        yTP3Raw == null ? null : (yTP3Raw as unknown as number);
-
-      if (yEntry != null && ySL != null) {
-        const boxLeft = Math.max(0, right * 0.42);
-        const boxWidth = Math.max(90, right * 0.42);
-
-        drawPositionBox(
-          yEntry,
-          yTP3,
-          boxLeft,
-          boxWidth,
-          isLong
-            ? "rgba(56,189,248,0.15)"
-            : "rgba(244,63,94,0.15)",
-          isLong ? "#0ea5e9" : "#e11d48",
-        );
-
-        drawPositionBox(
-          yEntry,
-          ySL,
-          boxLeft,
-          boxWidth,
-          "rgba(148,163,184,0.20)",
-          "#64748b",
-        );
-
-        drawHorizontalLine(
-          setup.entryPrice,
-          isLong ? "BUY LIMIT" : "SELL LIMIT",
-          "#111827",
-          false,
-          2,
-          boxLeft,
-          boxWidth,
-        );
-
-        drawHorizontalLine(
-          tp1,
-          "TP1",
-          "#0d9488",
-          true,
-          1,
-          boxLeft,
-          boxWidth,
-        );
-
-        drawHorizontalLine(
-          tp2,
-          "TP2",
-          "#0d9488",
-          true,
-          1,
-          boxLeft,
-          boxWidth,
-        );
-
-        drawHorizontalLine(
-          tp3,
-          "TP3",
-          "#0284c7",
-          true,
-          1,
-          boxLeft,
-          boxWidth,
-        );
-
-        drawHorizontalLine(
-          setup.stopLossPrice,
-          "SIM SL",
-          "#dc2626",
-          true,
-          1,
-          boxLeft,
-          boxWidth,
-        );
       }
     }
   }, [selectedPair]);
@@ -755,7 +588,6 @@ export function LiveChart({
       candlesReadyRef.current = false;
       chartRef.current = null;
       candleSeriesRef.current = null;
-      priceLinesRef.current = [];
     };
   }, [drawBoxes]);
 
@@ -782,9 +614,7 @@ export function LiveChart({
         setAnalysis(null);
         setAnalyzeError(null);
 
-        activeSetupRef.current = [];
         candlesReadyRef.current = false;
-
         clearChartVisuals();
 
         candlesRef.current = [];
@@ -829,7 +659,6 @@ export function LiveChart({
           json.overlays ?? computeOverlays(selectedPair, candles);
 
         candlesReadyRef.current = false;
-
         clearChartVisuals();
 
         candlesRef.current = candles;
@@ -854,7 +683,6 @@ export function LiveChart({
             if (cancelled) return;
 
             candlesReadyRef.current = true;
-
             drawBoxes();
 
             lastOverlayAtRef.current = Date.now();
@@ -881,7 +709,6 @@ export function LiveChart({
       } catch (e: any) {
         if (!cancelled && fit) {
           candlesReadyRef.current = false;
-
           clearChartVisuals();
 
           setError(e?.message || "Failed to load candles");
@@ -909,13 +736,11 @@ export function LiveChart({
   const runAnalyze = useCallback(
     async (silent: boolean) => {
       if (analyzing || loading || error || candleCount === 0) return;
-
       if (!silent && !feedFresh) return;
 
       analysisControllerRef.current?.abort();
 
       const controller = new AbortController();
-
       const sequence = ++analysisSequenceRef.current;
 
       analysisControllerRef.current = controller;
@@ -933,61 +758,6 @@ export function LiveChart({
       }
 
       setAnalyzeError(null);
-
-      const showResult = (data: any) => {
-        if (sequence !== analysisSequenceRef.current) return;
-
-        const returnedSignals =
-          Array.isArray(data.signals) && data.signals.length > 0
-            ? data.signals
-            : data.signal
-              ? [data.signal]
-              : [];
-
-        activeSetupRef.current = returnedSignals
-          .filter((signal: any) =>
-            Number.isFinite(signal?.entryPrice),
-          )
-          .map((signal: any) => {
-            const direction =
-              signal.direction === "short" ? "short" : "long";
-
-            const normalized = {
-              ...signal,
-              pair,
-              direction,
-              orderType: "limit",
-              signalLabel:
-                direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
-              simulatedOnly: true,
-            };
-
-            return normalized;
-          });
-
-        drawBoxes();
-
-        if (!silent) {
-          setAnalysis({
-            status: data.status,
-            message: data.message,
-            analysis: data.analysis,
-            signal: data.signal,
-            signals: returnedSignals,
-            pair,
-            timeframe: tf,
-          });
-        }
-
-        if (voiceEnabledRef.current && voiceSupported) {
-          const narration = generateAnalysisNarration(
-            data.signal ?? null,
-            data.message ?? "",
-          );
-
-          speakVoice(narration.message, { rate: 1.05 });
-        }
-      };
 
       try {
         const res = await fetch("/api/analyze-chart", {
@@ -1039,49 +809,52 @@ export function LiveChart({
           return;
         }
 
-        if (data.status === "neutral") {
-          setAnalyzeError(null);
-
-          if (!silent) {
-            activeSetupRef.current = [];
-
-            drawBoxes();
-
-            setAnalysis({
-              status: "neutral",
-              message: data.message,
-              analysis: data.analysis,
-              signal: null,
-              signals: [],
-              pair,
-              timeframe: tf,
-            });
-          }
-
-          if (voiceEnabledRef.current && voiceSupported && !silent) {
-            const narration = generateAnalysisNarration(
-              null,
-              data.message ?? "No valid APA setup.",
-            );
-
-            speakVoice(narration.message, { rate: 1.05 });
-          }
-
-          return;
-        }
-
-        if (data.status !== "signal") {
+        // The APA endpoint returns a historical analysis object.
+        if (
+          data.status !== "analysis" ||
+          !data.analysis ||
+          typeof data.analysis !== "object"
+        ) {
           if (!silent) {
             setAnalyzeError(
               data.message ||
-                "The analysis service returned an invalid response.",
+                "The APA service did not return a valid historical analysis report.",
             );
           }
 
           return;
         }
 
-        showResult(data);
+        if (sequence !== analysisSequenceRef.current) return;
+
+        const report: ApaReport = data.analysis;
+
+        if (!silent) {
+          setAnalysis({
+            ...data,
+            status: "analysis",
+            analysis: report,
+            pair,
+            timeframe: tf,
+          });
+
+          setAnalyzeError(null);
+        }
+
+        // Speak a summary of the historical study, never an order proposal.
+        if (voiceEnabledRef.current && voiceSupported) {
+          const narration = [
+            `Historical APA study for ${pair} on ${tf}.`,
+            `Market bias is ${report.bias}.`,
+            `Market regime is ${report.regime}.`,
+            `APA classification is ${report.pattern}.`,
+            `Evidence confidence is ${report.confidence}.`,
+            `There are ${report.horizontalLevels?.length ?? 0} historical horizontal levels.`,
+            `There are ${report.events?.length ?? 0} historical market structure events.`,
+          ].join(" ");
+
+          speakVoice(narration, { rate: 1.05 });
+        }
       } catch (e: any) {
         if (sequence !== analysisSequenceRef.current) return;
 
@@ -1112,7 +885,6 @@ export function LiveChart({
       feedFresh,
       selectedPair,
       timeframe,
-      drawBoxes,
       voiceSupported,
       speakVoice,
     ],
@@ -1147,19 +919,11 @@ export function LiveChart({
       }
 
       const bucket = TF_SECONDS[timeframe] ?? 3600;
-
       const now = Math.floor(Date.now() / 1000);
-
       const barTime = Math.floor(now / bucket) * bucket;
-
       const lastBucket = Math.floor(last.time / bucket) * bucket;
 
-      if (lastBucket > barTime) {
-        setTickStatus("stale");
-        return false;
-      }
-
-      if (now - last.time >= bucket * 3) {
+      if (lastBucket > barTime || now - last.time >= bucket * 3) {
         setTickStatus("stale");
         return false;
       }
@@ -1189,7 +953,6 @@ export function LiveChart({
         last.high = Math.max(last.high, price);
         last.low = Math.min(last.low, price);
         last.is_green = last.close >= last.open;
-
         bar = last;
       }
 
@@ -1212,12 +975,8 @@ export function LiveChart({
         startedNewBar ||
         nowMs - lastOverlayAtRef.current >= 1000
       ) {
-        const ov = computeOverlays(selectedPair, candles);
-
-        overlaysRef.current = ov;
-
+        overlaysRef.current = computeOverlays(selectedPair, candles);
         lastOverlayAtRef.current = nowMs;
-
         drawBoxes();
       }
 
@@ -1235,25 +994,6 @@ export function LiveChart({
       setLastUpdate(new Date(nowMs));
       setCandleCount(candles.length);
 
-      if (voiceEnabledRef.current && voiceSupported) {
-        const setup = activeSetupRef.current[0] ?? null;
-
-        const event = evaluateVoiceTriggers({
-          pair: selectedPair,
-          price,
-          candles,
-          overlays: overlaysRef.current,
-          activeSetup: setup as any,
-          state: voiceStateRef.current,
-          feedFresh: true,
-          currentTime: nowMs,
-        });
-
-        if (event) {
-          speakVoice(event.message, { rate: 1.05 });
-        }
-      }
-
       if (startedNewBar && autoAnalyzeOnCloseRef.current) {
         setTimeout(() => {
           runAnalyze(true);
@@ -1266,8 +1006,6 @@ export function LiveChart({
       selectedPair,
       timeframe,
       drawBoxes,
-      voiceSupported,
-      speakVoice,
       runAnalyze,
     ],
   );
@@ -1287,7 +1025,6 @@ export function LiveChart({
       inFlight = true;
 
       const controller = new AbortController();
-
       const timeout = setTimeout(
         () => controller.abort(),
         7000,
@@ -1311,7 +1048,6 @@ export function LiveChart({
         if (stopped || json?.pair !== selectedPair) return;
 
         const price = Number(json.price);
-
         const fetchedAge = Date.now() - Number(json.fetchedAt);
 
         const sourceAge =
@@ -1320,13 +1056,13 @@ export function LiveChart({
             : 0;
 
         const maxSourceAge =
-          json.source === "yahoo" ? 120_000 : 15_000;
+          json.source === "yahoo" ? 120000 : 15000;
 
         if (
           !Number.isFinite(price) ||
           price <= 0 ||
           !Number.isFinite(fetchedAge) ||
-          fetchedAge > 12_000 ||
+          fetchedAge > 12000 ||
           sourceAge > maxSourceAge
         ) {
           setTickStatus("stale");
@@ -1360,7 +1096,6 @@ export function LiveChart({
     if (!chart) return null;
 
     const main = chart.takeScreenshot();
-
     const canvas = document.createElement("canvas");
 
     canvas.width = main.width;
@@ -1372,7 +1107,6 @@ export function LiveChart({
 
     ctx.fillStyle = palette().bg;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-
     ctx.drawImage(main, 0, 0);
 
     const overlayHost = overlayRef.current;
@@ -1385,7 +1119,6 @@ export function LiveChart({
         const scaleY = main.height / hostRect.height;
 
         ctx.save();
-
         ctx.beginPath();
         ctx.rect(0, 0, main.width, main.height);
         ctx.clip();
@@ -1396,7 +1129,6 @@ export function LiveChart({
 
           const x = (rect.left - hostRect.left) * scaleX;
           const y = (rect.top - hostRect.top) * scaleY;
-
           const width = rect.width * scaleX;
           const height = rect.height * scaleY;
 
@@ -1411,8 +1143,7 @@ export function LiveChart({
 
             const bw = Math.max(
               1,
-              Number.parseFloat(style.borderTopWidth || "0") *
-                scaleX,
+              Number.parseFloat(style.borderTopWidth || "0") * scaleX,
             );
 
             if (
@@ -1431,7 +1162,6 @@ export function LiveChart({
               );
 
               ctx.strokeRect(x, y, width, height);
-
               ctx.setLineDash([]);
             }
 
@@ -1439,11 +1169,9 @@ export function LiveChart({
 
             if (textContent) {
               const fontSize =
-                Number.parseFloat(style.fontSize || "9") *
-                scaleX;
+                Number.parseFloat(style.fontSize || "9") * scaleX;
 
               ctx.font = `${style.fontWeight || "600"} ${fontSize}px sans-serif`;
-
               ctx.fillStyle = style.color || "#fff";
               ctx.textBaseline = "top";
 
@@ -1473,7 +1201,6 @@ export function LiveChart({
         setActionError(
           "Could not capture the chart. Please try again.",
         );
-
         return;
       }
 
@@ -1490,10 +1217,8 @@ export function LiveChart({
       }
 
       const link = document.createElement("a");
-
       link.download = filename;
       link.href = dataUrl;
-
       link.click();
     } catch {
       setActionError(
@@ -1521,16 +1246,23 @@ export function LiveChart({
           ? "Connecting"
           : "Stale";
 
-  const s = analysis?.signal;
+  const report = analysis?.analysis;
 
-  const signals = analysis?.signals?.length
-    ? analysis.signals
-    : s
-      ? [s]
-      : [];
+  const allEvents = report?.events ?? [];
+  const allLevels = report?.horizontalLevels ?? [];
 
-  const isLong = s?.direction === "long";
-  const isShort = s?.direction === "short";
+  const sweeps = allEvents.filter(
+    (event) =>
+      event.type === "LIQUIDITY_SWEEP_HIGH" ||
+      event.type === "LIQUIDITY_SWEEP_LOW",
+  );
+
+  const structureEvents = allEvents.filter(
+    (event) =>
+      event.type === "BULLISH_BOS" ||
+      event.type === "BEARISH_BOS" ||
+      event.type === "RETEST",
+  );
 
   return (
     <div
@@ -1698,7 +1430,7 @@ export function LiveChart({
             <ScanSearch className="h-4 w-4" />
           )}
 
-          {analyzing ? "Analyzing APA…" : "Analyze APA Setup"}
+          {analyzing ? "Analyzing APA…" : "Analyze APA"}
         </button>
 
         {voiceSupported && (
@@ -1710,7 +1442,7 @@ export function LiveChart({
 
                   if (next) {
                     speakVoice(
-                      `TradeVault APA analysis assistant activated with ${voiceGender} voice. I will analyze when a new candle closes and announce the analysis result.`,
+                      `TradeVault historical APA study assistant activated with ${voiceGender} voice. I will summarize historical chart analysis when a new candle closes.`,
                       { rate: 1.05 },
                     );
                   } else {
@@ -1794,8 +1526,8 @@ export function LiveChart({
       </div>
 
       <div className="border-t border-border bg-amber-500/5 px-4 py-2 text-[11px] text-muted-foreground">
-        APA analysis preview only. Entries, stop loss and targets are simulated
-        levels, not executed orders or guaranteed outcomes.
+        Historical APA chart study. Market observations and historical levels
+        are educational analysis, not predictions or trading instructions.
       </div>
 
       {actionError && (
@@ -1810,199 +1542,361 @@ export function LiveChart({
         </div>
       )}
 
-      {analysis && !isFullscreen && (
-        <div className="max-h-[500px] overflow-y-auto border-t border-border bg-background px-4 py-4">
-          <div className="mb-3 flex items-start justify-between gap-2">
+      {analysis && report && !isFullscreen && (
+        <div className="max-h-[700px] overflow-y-auto border-t border-border bg-background px-4 py-4">
+          <div className="mb-4 flex items-start justify-between gap-3">
             <div>
               <h3 className="text-sm font-bold text-foreground">
-                {analysis.pair} · {analysis.timeframe} · APA
+                {analysis.pair} · {analysis.timeframe} · APA Historical Report
               </h3>
 
-              <p className="text-xs text-muted-foreground">
-                {signals.length > 1
-                  ? `${signals.length} proposed setups`
-                  : s?.signalLabel || analysis.message || "No setup"}
+              <p className="mt-1 text-xs text-muted-foreground">
+                Generated {formatTime(report.timestamp)}
               </p>
             </div>
 
-            <div
-              className={`rounded-full px-3 py-1 text-xs font-bold ${
-                isLong
-                  ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                  : isShort
-                    ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
-                    : "bg-muted text-muted-foreground"
-              }`}
-            >
-              {signals.length > 1
-                ? `${signals.length} SETUPS`
-                : s?.direction === "long"
-                  ? "BUY LIMIT"
-                  : s?.direction === "short"
-                    ? "SELL LIMIT"
-                    : "NO SETUP"}
-            </div>
-
             <button
-              onClick={() => {
-                activeSetupRef.current = [];
-                setAnalysis(null);
-                drawBoxes();
-              }}
+              onClick={() => setAnalysis(null)}
               className="rounded-md p-1 text-muted-foreground hover:bg-muted"
+              aria-label="Close analysis"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
 
-          {analysis.status === "neutral" && (
-            <div className="mb-3 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-sm">
-              <div className="mb-1 flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-amber-700 dark:text-amber-400">
-                <span className="h-2 w-2 rounded-full bg-amber-500" />
-                No confirmed setup
-              </div>
-
-              <p className="text-foreground">
-                {analysis.message ||
-                  "No valid APA setup is available in the current data."}
-              </p>
-            </div>
+          {analysis.message && (
+            <p className="mb-4 rounded-lg border border-border bg-card p-3 text-xs leading-relaxed text-muted-foreground">
+              {analysis.message}
+            </p>
           )}
 
-          {analysis.status === "signal" &&
-            signals.map((signal: any) => {
-              const direction =
-                signal.direction === "short" ? "short" : "long";
+          <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className="rounded-xl border border-border bg-card p-3">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                Market bias
+              </div>
+              <div className={`mt-1 text-sm font-extrabold uppercase ${trendClass(report.bias)}`}>
+                {report.bias}
+              </div>
+            </div>
 
-              const label =
-                direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
+            <div className="rounded-xl border border-border bg-card p-3">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                Regime
+              </div>
+              <div className="mt-1 text-sm font-extrabold capitalize text-foreground">
+                {report.regime}
+              </div>
+            </div>
 
-              const rows: Array<{
-                label: string;
-                value: any;
-                tone: string;
-                suffix?: string;
-              }> = [
-                {
-                  label: "Simulated entry",
-                  value: signal.entryPrice,
-                  tone: "text-foreground",
-                },
-                {
-                  label: "Simulated stop loss",
-                  value: signal.stopLossPrice,
-                  tone: "text-rose-600 dark:text-rose-400",
-                },
-                ...(signal.takeProfit1Price != null
-                  ? [
-                      {
-                        label: "TP1 · structure",
-                        value: signal.takeProfit1Price,
-                        tone: "text-emerald-600 dark:text-emerald-400",
-                      },
-                    ]
-                  : []),
-                ...(signal.takeProfit2Price != null
-                  ? [
-                      {
-                        label: "TP2 · liquidity",
-                        value: signal.takeProfit2Price,
-                        tone: "text-emerald-600 dark:text-emerald-400",
-                      },
-                    ]
-                  : []),
-                ...(signal.takeProfit3Price != null
-                  ? [
-                      {
-                        label: "TP3 · extension",
-                        value: signal.takeProfit3Price,
-                        tone: "text-emerald-600 dark:text-emerald-400",
-                      },
-                    ]
-                  : []),
-                {
-                  label: "Risk",
-                  value: signal.riskPips,
-                  tone: "text-foreground",
-                  suffix: " pips",
-                },
-              ];
+            <div className="rounded-xl border border-border bg-card p-3">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                APA classification
+              </div>
+              <div className="mt-1 text-sm font-extrabold text-foreground">
+                {report.pattern}
+              </div>
+            </div>
 
-              return (
+            <div className="rounded-xl border border-border bg-card p-3">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                Evidence confidence
+              </div>
+              <div className="mt-1 text-sm font-extrabold text-foreground">
+                {report.confidence}
+              </div>
+            </div>
+          </div>
+
+          <section className="mb-4">
+            <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">
+              Multi-timeframe market structure
+            </h4>
+
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {(
+                [
+                  ["D1", report.structure?.d1],
+                  ["H4", report.structure?.h4],
+                  ["H1", report.structure?.h1],
+                  ["M15", report.structure?.m15],
+                ] as const
+              ).map(([label, trend]) => (
                 <div
-                  key={
-                    signal.setupId ||
-                    `${label}-${signal.entryPrice}`
-                  }
-                  className="mb-3 rounded-xl border border-border bg-card p-3"
+                  key={label}
+                  className="rounded-lg border border-border bg-card px-3 py-2"
                 >
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <span
-                      className={`text-sm font-extrabold ${
-                        direction === "long"
-                          ? "text-emerald-600 dark:text-emerald-400"
-                          : "text-rose-600 dark:text-rose-400"
-                      }`}
-                    >
-                      {label}
-                    </span>
+                  <div className="text-[10px] font-semibold text-muted-foreground">
+                    {label}
+                  </div>
+                  <div className={`mt-1 text-sm font-bold capitalize ${trendClass(trend || "neutral")}`}>
+                    {trend || "neutral"}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
 
-                    {signal.institutional?.pattern && (
-                      <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-muted-foreground">
-                        APA · {signal.institutional.pattern}
-                      </span>
-                    )}
+          <section className="mb-4">
+            <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">
+              Confirmed horizontal levels
+            </h4>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="rounded-xl border border-border bg-card p-3">
+                <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
+                  Nearest historical support
+                </div>
+
+                {report.nearestSupport ? (
+                  <>
+                    <div className="mt-1 text-lg font-extrabold tabular-nums text-foreground">
+                      {formatPrice(report.pair, report.nearestSupport.price)}
+                    </div>
+                    <span className={`mt-1 inline-flex rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${strengthClass(report.nearestSupport.strength)}`}>
+                      {report.nearestSupport.strength} · {report.nearestSupport.touches} touches
+                    </span>
+                  </>
+                ) : (
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    No confirmed support identified.
+                  </p>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-border bg-card p-3">
+                <div className="text-[10px] font-bold uppercase tracking-wide text-rose-600 dark:text-rose-400">
+                  Nearest historical resistance
+                </div>
+
+                {report.nearestResistance ? (
+                  <>
+                    <div className="mt-1 text-lg font-extrabold tabular-nums text-foreground">
+                      {formatPrice(report.pair, report.nearestResistance.price)}
+                    </div>
+                    <span className={`mt-1 inline-flex rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${strengthClass(report.nearestResistance.strength)}`}>
+                      {report.nearestResistance.strength} · {report.nearestResistance.touches} touches
+                    </span>
+                  </>
+                ) : (
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    No confirmed resistance identified.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-2 overflow-x-auto rounded-xl border border-border bg-card">
+              {allLevels.length > 0 ? (
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-muted/60 text-[10px] uppercase tracking-wide text-muted-foreground">
+                    <tr>
+                      <th className="px-3 py-2">Level</th>
+                      <th className="px-3 py-2">Type</th>
+                      <th className="px-3 py-2">Touches</th>
+                      <th className="px-3 py-2">Strength</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {allLevels.slice(0, 30).map((level, index) => (
+                      <tr key={`${level.time}-${level.price}-${index}`} className="border-t border-border">
+                        <td className="px-3 py-2 font-bold tabular-nums text-foreground">
+                          {formatPrice(report.pair, level.price)}
+                        </td>
+                        <td className="px-3 py-2 capitalize text-muted-foreground">
+                          {level.kind}
+                        </td>
+                        <td className="px-3 py-2 text-muted-foreground">
+                          {level.touches}
+                        </td>
+                        <td className="px-3 py-2">
+                          <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${strengthClass(level.strength)}`}>
+                            {level.strength}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <p className="p-3 text-xs text-muted-foreground">
+                  No confirmed horizontal levels were identified.
+                </p>
+              )}
+            </div>
+          </section>
+
+          <section className="mb-4">
+            <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">
+              Historical liquidity observations
+            </h4>
+
+            <div className="rounded-xl border border-border bg-card">
+              {sweeps.length > 0 ? (
+                <div className="divide-y divide-border">
+                  {sweeps.slice(-15).reverse().map((event, index) => (
+                    <div key={`${event.index}-${event.type}-${index}`} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                      <div>
+                        <div className="text-xs font-bold text-foreground">
+                          {eventLabel(event.type)}
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">
+                          {formatTime(event.time)}
+                        </div>
+                      </div>
+                      <div className="text-xs font-bold tabular-nums text-foreground">
+                        {formatPrice(report.pair, event.price)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="p-3 text-xs text-muted-foreground">
+                  No historical liquidity sweep observations were identified.
+                </p>
+              )}
+            </div>
+          </section>
+
+          <section className="mb-4">
+            <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">
+              Historical structure events
+            </h4>
+
+            <div className="rounded-xl border border-border bg-card">
+              {structureEvents.length > 0 ? (
+                <div className="divide-y divide-border">
+                  {structureEvents.slice(-20).reverse().map((event, index) => (
+                    <div key={`${event.index}-${event.type}-${index}`} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                      <div>
+                        <div className={`text-xs font-bold ${event.type === "BULLISH_BOS" ? "text-emerald-600 dark:text-emerald-400" : event.type === "BEARISH_BOS" ? "text-rose-600 dark:text-rose-400" : "text-foreground"}`}>
+                          {eventLabel(event.type)}
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">
+                          {formatTime(event.time)}
+                        </div>
+                      </div>
+                      <div className="text-xs font-bold tabular-nums text-foreground">
+                        {formatPrice(report.pair, event.price)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="p-3 text-xs text-muted-foreground">
+                  No historical BOS or retest events were identified.
+                </p>
+              )}
+            </div>
+          </section>
+
+          <section className="mb-4">
+            <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">
+              Historical Fibonacci study
+            </h4>
+
+            <div className="rounded-xl border border-border bg-card p-3">
+              {report.fibonacci ? (
+                <>
+                  <div className="mb-2 text-xs text-muted-foreground">
+                    Direction: <strong className="capitalize text-foreground">{report.fibonacci.direction}</strong>
                   </div>
 
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                    {rows.map((item) => (
-                      <div
-                        key={item.label}
-                        className="rounded-lg border border-border bg-background px-3 py-2"
-                      >
-                        <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                          {item.label}
+                    {report.fibonacci.levels.map((level) => (
+                      <div key={`${level.ratio}-${level.price}`} className="rounded-lg border border-border bg-background px-3 py-2">
+                        <div className="text-[10px] font-semibold text-muted-foreground">
+                          {level.label}
                         </div>
-
-                        <div
-                          className={`text-sm font-bold tabular-nums ${item.tone}`}
-                        >
-                          {item.suffix
-                            ? `${item.value ?? 0}${item.suffix}`
-                            : typeof item.value === "string"
-                              ? item.value
-                              : formatPrice(
-                                  analysis.pair,
-                                  Number(item.value),
-                                )}
+                        <div className="mt-1 text-xs font-bold tabular-nums text-foreground">
+                          {formatPrice(report.pair, level.price)}
                         </div>
                       </div>
                     ))}
                   </div>
+                </>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Insufficient confirmed swing anchors for a Fibonacci study.
+                </p>
+              )}
+            </div>
+          </section>
 
-                  {signal.notes && signal.notes.length > 0 && (
-                    <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
-                      {signal.notes.map(
-                        (note: string, i: number) => (
-                          <li
-                            key={i}
-                            className="truncate"
-                            title={note}
-                          >
-                            · {note}
-                          </li>
-                        ),
-                      )}
-                    </ul>
-                  )}
+          <section className="mb-4">
+            <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">
+              Evidence assessment
+            </h4>
 
-                  <div className="mt-3 rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-[11px] text-muted-foreground">
-                    Simulation only. This proposal does not place or manage
-                    an order.
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {[
+                ["Bullish", report.evidence?.bullish ?? 0, "text-emerald-600 dark:text-emerald-400"],
+                ["Bearish", report.evidence?.bearish ?? 0, "text-rose-600 dark:text-rose-400"],
+                ["Neutral", report.evidence?.neutral ?? 0, "text-muted-foreground"],
+                ["Total", report.evidence?.total ?? 0, "text-foreground"],
+              ].map(([label, value, tone]) => (
+                <div key={String(label)} className="rounded-lg border border-border bg-card px-3 py-2">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    {label}
+                  </div>
+                  <div className={`mt-1 text-lg font-extrabold tabular-nums ${tone}`}>
+                    {Number(value).toFixed(1)}
                   </div>
                 </div>
-              );
-            })}
+              ))}
+            </div>
+          </section>
+
+          <section className="mb-4">
+            <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">
+              Analysis observations
+            </h4>
+
+            <div className="rounded-xl border border-border bg-card p-3">
+              <ul className="space-y-2">
+                {(report.observations ?? []).map((item, index) => (
+                  <li key={index} className="flex gap-2 text-xs leading-relaxed text-muted-foreground">
+                    <span className="text-primary">•</span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </section>
+
+          <section>
+            <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">
+              Data quality
+            </h4>
+
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {[
+                ["Sufficient candles", report.dataQuality?.sufficientCandles],
+                ["Confirmed swings", report.dataQuality?.confirmedSwings],
+                ["Complete structure", report.dataQuality?.completeStructure],
+                ["Valid price", report.dataQuality?.validPrice],
+              ].map(([label, value]) => (
+                <div key={String(label)} className="rounded-lg border border-border bg-card px-3 py-2">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    {label}
+                  </div>
+                  <div className="mt-1 text-xs font-bold text-foreground">
+                    {typeof value === "boolean"
+                      ? value
+                        ? "Yes"
+                        : "No"
+                      : value ?? "—"}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <p className="mt-4 rounded-lg border border-amber-500/20 bg-amber-500/5 p-3 text-[11px] leading-relaxed text-muted-foreground">
+            This is a historical chart study. Market bias, levels, structure
+            events and confidence describe the supplied historical data.
+            They do not guarantee future market movement.
+          </p>
         </div>
       )}
     </div>
