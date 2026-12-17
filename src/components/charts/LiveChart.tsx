@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -33,6 +34,7 @@ import {
   evaluateVoiceTriggers,
   generateAnalysisNarration,
 } from "@/lib/voice/co-pilot";
+import { buildFibonacciStudyFromCandles } from "@/lib/fibonacci-study";
 
 const TIMEFRAMES = ["5m", "15m", "1H", "4H", "1D"];
 
@@ -395,6 +397,86 @@ export function LiveChart({
 
       host.appendChild(tag);
     };
+
+    // ---------------------------------------------------------
+    // HISTORICAL TREND-BASED FIBONACCI STUDY
+    // A = beginning of measured move
+    // B = end of measured move
+    // C = retracement point
+    //
+    // 0.0 = C
+    // 0.5 = C + (B - A) * 0.5
+    // 1.0 = C + (B - A)
+    // 2.0 = C + (B - A) * 2
+    // ---------------------------------------------------------
+
+    const fibStudy = buildFibonacciStudyFromCandles(
+      candles,
+      2,
+      5,
+    );
+
+    if (fibStudy) {
+      const fibColors = {
+        reference: "#64748b",
+        half: "#0d9488",
+        one: "#2563eb",
+        two: "#9333ea",
+        anchor: "#334155",
+      };
+
+      for (const level of fibStudy.levels) {
+        let color = fibColors.reference;
+
+        if (level.ratio === 0.5) color = fibColors.half;
+        if (level.ratio === 1) color = fibColors.one;
+        if (level.ratio === 2) color = fibColors.two;
+
+        drawHorizontalLine(
+          level.price,
+          `FIB ${level.ratio.toFixed(1)}`,
+          color,
+          level.ratio !== 0,
+          1,
+        );
+      }
+
+      const anchors = [
+        { name: "A", point: fibStudy.anchorPoints.A },
+        { name: "B", point: fibStudy.anchorPoints.B },
+        { name: "C", point: fibStudy.anchorPoints.C },
+      ];
+
+      for (const anchor of anchors) {
+        const x = timeScale.timeToCoordinate(
+          anchor.point.time as UTCTimestamp,
+        );
+
+        const y = series.priceToCoordinate(anchor.point.price);
+
+        if (x == null || y == null) continue;
+
+        const marker = document.createElement("span");
+
+        marker.textContent = `FIB ${anchor.name}`;
+
+        marker.style.position = "absolute";
+        marker.style.left = `${Number(x)}px`;
+        marker.style.top = `${Number(y) - 20}px`;
+        marker.style.transform = "translateX(-50%)";
+        marker.style.padding = "2px 5px";
+        marker.style.borderRadius = "4px";
+        marker.style.background = fibColors.anchor;
+        marker.style.color = "#ffffff";
+        marker.style.fontSize = "9px";
+        marker.style.fontWeight = "900";
+        marker.style.whiteSpace = "nowrap";
+        marker.style.pointerEvents = "none";
+        marker.style.zIndex = "5";
+
+        host.appendChild(marker);
+      }
+    }
 
     const drawPositionBox = (
       yA: number | null,
