@@ -9,7 +9,8 @@ import type { OrderFlowSummary } from "@/lib/order-flow";
 // ============================================================================
 // APA-ONLY ENGINE — MULTI-TIMEFRAME (HTF confluence + LTF entry mechanics)
 //
-//   D1   → regime gate (hard veto on counter-D1 setups)
+//   D1   → regime filter (soft: counter-D1 setups are returned, penalized,
+//           flagged d1Conflict, capped at MEDIUM confidence)
 //   H4   → bias + HTF targets
 //   H1   → bias + HTF sweep/BOS + targets
 //   TF   → entry mechanics: sweep → BOS → retest → entry level, SL, TP
@@ -69,8 +70,7 @@ export interface InstitutionalMeta {
   liquiditySweep: InstitutionalSweep | null;
   breakOfStructure: InstitutionalBreak | null;
   retestIndex: number | null;
-  /** Entry-timeframe structure trend (replaces the old m15Trend — kept under
-   *  the same key for backwards compatibility with the chart component). */
+  /** Entry-timeframe structure trend (historical key name for the chart). */
   m15Trend: string;
   h1Trend: string;
   h4Trend: string;
@@ -79,6 +79,8 @@ export interface InstitutionalMeta {
   h1Sweep: InstitutionalSweep | null;
   /** Higher-timeframe BOS confirmed on H1 (if any). */
   h1Break: InstitutionalBreak | null;
+  /** True when the chosen direction opposes the D1 structure trend. */
+  d1Conflict: boolean;
   marketRegime: MarketRegime;
   sniperMode: SniperMode;
   orderFlow: OrderFlowSummary | null;
@@ -465,14 +467,8 @@ export function buildInstitutionalSignal(
   //
   // The APA entry mechanics (sweep / BOS / retest / entry level) run on
   // the SELECTED analysis timeframe — not on a hardcoded M15 series.
-  // `m15Candles` remains the fallback if the caller only supplied that.
   // ------------------------------------------------------------------
   const entryCandles = candles;
-
-  const m15Candles =
-    input.m15Candles && input.m15Candles.length >= 20
-      ? input.m15Candles
-      : entryCandles;
 
   const h1Candles = input.h1Candles && input.h1Candles.length >= 20
     ? input.h1Candles
@@ -524,22 +520,14 @@ export function buildInstitutionalSignal(
   }
 
   // ------------------------------------------------------------------
-  // D1 regime gate — hard veto on counter-D1 setups.
-  // A D1-neutral reading does NOT reject; it only removes the D1 bonus.
+  // D1 regime filter — SOFT.
+  //
+  // A counter-D1 setup is still produced, but flagged d1Conflict and
+  // penalized on the score. It can never reach HIGH confidence.
   // ------------------------------------------------------------------
   const d1Expected = direction === "long" ? "bullish" : "bearish";
   const d1Opposite = direction === "long" ? "bearish" : "bullish";
-
-  if (d1Trend === d1Opposite) {
-    return {
-      setup: null,
-      reason:
-        `Counter-D1 setup rejected: entry-timeframe direction is ` +
-        `${direction.toUpperCase()} but D1 structure is ${d1Trend}. ` +
-        `HTF regime must not oppose the proposed entry.`,
-      notes: [],
-    };
-  }
+  const d1Conflict = d1Trend === d1Opposite;
 
   // ------------------------------------------------------------------
   // Entry-TF sweep / BOS / retest.
@@ -570,8 +558,6 @@ export function buildInstitutionalSignal(
 
   // ------------------------------------------------------------------
   // H1 confirmation — a higher-timeframe sweep and/or BOS.
-  // These do NOT replace the entry-TF mechanics; they upgrade strictness
-  // and the score.
   // ------------------------------------------------------------------
   const h1Sweep = h1Candles.length >= 20
     ? findRecentSweep(h1Candles, h1Levels, direction)
@@ -607,9 +593,8 @@ export function buildInstitutionalSignal(
   const zoneBottom = entry - zoneHalfWidth;
 
   // ------------------------------------------------------------------
-  // Invalidation — nearest adverse extreme on the entry timeframe, plus
-  // the H1 sweep extreme if present (HTF sweep is the *real* invalidation
-  // in APA).
+  // Invalidation — nearest adverse extreme on the entry TF, plus the
+  // H1 sweep extreme if present.
   // ------------------------------------------------------------------
   const invalidationParts: number[] = [];
 
@@ -636,7 +621,6 @@ export function buildInstitutionalSignal(
 
   // ------------------------------------------------------------------
   // HTF target pool — H4 + H1 + entry-TF opposing swings.
-  // TP1/2/3 now land at real HTF liquidity, not only entry-TF swings.
   // ------------------------------------------------------------------
   const targetPool = [...h4Levels, ...h1Levels, ...levels];
 
@@ -692,7 +676,7 @@ export function buildInstitutionalSignal(
   ];
 
   // ------------------------------------------------------------------
-  // HTF-weighted score.
+  // HTF-weighted score (soft D1).
   //
   //   base                                 45
   //   entry-TF sweep                        15
@@ -702,34 +686,39 @@ export function buildInstitutionalSignal(
   //   entry-TF trend agrees                  5
   //   H1 trend agrees                        5
   //   H4 trend agrees                       10
-  //   D1 trend agrees                       10
+  //   D1 trend agrees  (only if !d1Conflict) 10
   //   H1 sweep                              15
   //   H1 BOS                                15
+  //   d1Conflict penalty                   -20
   //                                       -----
   //   theoretical max                      150  → clamped to 100
+  //   counter-D1 ceiling (penalty)         130  → still clamps at 100
   //
-  // The D1 gate has already rejected the counter-D1 case, so D1 agreement
-  // here is a *bonus* for an already-valid setup.
+  // The -20 penalty is what distinguishes a counter-D1 setup from an
+  // aligned one when both otherwise score the same. d1Conflict also
+  // forces confidence to MEDIUM (see below).
   // ------------------------------------------------------------------
   const expectedEntry = direction === "long" ? "bullish" : "bearish";
 
-  const score = Math.min(
-    100,
+  const scoreRaw =
     45 +
-      (sweep ? 15 : 0) +
-      (breakData ? 15 : 0) +
-      (retestIndex >= 0 ? 10 : 0) +
-      (entryLevel.touches >= 2 ? 5 : 0) +
-      (entryTrend === expectedEntry ? 5 : 0) +
-      (h1Trend === expectedEntry ? 5 : 0) +
-      (h4Trend === expectedEntry ? 10 : 0) +
-      (d1Trend === d1Expected ? 10 : 0) +
-      (h1Sweep ? 15 : 0) +
-      (h1Break ? 15 : 0),
-  );
+    (sweep ? 15 : 0) +
+    (breakData ? 15 : 0) +
+    (retestIndex >= 0 ? 10 : 0) +
+    (entryLevel.touches >= 2 ? 5 : 0) +
+    (entryTrend === expectedEntry ? 5 : 0) +
+    (h1Trend === expectedEntry ? 5 : 0) +
+    (h4Trend === expectedEntry ? 10 : 0) +
+    (d1Trend === d1Expected ? 10 : 0) +
+    (h1Sweep ? 15 : 0) +
+    (h1Break ? 15 : 0) -
+    (d1Conflict ? 20 : 0);
 
+  const score = Math.min(100, Math.max(0, scoreRaw));
+
+  // Confidence — HIGH requires strict AND no D1 conflict AND score >= 85.
   const confidence: "HIGH" | "MEDIUM" =
-    strict && score >= 85 ? "HIGH" : "MEDIUM";
+    strict && !d1Conflict && score >= 85 ? "HIGH" : "MEDIUM";
 
   const signalLabel: SignalLabel =
     direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
@@ -770,7 +759,9 @@ export function buildInstitutionalSignal(
     "APA multi-timeframe analysis; simulated limit-order proposal only.",
     `Direction: ${direction.toUpperCase()}.`,
     `D1: ${d1Trend}. H4: ${h4Trend}. H1: ${h1Trend}. Entry-TF (${input.timeframe}): ${entryTrend}.`,
-    `D1 regime gate: passed (D1 ${d1Trend}; ${d1Trend === d1Expected ? "aligned" : "neutral"}).`,
+    d1Conflict
+      ? `D1 regime: CONFLICT — entry is ${direction.toUpperCase()} but D1 is ${d1Trend}; score penalized −20, confidence capped at MEDIUM.`
+      : `D1 regime: passed (D1 ${d1Trend}; ${d1Trend === d1Expected ? "aligned" : "neutral"}).`,
     `Entry-TF horizontal ${entryLevel.kind} level: ${roundTo(pair, entryLevel.price)}.`,
     `Entry-TF level touches: ${entryLevel.touches}.`,
     `Entry-TF liquidity sweep: ${sweep ? "detected" : "not confirmed"}.`,
@@ -828,6 +819,7 @@ export function buildInstitutionalSignal(
           index: h1Break.index,
         }
       : null,
+    d1Conflict,
     marketRegime: detectRegime(entryCandles),
     sniperMode: input.sniperMode ?? "scoring",
     orderFlow: input.orderFlow ?? null,
@@ -857,9 +849,15 @@ export function buildInstitutionalSignal(
     institutional,
   };
 
+  const reasonPrefix = d1Conflict
+    ? "Counter-D1 provisional scenario"
+    : strict
+      ? "APA sequence identified"
+      : "Provisional APA scenario";
+
   return {
     setup,
-    reason: `${strict ? "APA sequence identified" : "Provisional APA scenario"}: ${signalLabel} at ${roundTo(pair, entry)}. This is a paper-analysis proposal, not a live execution instruction.`,
+    reason: `${reasonPrefix}: ${signalLabel} at ${roundTo(pair, entry)}. This is a paper-analysis proposal, not a live execution instruction.`,
     notes: [],
   };
 }
