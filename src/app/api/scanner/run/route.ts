@@ -1,4 +1,3 @@
-
 // src/app/api/scanner/run/route.ts
 
 import { NextResponse } from "next/server";
@@ -128,7 +127,7 @@ export async function GET() {
           results.push({
             pair,
             timeframe,
-            analysis: result.analysis,
+            analysis: result.setup,
             reason: result.reason,
             notes: result.notes,
           });
