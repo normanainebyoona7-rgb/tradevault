@@ -145,8 +145,8 @@ interface SwingPoint {
 }
 
 interface M15Liquidity {
-  poolHigh: number;   // recent M15 swing high price (sell-side liquidity)
-  poolLow: number;    // recent M15 swing low price (buy-side liquidity)
+  poolHigh: number;
+  poolLow: number;
   poiTop: number;
   poiBottom: number;
   poiType: "unmitigated-ob" | "mitigated-ob" | "fvg" | "swing" | "synthetic";
@@ -218,9 +218,6 @@ function isOrderBlockUnmitigated(params: {
   return true;
 }
 
-// ============================================================================
-// M15 LIQUIDITY ANCHOR: pools from M15 swings + M15 order blocks
-// ============================================================================
 function buildM15Liquidity(params: {
   m15Candles: Candle[];
   m15Swings: SwingPoint[];
@@ -243,7 +240,6 @@ function buildM15Liquidity(params: {
   const highs = m15Swings.filter((s) => s.kind === "high").sort((a, b) => b.index - a.index);
   const lows = m15Swings.filter((s) => s.kind === "low").sort((a, b) => b.index - a.index);
 
-  // M15 liquidity pools — nearest recent M15 swing high above and M15 swing low below
   const above = highs.filter((h) => h.price > currentPrice)[0];
   const below = lows.filter((l) => l.price < currentPrice)[0];
 
@@ -254,8 +250,6 @@ function buildM15Liquidity(params: {
   const poolHigh = above?.price ?? recentHigh;
   const poolLow = below?.price ?? recentLow;
 
-  // ---- POI selection priority ----
-  // 1) Unmitigated M15 Order Block on correct side
   const m15Obs = (m15OrderBlocks ?? []).filter((o: any) => {
     if (typeof o?.top !== "number" || typeof o?.bottom !== "number") return false;
     const top = Math.max(o.top, o.bottom);
@@ -286,7 +280,6 @@ function buildM15Liquidity(params: {
     };
   }
 
-  // 2) Mitigated M15 Order Block on correct side
   const mitigatedObs = (m15OrderBlocks ?? []).filter((o: any) => {
     if (typeof o?.top !== "number" || typeof o?.bottom !== "number") return false;
     const top = Math.max(o.top, o.bottom);
@@ -309,7 +302,6 @@ function buildM15Liquidity(params: {
     };
   }
 
-  // 3) M15 FVG
   const m15FvgsFiltered = (m15Fvgs ?? []).filter((f: any) => {
     if (typeof f?.top !== "number" || typeof f?.bottom !== "number") return false;
     const top = Math.max(f.top, f.bottom);
@@ -330,7 +322,6 @@ function buildM15Liquidity(params: {
     };
   }
 
-  // 4) M15 swing-based POI (nearest M15 swing on correct side)
   const targetSwing = isLong ? below : above;
   if (targetSwing) {
     const lvl = targetSwing.price;
@@ -345,7 +336,6 @@ function buildM15Liquidity(params: {
     };
   }
 
-  // 5) Synthetic
   const mid = (recentHigh + recentLow) / 2;
   const pad = Math.max(atrM15 * 0.4, 1e-9);
   return {
@@ -375,13 +365,11 @@ function detectM15Apa(params: {
   const lookback = Math.min(50, m15Candles.length - 3);
   const startIdx = Math.max(5, m15Candles.length - lookback);
 
-  // Key structure on M15
   const keyStructure = m15Swings
     .filter((s) => (isLong ? s.kind === "low" : s.kind === "high") && s.index < m15Candles.length - 3)
     .sort((a, b) => b.index - a.index)[0];
   if (!keyStructure) return null;
 
-  // Invalidation X on M15
   let invIdx = -1;
   let invExtreme = keyStructure.price;
   let invCount = 0;
@@ -422,7 +410,6 @@ function detectM15Apa(params: {
   else if (reclaimDist >= atrM15) newInvalidationType = "type2-major";
   else newInvalidationType = "type1-minor";
 
-  // BOS on M15
   let breakIdx = -1;
   let breakLevel = keyStructure.price;
   if (isLong) {
@@ -454,25 +441,22 @@ function detectM15Apa(params: {
   }
   if (breakIdx < 0) return null;
 
-  // POI: prefer unmitigated OB, otherwise use M15 liquidity resolver
   const liq = buildM15Liquidity({
-    m15Candles,
-    m15Swings,
-    m15OrderBlocks,
-    m15Fvgs,
-    direction,
-    currentPrice,
-    atrM15,
+    m15Candles, m15Swings, m15OrderBlocks, m15Fvgs,
+    direction, currentPrice, atrM15,
   });
 
-  if (!Number.isFinite(liq.poiTop) || !Number.isFinite(liq.poiBottom) || liq.poiTop <= liq.poiBottom) return null;
+  if (!Number.isFinite(liq.poiTop) || !Number.isFinite(liq.poiBottom) || liq.poiTop <= liq.poiBottom) {
+    return null;
+  }
 
-  // Retest on M15
   let retestIdx = -1;
   let retestCount = 0;
   for (let i = breakIdx + 1; i < m15Candles.length; i++) {
     const c = m15Candles[i];
-    if (isLong ? c.low <= liq.poiTop && c.close >= liq.poiBottom : c.high >= liq.poiBottom && c.close <= liq.poiTop) {
+    if (isLong
+      ? c.low <= liq.poiTop && c.close >= liq.poiBottom
+      : c.high >= liq.poiBottom && c.close <= liq.poiTop) {
       retestIdx = i;
       retestCount++;
     }
@@ -516,7 +500,6 @@ function detectM15Apa(params: {
   };
 }
 
-// Always-signal fallback: use M15 liquidity POI even if strict sequence not found
 function buildM15Fallback(params: {
   m15Candles: Candle[];
   m15Swings: SwingPoint[];
@@ -534,13 +517,8 @@ function buildM15Fallback(params: {
   const regime = detectRegime(m15Candles, atrM15);
 
   const liq = buildM15Liquidity({
-    m15Candles,
-    m15Swings,
-    m15OrderBlocks,
-    m15Fvgs,
-    direction,
-    currentPrice,
-    atrM15,
+    m15Candles, m15Swings, m15OrderBlocks, m15Fvgs,
+    direction, currentPrice, atrM15,
   });
 
   const highs = m15Swings.filter((s) => s.kind === "high").sort((a, b) => b.index - a.index);
@@ -550,7 +528,6 @@ function buildM15Fallback(params: {
   const poolHigh = above?.price ?? recentHigh;
   const poolLow = below?.price ?? recentLow;
 
-  // Invalidation: M15 liquidity pool on the opposite side
   const invalidationX = isLong ? Math.min(poolLow, liq.poiBottom) : Math.max(poolHigh, liq.poiTop);
   const hiddenStructureLevel = isLong ? liq.poiBottom : liq.poiTop;
   const breakLevel = isLong ? recentHigh : recentLow;
@@ -570,9 +547,7 @@ function buildM15Fallback(params: {
     breakLevel,
     pattern: liq.poiType === "unmitigated-ob"
       ? (isLong ? "OBR" : "OBC")
-      : liq.poiType === "fvg"
-        ? (isLong ? "BBR" : "BBC1")
-        : (isLong ? "BBR" : "BBC1"),
+      : (isLong ? "BBR" : "BBC1"),
     structureRetestType: "main",
     retestIndex: m15Candles.length - 1,
     strict: false,
@@ -702,9 +677,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const atr = calcATR(candles, 14) || candles[candles.length - 1].high - candles[candles.length - 1].low;
 
   const m15Candles = input.m15Candles && input.m15Candles.length >= 20 ? input.m15Candles : candles;
-  const atrM15 = m15Candles === input.m15Candles
-    ? calcATR(m15Candles, 14)
-    : atr;
+  const atrM15 = m15Candles === input.m15Candles ? calcATR(m15Candles, 14) : atr;
 
   const lastCandle = candles[candles.length - 1];
   const lastM15 = m15Candles[m15Candles.length - 1];
@@ -767,21 +740,14 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction, poiTop, poiBottom,
   });
 
-  // =========================================================================
-  // SL: strictly beyond the M15 liquidity extreme + 0.5 M15 ATR buffer
-  // Long SL below M15 poolLow (buy-side liquidity) OR POI bottom — whichever is lower
-  // Short SL above M15 poolHigh (sell-side liquidity) OR POI top — whichever is higher
-  // =========================================================================
+  // SL beyond M15 liquidity extreme + 0.5 M15 ATR
   const slBuffer = atrM15 * 0.5;
   const invalidationAnchor = isLong
     ? Math.min(liq.invalidationX, liq.poolLow, poiBottom)
     : Math.max(liq.invalidationX, liq.poolHigh, poiTop);
   let stopLoss = isLong ? invalidationAnchor - slBuffer : invalidationAnchor + slBuffer;
 
-  // =========================================================================
-  // ENTRY: sniper limit at M15 POI edge, on the correct side of price
-  // SELL LIMIT strictly above currentPrice; BUY LIMIT strictly below currentPrice
-  // =========================================================================
+  // Entry: sniper limit at M15 POI edge, correct side of price
   let entry: number;
   let orderType: OrderType;
   let signalLabel: SignalLabel;
@@ -797,7 +763,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       orderType = "market";
       signalLabel = "BUY";
     } else {
-      // price below POI → limit at POI top still below price? No, POI is above
       entry = poiTop + entryBuffer;
       orderType = "limit";
       signalLabel = "BUY LIMIT";
@@ -818,7 +783,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     }
   }
 
-  // Final price-side guard — hard guarantees
+  // Final price-side guard
   if (isLong && orderType === "limit" && entry >= currentPrice) {
     entry = Math.min(currentPrice - atr * 0.2, poiTop);
   }
@@ -839,7 +804,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     stopLoss = isLong ? entry - minRisk : entry + minRisk;
   }
 
-  // Trend-based fib targets (anchor M15 invalidation → M15 break level)
+  // Trend-based fib targets from M15 structure
   const { fib, tp1, tp2, tp3 } = buildTrendFib({
     m15Candles,
     direction,
@@ -869,7 +834,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const zone = apaToZone({
     poiTop, poiBottom, direction,
-    formedAt: m15Candles[liq.retestIndex]?.time ? m15Candles[liq.retestIndex].time * 1000 : lastM15.time * 1000,
+    formedAt: m15Candles[liq.retestIndex]?.time
+      ? m15Candles[liq.retestIndex].time * 1000
+      : lastM15.time * 1000,
     index: liq.retestIndex,
     currentPrice,
     invalidationX: liq.invalidationX,
