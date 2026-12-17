@@ -65,7 +65,6 @@ interface ChartSetup {
   signalLabel?: string;
   confidence?: string;
   confidenceScore?: number;
-  fromHistory?: boolean;
 }
 
 interface AnalysisResult {
@@ -130,7 +129,6 @@ export function LiveChart({
   const voiceStateRef = useRef(createVoiceState());
   const voiceEnabledRef = useRef(false);
   const autoAnalyzeOnCloseRef = useRef(false);
-  const historyLoadedKeyRef = useRef<string>("");
 
   const onDataLoadedRef = useRef(onDataLoaded);
   onDataLoadedRef.current = onDataLoaded;
@@ -392,79 +390,21 @@ export function LiveChart({
         drawHorizontalLine(vp.vah, "VAH", "#0ea5e9", true, 1);
         drawHorizontalLine(vp.val, "VAL", "#0ea5e9", true, 1);
       }
-
-      const swings = (ov.structure as any)?.swings || [];
-      const recentHighs = swings.filter((s: any) => s.kind === "high").slice(-2);
-      const recentLows = swings.filter((s: any) => s.kind === "low").slice(-2);
-      for (const s of [...recentHighs, ...recentLows]) {
-        drawHorizontalLine(
-          s.price,
-          s.kind === "high" ? "R" : "S",
-          s.kind === "high" ? "#ef4444" : "#22c55e",
-          true,
-          1,
-          64,
-        );
-      }
     }
 
-    const swingsAll = (ov as any)?.structure?.swings || [];
-    if (swingsAll.length >= 2) {
-      const highs = swingsAll.filter((s: any) => s.kind === "high").slice(-2);
-      const lows = swingsAll.filter((s: any) => s.kind === "low").slice(-2);
-
-      const drawTrend = (a: any, b: any, color: string) => {
-        if (!a || !b) return;
-        const ca = candles[Math.min(a.index, candles.length - 1)];
-        const cb = candles[Math.min(b.index, candles.length - 1)];
-        if (!ca || !cb) return;
-        const x1Raw = timeScale.timeToCoordinate(ca.time as UTCTimestamp);
-        const x2Raw = timeScale.timeToCoordinate(cb.time as UTCTimestamp);
-        const y1Raw = series.priceToCoordinate(a.price);
-        const y2Raw = series.priceToCoordinate(b.price);
-        if (x1Raw == null || x2Raw == null || y1Raw == null || y2Raw == null) return;
-        const x1 = x1Raw as unknown as number;
-        const x2 = x2Raw as unknown as number;
-        const y1 = y1Raw as unknown as number;
-        const y2 = y2Raw as unknown as number;
-
-        const len = Math.hypot(x2 - x1, y2 - y1);
-        const angle = Math.atan2(y2 - y1, x2 - x1);
-        const line = document.createElement("div");
-        line.style.position = "absolute";
-        line.style.left = `${x1}px`;
-        line.style.top = `${y1}px`;
-        line.style.width = `${len}px`;
-        line.style.height = "0";
-        line.style.borderTop = `1.5px dashed ${color}`;
-        line.style.transformOrigin = "0 0";
-        line.style.transform = `rotate(${angle}rad)`;
-        line.style.pointerEvents = "none";
-        host.appendChild(line);
-      };
-
-      if (highs.length === 2) drawTrend(highs[0], highs[1], "#f97316");
-      if (lows.length === 2) drawTrend(lows[0], lows[1], "#06b6d4");
-    }
-
-    // =========================================================================
-    // APA STRATEGY PROJECTION VISUALS
-    // Grey SL box + Cyan/Red Reward box + Dashed arrow + Pills + APA badge
-    // =========================================================================
     for (const setup of activeSetupRef.current) {
       if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
       const startTime = resolveStartTime(Number(setup.zone.formedAt), candles.length - 25);
-      const isHistory = !!setup.fromHistory;
       const isMarket = setup.orderType === "market";
       const pattern = String(setup.institutional?.pattern ?? "APA").toUpperCase();
       const zoneTf = String(setup.institutional?.zoneTimeframe ?? "5m").toUpperCase();
+      const apaStrict = setup.institutional?.apaStrict === true;
 
-      // POI zone box
       addBox(startTime, setup.zone.top, setup.zone.bottom, {
         fill: isLong ? "rgba(16,185,129,0.24)" : "rgba(244,63,94,0.24)",
         border: isLong ? "rgba(5,150,105,1)" : "rgba(225,29,72,1)",
-        label: `${zoneTf} ${pattern} ${isLong ? "POI" : "POI"}${isHistory ? " · AUTO" : ""}${isMarket ? " · IMMEDIATE" : ""}`,
+        label: `${zoneTf} ${pattern} POI${isMarket ? " · IMMEDIATE" : ""}${apaStrict ? " · COMPLETE" : " · STRUCTURE"}`,
         labelColor: isLong ? "#059669" : "#e11d48",
       });
 
@@ -510,7 +450,6 @@ export function LiveChart({
           host.appendChild(box);
         };
 
-        // APA style: grey SL box + cyan/red reward box
         const rewardFill = isLong ? "rgba(56,189,248,0.28)" : "rgba(244,63,94,0.28)";
         const rewardBorder = isLong ? "rgba(14,165,233,0.9)" : "rgba(225,29,72,0.9)";
         const slFill = "rgba(148,163,184,0.38)";
@@ -519,7 +458,6 @@ export function LiveChart({
         drawPositionBox(yEntry, yTP4, rewardFill, rewardBorder);
         drawPositionBox(yEntry, ySL, slFill, slBorder);
 
-        // Entry line reflects exact signalLabel (BUY / SELL / BUY LIMIT / SELL LIMIT)
         const entryLabel = String(
           setup.signalLabel || (isLong ? "BUY" : "SELL"),
         ).toUpperCase();
@@ -538,18 +476,8 @@ export function LiveChart({
         drawHorizontalLine(tp2, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
         drawHorizontalLine(tp3, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
         drawHorizontalLine(tp4, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
-        drawHorizontalLine(
-          setup.stopLossPrice,
-          "",
-          "#be123c",
-          true,
-          1,
-          6,
-          boxLeft,
-          boxWidth,
-        );
+        drawHorizontalLine(setup.stopLossPrice, "", "#be123c", true, 1, 6, boxLeft, boxWidth);
 
-        // Dashed diagonal arrow Entry -> TP4
         if (yTP4 != null) {
           const x0 = boxLeft + 12;
           const x1 = boxLeft + Math.max(30, boxWidth * 0.38);
@@ -609,17 +537,9 @@ export function LiveChart({
         }
         if (yTP4 != null) {
           const yMidReward = (yEntry + yTP4) / 2;
-          addPill(
-            `${rewardPips.toFixed(2)}`,
-            yMidReward,
-            isLong ? "#0d9488" : "#dc2626",
-          );
+          addPill(`${rewardPips.toFixed(2)}`, yMidReward, isLong ? "#0d9488" : "#dc2626");
           const rr = rewardPips / (riskPips || 1);
-          addPill(
-            `R:R 1:${rr.toFixed(2)}`,
-            yEntry + (isLong ? 14 : -14),
-            "#111827",
-          );
+          addPill(`R:R 1:${rr.toFixed(2)}`, yEntry + (isLong ? 14 : -14), "#111827");
         }
 
         drawHorizontalLine(tp1, "TP1", "#0d9488", true, 1, 6);
@@ -718,72 +638,6 @@ export function LiveChart({
     };
   }, [drawBoxes]);
 
-  const loadHistorySignals = useCallback(async (pair: string, tf: string) => {
-    try {
-      const res = await fetch(
-        `/api/signals/history?pair=${encodeURIComponent(pair)}&tf=${encodeURIComponent(tf)}`,
-        { cache: "no-store" },
-      );
-      const data = await res.json();
-      if (!res.ok || !data.ok) return;
-
-      const all: any[] = data.signals ?? [];
-      if (all.length === 0) return;
-
-      const sorted = [...all].sort((a, b) => {
-        const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-        const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-        return tb - ta;
-      });
-
-      const tfSeconds = TF_SECONDS[tf] ?? 300;
-      const tfWindowMs = tfSeconds * 10 * 1000;
-      const maxAgeMs = Math.min(3 * 60 * 60 * 1000, tfWindowMs);
-      const cutoff = Date.now() - maxAgeMs;
-
-      const filtered = sorted.filter((s, idx) => {
-        if (idx === 0) return true;
-        const created = s.createdAt ? new Date(s.createdAt).getTime() : 0;
-        return Number.isFinite(created) && created >= cutoff;
-      });
-
-      const historySignals = filtered.map((s: any) => ({
-        pair: s.pair,
-        direction: s.direction,
-        zone: s.zone,
-        entryPrice: s.entry,
-        stopLossPrice: s.stopLoss,
-        takeProfit1Price: s.takeProfit1,
-        takeProfit2Price: s.takeProfit2,
-        takeProfit3Price: s.takeProfit3,
-        takeProfit4Price: s.takeProfit4,
-        fibonacci: s.fibonacci,
-        institutional: s.institutional,
-        notes: s.notes,
-        orderType: s.orderType,
-        signalLabel: s.signalLabel,
-        confidence: s.confidence,
-        confidenceScore: s.score,
-        fromHistory: true,
-      }));
-
-      if (historySignals.length > 0) {
-        const existing = activeSetupRef.current;
-        const seen = new Set(existing.map((e) => `${e.direction}-${e.entryPrice}`));
-        const merged = [...existing];
-        for (const s of historySignals) {
-          const k = `${s.direction}-${s.entryPrice}`;
-          if (!seen.has(k)) {
-            merged.push(s);
-            seen.add(k);
-          }
-        }
-        activeSetupRef.current = merged;
-        drawBoxes();
-      }
-    } catch {}
-  }, [drawBoxes]);
-
   useEffect(() => {
     let cancelled = false;
 
@@ -863,12 +717,6 @@ export function LiveChart({
             setLastUpdate(new Date());
             setLoading(false);
             onDataLoadedRef.current?.({ pair: selectedPair, timeframe, candleCount: candles.length });
-
-            const histKey = `${selectedPair}|${timeframe}`;
-            if (historyLoadedKeyRef.current !== histKey) {
-              historyLoadedKeyRef.current = histKey;
-              loadHistorySignals(selectedPair, timeframe);
-            }
           });
         });
       } catch (e: any) {
@@ -888,7 +736,7 @@ export function LiveChart({
       cancelled = true;
       clearInterval(reload);
     };
-  }, [selectedPair, timeframe, drawBoxes, clearChartVisuals, loadHistorySignals]);
+  }, [selectedPair, timeframe, drawBoxes, clearChartVisuals]);
 
   const runAnalyze = useCallback(
     async (silent: boolean) => {
@@ -1119,6 +967,7 @@ export function LiveChart({
         }
       }
 
+      // Auto-analyze on new candle close while AI is ON — sends limit alert if a valid setup appears
       if (startedNewBar && autoAnalyzeOnCloseRef.current) {
         setTimeout(() => {
           runAnalyze(true);
@@ -1296,7 +1145,6 @@ export function LiveChart({
           onChange={(e) => {
             setSelectedPair(e.target.value);
             onPairChangeRef.current?.(e.target.value);
-            historyLoadedKeyRef.current = "";
           }}
           className="h-9 rounded-lg border border-border bg-background px-3 text-sm font-semibold text-foreground outline-none focus:ring-2 focus:ring-primary/40"
         >
@@ -1316,7 +1164,6 @@ export function LiveChart({
               onClick={() => {
                 setTimeframe(tf);
                 onTimeframeChangeRef.current?.(tf);
-                historyLoadedKeyRef.current = "";
               }}
               className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
                 timeframe === tf
@@ -1414,7 +1261,7 @@ export function LiveChart({
                   const next = !v;
                   if (next) {
                     speakVoice(
-                      `TradeVault APA AI activated with ${voiceGender} voice. I will watch for Invalidation X, BOS breaks, and POI retests, and tell you exactly when to enter, wait, or exit.`,
+                      `TradeVault APA AI activated with ${voiceGender} voice. I will keep analyzing on every candle close and speak the moment a valid APA sniper setup appears.`,
                       { rate: 1.05 },
                     );
                   } else {
