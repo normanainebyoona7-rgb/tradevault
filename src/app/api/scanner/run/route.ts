@@ -9,33 +9,22 @@ import { buildInstitutionalSignal, type AnalysisTimeframe, type MTFContext } fro
 import { getVerifiedPrice } from "@/lib/analysis";
 import { computeOrderFlow } from "@/lib/order-flow";
 import { getGlobalConfig } from "@/lib/models/config";
-import { PAIRS } from "@/lib/pairs";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 const SCAN_PAIRS = [
-  "EUR/USD",
-  "GBP/USD",
-  "USD/JPY",
-  "AUD/USD",
-  "USD/CAD",
-  "USD/CHF",
-  "NZD/USD",
-  "XAU/USD",
+  "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD",
+  "USD/CAD", "USD/CHF", "NZD/USD", "XAU/USD",
 ];
-
 const SCAN_TIMEFRAMES: AnalysisTimeframe[] = ["5m", "15m", "1H"];
 
 function signalKeyFrom(s: any): string {
-  const parts = [
-    s.pair,
-    s.timeframe,
-    s.direction,
+  return [
+    s.pair, s.timeframe, s.direction,
     Number(s.entry).toFixed(5),
     Number(s.stopLoss).toFixed(5),
-  ];
-  return parts.join("|");
+  ].join("|");
 }
 
 export async function GET() {
@@ -46,15 +35,12 @@ export async function GET() {
       return NextResponse.json({ ok: true, skipped: "ai-disabled" });
     }
 
-    // Expire old signals
     await AutoSignal.updateMany(
       { status: "active", expiresAt: { $lt: new Date() } },
       { $set: { status: "expired" } },
     );
 
-    let scanned = 0;
-    let saved = 0;
-    let skipped = 0;
+    let scanned = 0, saved = 0, skipped = 0;
     const created: any[] = [];
 
     for (const pair of SCAN_PAIRS) {
@@ -84,8 +70,7 @@ export async function GET() {
           const m15S = m15.length >= 20 ? detectMarketStructure(m15) : undefined;
 
           const m5Overlays = computeOverlays(pair, m5);
-          const m15Overlays =
-            m15.length >= 20 ? computeOverlays(pair, m15) : undefined;
+          const m15Overlays = m15.length >= 20 ? computeOverlays(pair, m15) : undefined;
 
           const mtf: MTFContext = {
             d1Structure: d1S,
@@ -116,21 +101,14 @@ export async function GET() {
             verifiedPrice,
             currentPrice,
             mtf,
-            d1Candles: d1,
-            h4Candles: h4,
-            h1Candles: h1,
-            m15Candles: m15,
-            m15Overlays,
-            m1Candles: m1,
+            d1Candles: d1, h4Candles: h4, h1Candles: h1,
+            m15Candles: m15, m15Overlays, m1Candles: m1,
             sniperMode: cfg.sniperMode,
             lockedSetup: null,
             orderFlow,
           });
 
-          if (!result.setup) {
-            skipped++;
-            continue;
-          }
+          if (!result.setup) { skipped++; continue; }
 
           const s = result.setup;
           const key = signalKeyFrom({ ...s, timeframe: tf });
@@ -139,41 +117,28 @@ export async function GET() {
             signalKey: key,
             status: { $in: ["active", "hit_tp1", "hit_tp2", "hit_tp3"] },
           });
-          if (existing) {
-            skipped++;
-            continue;
-          }
+          if (existing) { skipped++; continue; }
 
-          const zone = s.zone
-            ? {
-                top: s.zone.top,
-                bottom: s.zone.bottom,
-                type: s.zone.type,
-                formedAt: Number(s.zone.formedAt ?? Date.now()),
-                index: s.zone.index,
-              }
-            : null;
+          const zone = s.zone ? {
+            top: s.zone.top, bottom: s.zone.bottom,
+            type: s.zone.type, formedAt: Number(s.zone.formedAt ?? Date.now()),
+            index: s.zone.index,
+          } : null;
 
-          const created_doc = await AutoSignal.create({
-            pair: s.pair,
-            timeframe: tf,
+          await AutoSignal.create({
+            pair: s.pair, timeframe: tf,
             direction: s.direction,
-            orderType: s.orderType,
-            signalLabel: s.signalLabel,
-            entry: s.entry,
-            stopLoss: s.stopLoss,
+            orderType: s.orderType, signalLabel: s.signalLabel,
+            entry: s.entry, stopLoss: s.stopLoss,
             takeProfit1: s.takeProfit1,
             takeProfit2: s.takeProfit2,
             takeProfit3: s.takeProfit3,
-            takeProfit4: s.takeProfit4,
+            takeProfit4: 0, // deprecated — TP4 not used
             riskPips: s.riskPips,
             rewardPips: s.rewardPips,
             riskReward: s.riskReward,
-            confidence: s.confidence,
-            score: s.score,
-            zone,
-            fibonacci: s.fibonacci,
-            institutional: s.institutional,
+            confidence: s.confidence, score: s.score,
+            zone, fibonacci: s.fibonacci, institutional: s.institutional,
             notes: s.notes,
             status: "active",
             expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
@@ -181,32 +146,16 @@ export async function GET() {
             source: "auto-scanner",
           });
           saved++;
-          created.push({
-            pair: s.pair,
-            timeframe: tf,
-            direction: s.direction,
-            entry: s.entry,
-            confidence: s.confidence,
-          });
+          created.push({ pair: s.pair, timeframe: tf, direction: s.direction, entry: s.entry, confidence: s.confidence });
         } catch (err) {
           console.error(`[scanner] failed ${pair} ${tf}:`, err);
         }
       }
     }
 
-    return NextResponse.json({
-      ok: true,
-      scanned,
-      saved,
-      skipped,
-      created,
-      at: Date.now(),
-    });
+    return NextResponse.json({ ok: true, scanned, saved, skipped, created, at: Date.now() });
   } catch (error: any) {
     console.error("[scanner] fatal:", error);
-    return NextResponse.json(
-      { ok: false, error: error?.message ?? "Scanner failed" },
-      { status: 500 },
-    );
+    return NextResponse.json({ ok: false, error: error?.message ?? "Scanner failed" }, { status: 500 });
   }
 }

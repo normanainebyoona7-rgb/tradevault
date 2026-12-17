@@ -5,36 +5,15 @@ import type { TradingSignal } from "@/lib/signal";
 import { detectMarketStructure, detectSwingPoints } from "@/lib/market-structure";
 
 export type VoiceAction =
-  | "PLACE"
-  | "WAIT"
-  | "HOLD"
-  | "MANAGE"
-  | "CANCEL"
-  | "EXIT"
-  | "BREAKEVEN"
-  | "TP"
-  | "SL"
-  | "INFO";
+  | "PLACE" | "WAIT" | "HOLD" | "MANAGE" | "CANCEL"
+  | "EXIT" | "BREAKEVEN" | "TP" | "SL" | "INFO";
 
 export type VoiceEventType =
-  | "zone_approach"
-  | "zone_touch"
-  | "sweep_detected"
-  | "choch"
-  | "bos"
-  | "entry_hit"
-  | "tp_hit"
-  | "sl_hit"
-  | "wait"
-  | "new_setup"
-  | "no_setup"
-  | "trade_manage"
-  | "cancel_setup"
-  | "exit_warning"
-  | "breakeven"
-  | "apa_sniper_found"
-  | "apa_waiting"
-  | "idle";
+  | "zone_approach" | "zone_touch" | "sweep_detected"
+  | "choch" | "bos" | "entry_hit" | "tp_hit" | "sl_hit"
+  | "wait" | "new_setup" | "no_setup" | "trade_manage"
+  | "cancel_setup" | "exit_warning" | "breakeven"
+  | "apa_sniper_found" | "apa_waiting" | "idle";
 
 export interface VoiceEvent {
   type: VoiceEventType;
@@ -127,7 +106,6 @@ function detectStructureShift(candles: Candle[]): StructureShift | null {
 
   const brokeHigh = lastCandle.close > prevHighSwing.price && prevCandle.close <= prevHighSwing.price;
   const brokeLow = lastCandle.close < prevLowSwing.price && prevCandle.close >= prevLowSwing.price;
-
   if (!brokeHigh && !brokeLow) return null;
 
   const priorTrend = String(detectMarketStructure(candles.slice(0, -2)).trend ?? "neutral");
@@ -135,27 +113,19 @@ function detectStructureShift(candles: Candle[]): StructureShift | null {
   if (brokeHigh) {
     const kind: "bos" | "choch" = priorTrend === "bearish" ? "choch" : "bos";
     return {
-      kind,
-      direction: "bullish",
-      level: prevHighSwing.price,
-      index: lastCandle.time,
+      kind, direction: "bullish",
+      level: prevHighSwing.price, index: lastCandle.time,
       key: `${kind}-bull-${lastCandle.time}`,
     };
   }
-
   const kind: "bos" | "choch" = priorTrend === "bullish" ? "choch" : "bos";
   return {
-    kind,
-    direction: "bearish",
-    level: prevLowSwing.price,
-    index: lastCandle.time,
+    kind, direction: "bearish",
+    level: prevLowSwing.price, index: lastCandle.time,
     key: `${kind}-bear-${lastCandle.time}`,
   };
 }
 
-/**
- * Trade management (breakeven + exit warnings) for an active setup
- */
 function analyzeTradeManagement(params: {
   pair: string;
   price: number;
@@ -170,39 +140,29 @@ function analyzeTradeManagement(params: {
   const entry = activeSetup.entry;
   const sl = activeSetup.stopLoss;
   const risk = Math.abs(entry - sl) || 0.0001;
-
   const moveInFavour = isLong ? price - entry : entry - price;
   const rr = moveInFavour / risk;
 
-  const oneRReached = rr >= 1;
-  if (oneRReached && canSpeak(state, `breakeven-${setupKey}`, 300_000) && rr < 2) {
+  if (rr >= 1 && canSpeak(state, `breakeven-${setupKey}`, 300_000) && rr < 2) {
     markSpoken(state, `breakeven-${setupKey}`);
     state.lastBreakeven = Date.now();
     return {
-      type: "breakeven",
-      action: "BREAKEVEN",
+      type: "breakeven", action: "BREAKEVEN",
       message: `TradeVault APA AI: price has moved one full risk in your favour on ${pair}. Move stop loss to breakeven at ${fmt(pair, entry)}. You are now risk-free.`,
-      priority: 93,
-      cooldownMs: 300_000,
-      timestamp: Date.now(),
+      priority: 93, cooldownMs: 300_000, timestamp: Date.now(),
     };
   }
 
   if (sequence && sequence.kind === "choch") {
-    const against =
-      (isLong && sequence.direction === "bearish") ||
-      (!isLong && sequence.direction === "bullish");
+    const against = (isLong && sequence.direction === "bearish") || (!isLong && sequence.direction === "bullish");
     if (against && canSpeak(state, `exit-choch-${setupKey}`, 120_000)) {
       markSpoken(state, `exit-choch-${setupKey}`);
       state.lastExitWarn = Date.now();
       const inProfit = moveInFavour > 0;
       return {
-        type: "exit_warning",
-        action: "EXIT",
-        message: `TradeVault APA AI: change of character against your ${isLong ? "long" : "short"} on ${pair}. Price broke structure at ${fmt(pair, sequence.level)}. ${inProfit ? "Close the trade now and lock in profit." : "Exit before the reversal hits your stop."} Do not wait for the stop loss.`,
-        priority: 99,
-        cooldownMs: 120_000,
-        timestamp: Date.now(),
+        type: "exit_warning", action: "EXIT",
+        message: `TradeVault APA AI: change of character against your ${isLong ? "long" : "short"} on ${pair}. Price broke structure at ${fmt(pair, sequence.level)}. ${inProfit ? "Close now and lock in profit." : "Exit before the reversal hits your stop."}`,
+        priority: 99, cooldownMs: 120_000, timestamp: Date.now(),
       };
     }
   }
@@ -217,12 +177,9 @@ function analyzeTradeManagement(params: {
         markSpoken(state, `cancel-invalid-${setupKey}`);
         state.lastExitWarn = Date.now();
         return {
-          type: "exit_warning",
-          action: "CANCEL",
-          message: `TradeVault APA AI: zone invalidated. Price moved more than half a risk beyond the POI on ${pair}. Cancel the pending ${activeSetup.signalLabel} at ${fmt(pair, entry)}. Wait for a fresh APA setup.`,
-          priority: 92,
-          cooldownMs: 60_000,
-          timestamp: Date.now(),
+          type: "exit_warning", action: "CANCEL",
+          message: `TradeVault APA AI: zone invalidated. Price moved more than half a risk beyond the POI on ${pair}. Cancel the pending ${activeSetup.signalLabel} at ${fmt(pair, entry)}.`,
+          priority: 92, cooldownMs: 60_000, timestamp: Date.now(),
         };
       }
     }
@@ -234,31 +191,22 @@ function analyzeTradeManagement(params: {
       markSpoken(state, `exit-reverse-${setupKey}`);
       state.lastExitWarn = Date.now();
       return {
-        type: "exit_warning",
-        action: "EXIT",
-        message: `TradeVault APA AI: ${pair} has reversed ${(reversedBy / risk).toFixed(1)} times your risk against your ${isLong ? "long" : "short"}. Direction has changed. Exit now — do not wait for the stop at ${fmt(pair, sl)}.`,
-        priority: 98,
-        cooldownMs: 60_000,
-        timestamp: Date.now(),
+        type: "exit_warning", action: "EXIT",
+        message: `TradeVault APA AI: ${pair} has reversed ${(reversedBy / risk).toFixed(1)} times your risk against your ${isLong ? "long" : "short"}. Exit now — do not wait for the stop at ${fmt(pair, sl)}.`,
+        priority: 98, cooldownMs: 60_000, timestamp: Date.now(),
       };
     }
   }
-
   return null;
 }
 
 export function evaluateVoiceTriggers(params: {
-  pair: string;
-  price: number;
-  candles: Candle[];
+  pair: string; price: number; candles: Candle[];
   overlays: Overlays | null;
   activeSetup: TradingSignal | null;
-  state: VoiceState;
-  feedFresh: boolean;
-  currentTime: number;
+  state: VoiceState; feedFresh: boolean; currentTime: number;
 }): VoiceEvent | null {
   const { pair, price, candles, overlays, activeSetup, state, feedFresh } = params;
-
   if (!feedFresh || !Number.isFinite(price) || price <= 0) return null;
   if (!candles || candles.length < 20) return null;
 
@@ -269,13 +217,11 @@ export function evaluateVoiceTriggers(params: {
   state.lastPrice = price;
   const sequence = detectStructureShift(candles);
 
-  // 1. APA SNIPER FOUND ALERT (highest non-trade-lifecycle priority)
   if (activeSetup && activeSetup.entry > 0 && activeSetup.stopLoss > 0) {
     const inst: any = activeSetup.institutional ?? {};
     const apaStrict = inst.apaStrict === true;
     const m1Confirm = inst.m1Confirmation?.confirmed === true;
     const pattern = String(inst.pattern ?? "APA");
-    const invType = String(inst.invalidationType ?? "type1");
 
     if (apaStrict && m1Confirm) {
       const apaKey = `${pair}|${activeSetup.direction}|${pattern}|${activeSetup.entry}|${activeSetup.stopLoss}`;
@@ -284,17 +230,13 @@ export function evaluateVoiceTriggers(params: {
         markSpoken(state, `apa-found-${apaKey}`);
         const isLong = activeSetup.direction === "long";
         return {
-          type: "apa_sniper_found",
-          action: "PLACE",
-          message: `TradeVault APA AI: valid APA ${pattern} ${isLong ? "buy" : "sell"} sniper setup on ${pair}. ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}. Stop loss at ${fmt(pair, activeSetup.stopLoss)}. First target ${fmt(pair, activeSetup.takeProfit1)}. R:R ${activeSetup.riskReward?.[0] ?? "1:3"}. Place the limit order now and wait.`,
-          priority: 95,
-          cooldownMs: 900_000,
-          timestamp: Date.now(),
+          type: "apa_sniper_found", action: "PLACE",
+          message: `TradeVault APA AI: valid APA ${pattern} ${isLong ? "buy" : "sell"} sniper setup on ${pair}. ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}. Stop loss at ${fmt(pair, activeSetup.stopLoss)}. TP1 ${fmt(pair, activeSetup.takeProfit1)}. TP2 ${fmt(pair, activeSetup.takeProfit2)}. TP3 ${fmt(pair, activeSetup.takeProfit3)}. R:R ${activeSetup.riskReward?.[0] ?? "1:3"}. Place the limit order now and wait.`,
+          priority: 95, cooldownMs: 900_000, timestamp: Date.now(),
         };
       }
     }
 
-    // 2. ACTIVE TRADE MANAGEMENT
     const isLong = activeSetup.direction === "long";
     const setupKey = `${activeSetup.pair}-${activeSetup.direction}-${activeSetup.entry}`;
     const entryTouched = isLong
@@ -308,81 +250,46 @@ export function evaluateVoiceTriggers(params: {
         state.lastSLHit = Date.now();
         state.lastEntryHit = false;
         return {
-          type: "sl_hit",
-          action: "SL",
-          message: `TradeVault APA AI: stop loss hit at ${fmt(pair, activeSetup.stopLoss)}. This setup is now invalidated. Wait for a fresh APA sequence — do not re-enter the same direction.`,
-          priority: 100,
-          cooldownMs: 120_000,
-          timestamp: Date.now(),
-        };
-      }
-    }
-
-    if (canSpeak(state, `tp4-${setupKey}`, 120_000)) {
-      const hitTp4 = isLong
-        ? price >= activeSetup.takeProfit4
-        : price <= activeSetup.takeProfit4;
-      if (hitTp4) {
-        markSpoken(state, `tp4-${setupKey}`);
-        return {
-          type: "tp_hit",
-          action: "MANAGE",
-          message: `TradeVault APA AI: TP4 hit at ${fmt(pair, activeSetup.takeProfit4)}. Full target reached. Close the position and lock in the full move.`,
-          priority: 97,
-          cooldownMs: 120_000,
-          timestamp: Date.now(),
+          type: "sl_hit", action: "SL",
+          message: `TradeVault APA AI: stop loss hit at ${fmt(pair, activeSetup.stopLoss)}. Setup invalidated. Wait for a fresh APA sequence.`,
+          priority: 100, cooldownMs: 120_000, timestamp: Date.now(),
         };
       }
     }
 
     if (canSpeak(state, `tp3-${setupKey}`, 120_000)) {
-      const hitTp3 = isLong
-        ? price >= activeSetup.takeProfit3
-        : price <= activeSetup.takeProfit3;
+      const hitTp3 = isLong ? price >= activeSetup.takeProfit3 : price <= activeSetup.takeProfit3;
       if (hitTp3) {
         markSpoken(state, `tp3-${setupKey}`);
         return {
-          type: "tp_hit",
-          action: "MANAGE",
-          message: `TradeVault APA AI: TP3 reached at ${fmt(pair, activeSetup.takeProfit3)}. Take most of the profit and trail the rest toward TP4 at ${fmt(pair, activeSetup.takeProfit4)}.`,
-          priority: 95,
-          cooldownMs: 120_000,
-          timestamp: Date.now(),
+          type: "tp_hit", action: "MANAGE",
+          message: `TradeVault APA AI: TP3 reached at ${fmt(pair, activeSetup.takeProfit3)}. Full target reached — close the position and lock in the full move.`,
+          priority: 97, cooldownMs: 120_000, timestamp: Date.now(),
         };
       }
     }
 
     if (canSpeak(state, `tp2-${setupKey}`, 120_000)) {
-      const hitTp2 = isLong
-        ? price >= activeSetup.takeProfit2
-        : price <= activeSetup.takeProfit2;
+      const hitTp2 = isLong ? price >= activeSetup.takeProfit2 : price <= activeSetup.takeProfit2;
       if (hitTp2) {
         markSpoken(state, `tp2-${setupKey}`);
         return {
-          type: "tp_hit",
-          action: "MANAGE",
-          message: `TradeVault APA AI: TP2 reached at ${fmt(pair, activeSetup.takeProfit2)}. Take more off the table and trail the remainder toward TP3 at ${fmt(pair, activeSetup.takeProfit3)}.`,
-          priority: 94,
-          cooldownMs: 120_000,
-          timestamp: Date.now(),
+          type: "tp_hit", action: "MANAGE",
+          message: `TradeVault APA AI: TP2 reached at ${fmt(pair, activeSetup.takeProfit2)}. Take more off the table and trail the rest toward TP3 at ${fmt(pair, activeSetup.takeProfit3)}.`,
+          priority: 94, cooldownMs: 120_000, timestamp: Date.now(),
         };
       }
     }
 
     if (canSpeak(state, `tp1-${setupKey}`, 120_000)) {
-      const hitTp1 = isLong
-        ? price >= activeSetup.takeProfit1
-        : price <= activeSetup.takeProfit1;
+      const hitTp1 = isLong ? price >= activeSetup.takeProfit1 : price <= activeSetup.takeProfit1;
       if (hitTp1) {
         markSpoken(state, `tp1-${setupKey}`);
         state.lastTPHit = Date.now();
         return {
-          type: "tp_hit",
-          action: "MANAGE",
+          type: "tp_hit", action: "MANAGE",
           message: `TradeVault APA AI: TP1 hit at ${fmt(pair, activeSetup.takeProfit1)}. Take partials, move stop to breakeven at ${fmt(pair, activeSetup.entry)}, and hold the rest for TP2 at ${fmt(pair, activeSetup.takeProfit2)}.`,
-          priority: 96,
-          cooldownMs: 120_000,
-          timestamp: Date.now(),
+          priority: 96, cooldownMs: 120_000, timestamp: Date.now(),
         };
       }
     }
@@ -391,23 +298,14 @@ export function evaluateVoiceTriggers(params: {
       state.lastEntryHit = true;
       markSpoken(state, `entry-${setupKey}`);
       return {
-        type: "entry_hit",
-        action: "HOLD",
-        message: `TradeVault APA AI: ${activeSetup.signalLabel} filled at ${fmt(pair, activeSetup.entry)}. Hold the trade. Stop at ${fmt(pair, activeSetup.stopLoss)}. First target ${fmt(pair, activeSetup.takeProfit1)}.`,
-        priority: 92,
-        cooldownMs: 60_000,
-        timestamp: Date.now(),
+        type: "entry_hit", action: "HOLD",
+        message: `TradeVault APA AI: ${activeSetup.signalLabel} filled at ${fmt(pair, activeSetup.entry)}. Hold the trade. Stop at ${fmt(pair, activeSetup.stopLoss)}. TP1 ${fmt(pair, activeSetup.takeProfit1)}.`,
+        priority: 92, cooldownMs: 60_000, timestamp: Date.now(),
       };
     }
 
     if (state.lastEntryHit) {
-      const mgmt = analyzeTradeManagement({
-        pair,
-        price,
-        activeSetup,
-        state,
-        sequence,
-      });
+      const mgmt = analyzeTradeManagement({ pair, price, activeSetup, state, sequence });
       if (mgmt) return mgmt;
     }
 
@@ -417,49 +315,37 @@ export function evaluateVoiceTriggers(params: {
       if (distance > risk * 3) {
         markSpoken(state, `cancel-${setupKey}`);
         return {
-          type: "cancel_setup",
-          action: "CANCEL",
+          type: "cancel_setup", action: "CANCEL",
           message: `TradeVault APA AI: price moved ${(distance / risk).toFixed(1)} times the risk away from the ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}. Cancel this pending order and wait for a fresh APA setup.`,
-          priority: 88,
-          cooldownMs: 60_000,
-          timestamp: Date.now(),
+          priority: 88, cooldownMs: 60_000, timestamp: Date.now(),
         };
       }
     }
   }
 
-  // 3. CHoCH / BOS structure events (only if no active trade to avoid duplicate exit)
   if (sequence && !activeSetup) {
     if (sequence.kind === "choch" && canSpeak(state, "choch", 60_000) && state.lastChochKey !== sequence.key) {
       state.lastChochKey = sequence.key;
       markSpoken(state, "choch");
       const dirWord = sequence.direction === "bullish" ? "bullish" : "bearish";
       return {
-        type: "choch",
-        action: "WAIT",
+        type: "choch", action: "WAIT",
         message: `TradeVault APA AI: change of character — ${dirWord} break at ${fmt(pair, sequence.level)}. Structure flipped. Wait for Invalidation X then a POI retest before entering ${sequence.direction === "bullish" ? "long" : "short"}.`,
-        priority: 84,
-        cooldownMs: 60_000,
-        timestamp: Date.now(),
+        priority: 84, cooldownMs: 60_000, timestamp: Date.now(),
       };
     }
-
     if (sequence.kind === "bos" && canSpeak(state, "bos", 60_000) && state.lastBosKey !== sequence.key) {
       state.lastBosKey = sequence.key;
       markSpoken(state, "bos");
       const dirWord = sequence.direction === "bullish" ? "bullish" : "bearish";
       return {
-        type: "bos",
-        action: "HOLD",
+        type: "bos", action: "HOLD",
         message: `TradeVault APA AI: break of structure — ${dirWord} continuation at ${fmt(pair, sequence.level)}. Watch for the POI retest to place the sniper limit.`,
-        priority: 80,
-        cooldownMs: 60_000,
-        timestamp: Date.now(),
+        priority: 80, cooldownMs: 60_000, timestamp: Date.now(),
       };
     }
   }
 
-  // 4. SWEEP DETECTED
   if (overlays && canSpeak(state, "sweep", 45_000)) {
     const sweeps = (overlays as any)?.liquiditySweeps ?? [];
     const recentSweep = sweeps.find(
@@ -470,17 +356,13 @@ export function evaluateVoiceTriggers(params: {
       markSpoken(state, "sweep");
       const isHigh = recentSweep.type === "high";
       return {
-        type: "sweep_detected",
-        action: "WAIT",
+        type: "sweep_detected", action: "WAIT",
         message: `TradeVault APA AI: liquidity sweep on the ${isHigh ? "highs" : "lows"}. Invalidation X forming. Wait for the reclaim and BOS before placing any entry.`,
-        priority: 76,
-        cooldownMs: 45_000,
-        timestamp: Date.now(),
+        priority: 76, cooldownMs: 45_000, timestamp: Date.now(),
       };
     }
   }
 
-  // 5. POI TOUCH
   if (overlays && canSpeak(state, "zone-touch", 20_000)) {
     const zones = (overlays as any)?.sdZones ?? [];
     for (const z of zones) {
@@ -491,28 +373,21 @@ export function evaluateVoiceTriggers(params: {
         markSpoken(state, "zone-touch");
         state.lastZoneTouch = Date.now();
         return {
-          type: "zone_touch",
-          action: "PLACE",
+          type: "zone_touch", action: "PLACE",
           message: `TradeVault APA AI: price inside the ${zoneType} POI at ${fmt(pair, zBottom)} to ${fmt(pair, zTop)}. Watch for an M1 pin bar or engulfing. If it rejects, place the ${zoneType === "demand" ? "buy" : "sell"} limit at the POI edge. If it breaks cleanly, wait.`,
-          priority: 66,
-          cooldownMs: 20_000,
-          timestamp: Date.now(),
+          priority: 66, cooldownMs: 20_000, timestamp: Date.now(),
         };
       }
     }
   }
 
-  // 6. PATIENCE NARRATION — no setup yet, telling user to wait
   if (canSpeak(state, "apa-wait-idle", 180_000) && !activeSetup) {
     markSpoken(state, "apa-wait-idle");
     state.lastApaWaitingAt = Date.now();
     return {
-      type: "apa_waiting",
-      action: "WAIT",
+      type: "apa_waiting", action: "WAIT",
       message: `TradeVault APA AI: no valid APA sniper setup yet on ${pair}. Still scanning for Invalidation X, then BOS, then POI retest. Do not trade. Patience.`,
-      priority: 20,
-      cooldownMs: 180_000,
-      timestamp: Date.now(),
+      priority: 20, cooldownMs: 180_000, timestamp: Date.now(),
     };
   }
 
@@ -525,15 +400,11 @@ export function generateAnalysisNarration(
 ): VoiceEvent {
   if (!signal) {
     return {
-      type: "no_setup",
-      action: "WAIT",
+      type: "no_setup", action: "WAIT",
       message: `TradeVault APA AI: no valid APA setup right now. ${reason || "Do not trade. Patience — waiting for Invalidation X, BOS, and POI retest."}`,
-      priority: 40,
-      cooldownMs: 30_000,
-      timestamp: Date.now(),
+      priority: 40, cooldownMs: 30_000, timestamp: Date.now(),
     };
   }
-
   const dir = signal.direction === "long" ? "buy" : "sell";
   const inst: any = signal.institutional ?? {};
   const pattern = String(inst.pattern ?? "APA");
@@ -554,11 +425,8 @@ export function generateAnalysisNarration(
       : "Structure-based APA setup. Confirm before executing.";
 
   return {
-    type: "new_setup",
-    action,
-    message: `TradeVault APA AI: ${dir} ${order} ${pattern} setup on ${signal.pair}, ${conf}. ${actionWord} Stop loss at ${signal.stopLoss}. First target ${signal.takeProfit1}. Second target ${signal.takeProfit2}. ${strictSuffix}`,
-    priority: 90,
-    cooldownMs: 15_000,
-    timestamp: Date.now(),
+    type: "new_setup", action,
+    message: `TradeVault APA AI: ${dir} ${order} ${pattern} setup on ${signal.pair}, ${conf}. ${actionWord} Stop loss at ${signal.stopLoss}. TP1 ${signal.takeProfit1}. TP2 ${signal.takeProfit2}. TP3 ${signal.takeProfit3}. ${strictSuffix}`,
+    priority: 90, cooldownMs: 15_000, timestamp: Date.now(),
   };
 }

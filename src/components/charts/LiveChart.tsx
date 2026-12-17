@@ -57,7 +57,6 @@ interface ChartSetup {
   takeProfit1Price: number;
   takeProfit2Price?: number | null;
   takeProfit3Price?: number | null;
-  takeProfit4Price?: number | null;
   fibonacci?: any;
   institutional?: any;
   notes?: string[];
@@ -411,14 +410,13 @@ export function LiveChart({
       const tp1 = setup.takeProfit1Price;
       const tp2 = setup.takeProfit2Price ?? tp1;
       const tp3 = setup.takeProfit3Price ?? tp2;
-      const tp4 = setup.takeProfit4Price ?? tp3;
 
       const yEntryRaw = series.priceToCoordinate(setup.entryPrice);
       const ySLRaw = series.priceToCoordinate(setup.stopLossPrice);
-      const yTP4Raw = series.priceToCoordinate(tp4);
+      const yTP3Raw = series.priceToCoordinate(tp3);
       const yEntry = yEntryRaw == null ? null : (yEntryRaw as unknown as number);
       const ySL = ySLRaw == null ? null : (ySLRaw as unknown as number);
-      const yTP4 = yTP4Raw == null ? null : (yTP4Raw as unknown as number);
+      const yTP3 = yTP3Raw == null ? null : (yTP3Raw as unknown as number);
 
       if (yEntry != null && ySL != null) {
         const lastCandle = candles[candles.length - 1];
@@ -455,7 +453,7 @@ export function LiveChart({
         const slFill = "rgba(148,163,184,0.38)";
         const slBorder = "rgba(100,116,139,0.9)";
 
-        drawPositionBox(yEntry, yTP4, rewardFill, rewardBorder);
+        drawPositionBox(yEntry, yTP3, rewardFill, rewardBorder);
         drawPositionBox(yEntry, ySL, slFill, slBorder);
 
         const entryLabel = String(
@@ -475,14 +473,13 @@ export function LiveChart({
         drawHorizontalLine(tp1, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
         drawHorizontalLine(tp2, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
         drawHorizontalLine(tp3, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
-        drawHorizontalLine(tp4, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
         drawHorizontalLine(setup.stopLossPrice, "", "#be123c", true, 1, 6, boxLeft, boxWidth);
 
-        if (yTP4 != null) {
+        if (yTP3 != null) {
           const x0 = boxLeft + 12;
           const x1 = boxLeft + Math.max(30, boxWidth * 0.38);
           const y0 = yEntry;
-          const y1 = yTP4;
+          const y1 = yTP3;
           const len = Math.hypot(x1 - x0, y1 - y0);
           const angle = Math.atan2(y1 - y0, x1 - x0);
           const arrow = document.createElement("div");
@@ -510,7 +507,7 @@ export function LiveChart({
 
         const pair = setup.pair;
         const pip = pipSize(pair) || 0.0001;
-        const rewardPips = Math.abs(tp4 - setup.entryPrice) / pip;
+        const rewardPips = Math.abs(tp3 - setup.entryPrice) / pip;
         const riskPips = Math.abs(setup.stopLossPrice - setup.entryPrice) / pip;
 
         const addPill = (text: string, y: number, bg: string, color = "#ffffff") => {
@@ -535,8 +532,8 @@ export function LiveChart({
           const yMidSl = (yEntry + ySL) / 2;
           addPill(`${riskPips.toFixed(2)}`, yMidSl, "rgba(100,116,139,0.95)");
         }
-        if (yTP4 != null) {
-          const yMidReward = (yEntry + yTP4) / 2;
+        if (yTP3 != null) {
+          const yMidReward = (yEntry + yTP3) / 2;
           addPill(`${rewardPips.toFixed(2)}`, yMidReward, isLong ? "#0d9488" : "#dc2626");
           const rr = rewardPips / (riskPips || 1);
           addPill(`R:R 1:${rr.toFixed(2)}`, yEntry + (isLong ? 14 : -14), "#111827");
@@ -544,8 +541,7 @@ export function LiveChart({
 
         drawHorizontalLine(tp1, "TP1", "#0d9488", true, 1, 6);
         drawHorizontalLine(tp2, "TP2", "#0d9488", true, 1, 6);
-        drawHorizontalLine(tp3, "TP3", "#0d9488", true, 1, 6);
-        drawHorizontalLine(tp4, "TP4", "#0284c7", true, 1, 6);
+        drawHorizontalLine(tp3, "TP3", "#0284c7", true, 1, 6);
         drawHorizontalLine(setup.stopLossPrice, "SL", "#dc2626", true, 1, 6);
       }
 
@@ -967,7 +963,6 @@ export function LiveChart({
         }
       }
 
-      // Auto-analyze on new candle close while AI is ON — sends limit alert if a valid setup appears
       if (startedNewBar && autoAnalyzeOnCloseRef.current) {
         setTimeout(() => {
           runAnalyze(true);
@@ -1397,16 +1392,13 @@ export function LiveChart({
                 { label: "Entry", value: signal.entryPrice, tone: "text-foreground" },
                 { label: "Stop loss", value: signal.stopLossPrice, tone: "text-rose-600 dark:text-rose-400" },
                 ...(signal.takeProfit1Price != null
-                  ? [{ label: "TP1 · 1:3", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP1 · 1.272 ext", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit2Price != null
-                  ? [{ label: "TP2 · 1:4.5", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP2 · 1.618 ext", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit3Price != null
-                  ? [{ label: "TP3 · 1:6", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }]
-                  : []),
-                ...(signal.takeProfit4Price != null
-                  ? [{ label: "TP4 · 1:8", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" }]
+                  ? [{ label: "TP3 · 2.0 ext", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 { label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" },
               ];
@@ -1436,9 +1428,7 @@ export function LiveChart({
                     {rows.map((item) => (
                       <div
                         key={item.label}
-                        className={`rounded-lg border bg-background px-3 py-2 ${
-                          item.label.startsWith("TP4") ? "border-sky-500/40" : "border-border"
-                        }`}
+                        className="rounded-lg border bg-background px-3 py-2 border-border"
                       >
                         <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                           {item.label}
