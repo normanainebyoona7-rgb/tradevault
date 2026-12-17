@@ -1,119 +1,49 @@
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
-import {
-  detectMarketStructure,
-  detectSwingPoints,
-} from "@/lib/market-structure";
+import type { VerifiedPrice } from "@/lib/analysis";
+import { pipSize, priceDecimals } from "@/lib/pairs";
+import { detectMarketStructure, detectSwingPoints } from "@/lib/market-structure";
+import type { SupplyDemandZone } from "@/lib/zone-strategy";
+import type { OrderFlowSummary } from "@/lib/order-flow";
 
 // ============================================================================
-// TRADEVAULT APA ANALYSIS ENGINE
-//
-// Historical and educational APA assessment.
-// Horizontal levels remain the primary analytical reference.
-//
-// Includes:
-// - Multi-timeframe market structure
-// - Confirmed horizontal levels
-// - Liquidity sweep observations
-// - Break of structure observations
-// - Retest observations
-// - Fibonacci historical study
-// - APA phase classification
-// - Evidence-based directional assessment
-// - Structured setup assessment for frontend consumption
-//
-// No order generation or execution.
+// APA-ONLY ENGINE
+// Horizontal swing levels + market structure + liquidity sweeps + BOS/retest.
+// All entries are simulated limit-order proposals. No market orders.
 // ============================================================================
 
-export type AnalysisTimeframe =
-  | "1m"
-  | "5m"
-  | "15m"
-  | "30m"
-  | "1H"
-  | "4H"
-  | "1D";
-
-export type MarketRegime =
-  | "uptrend"
-  | "downtrend"
-  | "consolidation";
-
-export type StructureTrend =
-  | "bullish"
-  | "bearish"
-  | "neutral";
-
-export type ApaPatternType =
-  | "ACCUMULATION"
-  | "MANIPULATION"
-  | "DISTRIBUTION"
-  | "UNCONFIRMED";
-
+export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
 export type SignalLabel = "BUY LIMIT" | "SELL LIMIT";
 export type OrderType = "limit";
-export type SniperMode = "standard" | "strict";
+export type SniperMode = "scoring" | "strict";
 
-export interface HorizontalLevel {
-  price: number;
-  kind: "high" | "low";
-  index: number;
-  time: number;
-  touches: number;
-  confirmed: boolean;
-  strength: "weak" | "moderate" | "strong";
+export type ApaPatternType = "OBR" | "OBC" | "BBR" | "BBC1" | "BBC2";
+export type InvalidationXType = "type1-standard" | "type2-extended";
+export type NewInvalidationType = "type1-minor" | "type2-major" | "type3-complete";
+export type StructureRetestType = "main" | "major";
+export type MarketRegime = "uptrend" | "downtrend" | "consolidation";
+
+export interface FibonacciData {
+  swingStart: number;
+  swingEnd: number;
+  range: number;
+  direction: SignalDirection;
+  ret_0_5: number;
+  ret_0_618: number;
+  ext_1_272: number;
+  ext_1_618: number;
+  ext_2_0: number;
+  tp1: number;
+  tp2: number;
+  tp3: number;
 }
-
-export interface ApaEvent {
-  type:
-    | "LIQUIDITY_SWEEP_HIGH"
-    | "LIQUIDITY_SWEEP_LOW"
-    | "BULLISH_BOS"
-    | "BEARISH_BOS"
-    | "RETEST"
-    | "ACCUMULATION"
-    | "MANIPULATION"
-    | "DISTRIBUTION";
-
-  index: number;
-  time: number;
-  price: number;
-  description: string;
-}
-
-export interface FibonacciStudyLevel {
-  ratio: number;
-  label: string;
-  price: number;
-}
-
-export interface FibonacciStudy {
-  anchorA: number;
-  anchorB: number;
-  anchorC: number;
-  direction: "bullish" | "bearish";
-  levels: FibonacciStudyLevel[];
-}
-
-export interface UsdStrength {
-  score: number;
-  bias: "usd-strong" | "usd-weak" | "mixed";
-  details: {
-    pair: string;
-    d1: string;
-    h4: string;
-    vote: number;
-  }[];
-}
-
-// Compatibility types retained for existing project modules.
-// They do not represent generated or executable orders.
 
 export interface TradingSignal {
   pair: string;
-  timeframe?: AnalysisTimeframe;
+  timeframe: AnalysisTimeframe;
+  timestamp: number;
   direction: SignalDirection;
   orderType: OrderType;
   signalLabel: SignalLabel;
@@ -122,31 +52,52 @@ export interface TradingSignal {
   takeProfit1: number;
   takeProfit2: number;
   takeProfit3: number;
-  riskPips?: number;
-  rewardPips?: number;
-  riskReward?: string[];
-
-  confidence: "LOW" | "MEDIUM" | "HIGH";
+  riskPips: number;
+  rewardPips: [number, number, number];
+  riskReward: [string, string, string];
+  confidence: "HIGH" | "MEDIUM";
   score: number;
-
-  zone?: {
-    top: number;
-    bottom: number;
-    type: string;
-    formedAt?: number;
-    index?: number;
-  } | null;
-
-  fibonacci?: unknown;
-  institutional?: Record<string, unknown> | null;
   notes: string[];
+  zone: SupplyDemandZone | null;
+  fibonacci: FibonacciData;
+  institutional: any;
+}
+
+export interface UsdStrength {
+  score: number;
+  bias: "usd-strong" | "usd-weak" | "mixed";
+  details: { pair: string; d1: string; h4: string; vote: number }[];
+}
+
+export interface LockedSetup {
+  setupId: string;
+  pair: string;
+  direction: SignalDirection;
+  entry: number;
+  stopLoss: number;
+  takeProfit1: number;
+  takeProfit2: number;
+  takeProfit3: number;
+  zoneTop: number;
+  zoneBottom: number;
+  zoneType: "demand" | "supply";
+  createdAt: number;
+  originalNotes?: string[];
+  originalInstitutional?: any;
+  originalConfidence?: "HIGH" | "MEDIUM";
+  originalScore?: number;
 }
 
 export interface MTFContext {
   d1Structure?: any;
   h4Structure?: any;
   h1Structure?: any;
+  h1Zones?: SupplyDemandZone[];
   m15Structure?: any;
+  m15Zones?: SupplyDemandZone[];
+  fvgs?: any[];
+  orderBlocks?: any[];
+  liquiditySweeps?: any[];
   usdStrength?: UsdStrength;
 }
 
@@ -154,1221 +105,594 @@ export interface InstitutionalSignalInput {
   pair: string;
   timeframe: AnalysisTimeframe;
   candles: Candle[];
-  overlays?: Overlays;
+  overlays: Overlays;
   currentPrice: number;
   mtf?: MTFContext;
+  verifiedPrice?: VerifiedPrice;
   d1Candles?: Candle[];
   h4Candles?: Candle[];
   h1Candles?: Candle[];
   m15Candles?: Candle[];
-}
-
-export interface ApaSetupAssessment {
-  status:
-    | "CONFIRMED"
-    | "DEVELOPING"
-    | "WAITING_FOR_CONFIRMATION"
-    | "NO_CLEAR_SETUP"
-    | "INSUFFICIENT_DATA";
-
-  direction: StructureTrend;
-
-  pattern: ApaPatternType;
-
-  supportingLevels: HorizontalLevel[];
-
-  supportingEvents: ApaEvent[];
-
-  confirmation: {
-    liquiditySweep: boolean;
-    structureBreak: boolean;
-    retest: boolean;
-    timeframeAlignment: boolean;
-  };
-
-  explanation: string;
-
-  reasons: string[];
-}
-
-export interface ApaHistoricalAnalysis {
-  pair: string;
-  timeframe: AnalysisTimeframe;
-  timestamp: number;
-  currentPrice: number;
-
-  regime: MarketRegime;
-  bias: StructureTrend;
-
-  structure: {
-    d1: StructureTrend;
-    h4: StructureTrend;
-    h1: StructureTrend;
-    m15: StructureTrend;
-  };
-
-  horizontalLevels: HorizontalLevel[];
-  nearestSupport: HorizontalLevel | null;
-  nearestResistance: HorizontalLevel | null;
-
-  events: ApaEvent[];
-  pattern: ApaPatternType;
-
-  fibonacci: FibonacciStudy | null;
-
-  evidence: {
-    bullish: number;
-    bearish: number;
-    neutral: number;
-    total: number;
-  };
-
-  confidence: "LOW" | "MEDIUM" | "HIGH";
-
-  summary: string[];
-  observations: string[];
-
-  dataQuality: {
-    sufficientCandles: boolean;
-    confirmedSwings: number;
-    completeStructure: boolean;
-    validPrice: boolean;
-  };
+  m15Overlays?: Overlays;
+  m1Candles?: Candle[];
+  sniperMode?: SniperMode;
+  lockedSetup?: LockedSetup | null;
+  orderFlow?: OrderFlowSummary | null;
 }
 
 export interface InstitutionalSignalResult {
-  setupAssessment: ApaSetupAssessment;
-  analysis: ApaHistoricalAnalysis;
+  setup: TradingSignal | null;
   reason: string;
   notes: string[];
 }
 
-interface SweepResult {
-  index: number;
-  level: number;
-  extreme: number;
+interface HorizontalLevel {
+  price: number;
   kind: "high" | "low";
-}
-
-interface BreakResult {
   index: number;
-  level: number;
-  direction: "bullish" | "bearish";
+  time: number;
+  touches: number;
 }
 
-interface EvidenceResult {
-  bullish: number;
-  bearish: number;
-  neutral: number;
+interface ApaAnalysis {
+  direction: SignalDirection;
+  pattern: ApaPatternType;
+  strict: boolean;
+  sweptLevel: number | null;
+  breakLevel: number | null;
+  entryLevel: number;
+  levelType: "high" | "low";
+  retest: boolean;
+  reason: string;
 }
 
-// ============================================================================
-// GENERAL HELPERS
-// ============================================================================
-
-function finite(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
+function roundTo(pair: string, value: number): number {
+  return Number(value.toFixed(priceDecimals(pair)));
 }
 
-function roundPrice(value: number): number {
-  return Number(value.toFixed(8));
+function safePipSize(pair: string): number {
+  const size = pipSize(pair);
+  return Number.isFinite(size) && size > 0 ? size : 0.0001;
 }
 
-function validCandle(candle: Candle): boolean {
-  return (
-    finite(candle.open) &&
-    finite(candle.high) &&
-    finite(candle.low) &&
-    finite(candle.close) &&
-    candle.high >= candle.low &&
-    candle.high >= Math.max(candle.open, candle.close) &&
-    candle.low <= Math.min(candle.open, candle.close)
+function calcATR(candles: Candle[], period = 14): number {
+  if (candles.length < period + 1) return 0;
+
+  const sample = candles.slice(-(period + 1));
+  let total = 0;
+
+  for (let i = 1; i < sample.length; i++) {
+    const candle = sample[i];
+    const previous = sample[i - 1];
+
+    total += Math.max(
+      candle.high - candle.low,
+      Math.abs(candle.high - previous.close),
+      Math.abs(candle.low - previous.close),
+    );
+  }
+
+  return total / period;
+}
+
+function getHorizontalLevels(candles: Candle[]): HorizontalLevel[] {
+  if (candles.length < 10) return [];
+
+  const swings = detectSwingPoints(candles, 2) as HorizontalLevel[];
+  const valid = swings.filter(
+    (s) =>
+      Number.isFinite(s.price) &&
+      Number.isFinite(s.index) &&
+      (s.kind === "high" || s.kind === "low"),
   );
-}
 
-function normalizeTrend(value: unknown): StructureTrend {
-  const trend = String(value ?? "neutral").toLowerCase();
-
-  if (
-    trend === "bullish" ||
-    trend === "uptrend" ||
-    trend === "up"
-  ) {
-    return "bullish";
-  }
-
-  if (
-    trend === "bearish" ||
-    trend === "downtrend" ||
-    trend === "down"
-  ) {
-    return "bearish";
-  }
-
-  return "neutral";
-}
-
-function getStructureTrend(
-  candles: Candle[],
-  supplied?: any,
-): StructureTrend {
-  if (supplied?.trend) {
-    return normalizeTrend(supplied.trend);
-  }
-
-  if (!candles || candles.length < 20) {
-    return "neutral";
-  }
-
-  try {
-    return normalizeTrend(detectMarketStructure(candles).trend);
-  } catch {
-    return "neutral";
-  }
-}
-
-function detectRegime(trend: StructureTrend): MarketRegime {
-  if (trend === "bullish") return "uptrend";
-  if (trend === "bearish") return "downtrend";
-  return "consolidation";
-}
-
-// ============================================================================
-// HORIZONTAL LEVELS
-// ============================================================================
-
-export function getHorizontalLevels(
-  candles: Candle[],
-): HorizontalLevel[] {
-  if (!candles || candles.length < 10) {
-    return [];
-  }
-
-  const swings = detectSwingPoints(candles, 2);
   const levels: HorizontalLevel[] = [];
 
-  for (const swing of swings) {
-    if (!finite(swing.price) || !finite(swing.index)) {
-      continue;
-    }
-
+  for (const swing of valid) {
     const tolerance = Math.max(
-      Math.abs(swing.price) * 0.0001,
+      Math.abs(swing.price) * 0.00005,
       1e-9,
     );
 
-    const touches = candles.filter((candle) => {
-      return (
-        Math.abs(candle.high - swing.price) <= tolerance ||
-        Math.abs(candle.low - swing.price) <= tolerance
-      );
-    }).length;
-
-    const confirmed = swing.index + 2 < candles.length;
+    const touches = candles.filter(
+      (c) =>
+        Math.abs(c.high - swing.price) <= tolerance ||
+        Math.abs(c.low - swing.price) <= tolerance,
+    ).length;
 
     levels.push({
-      price: roundPrice(swing.price),
+      price: swing.price,
       kind: swing.kind,
       index: swing.index,
       time: swing.time ?? candles[swing.index]?.time ?? 0,
       touches,
-      confirmed,
-      strength:
-        touches >= 4
-          ? "strong"
-          : touches >= 2
-            ? "moderate"
-            : "weak",
     });
   }
 
   return levels.sort((a, b) => b.index - a.index);
 }
 
-function findNearestSupport(
-  levels: HorizontalLevel[],
-  price: number,
-): HorizontalLevel | null {
-  return (
-    levels
-      .filter(
-        (level) =>
-          level.kind === "low" &&
-          level.price <= price &&
-          level.confirmed,
-      )
-      .sort((a, b) => b.price - a.price)[0] ?? null
-  );
+function getStructureTrend(candles: Candle[], supplied?: any): string {
+  if (supplied?.trend) return String(supplied.trend);
+  if (candles.length < 20) return "neutral";
+
+  try {
+    return String(detectMarketStructure(candles).trend ?? "neutral");
+  } catch {
+    return "neutral";
+  }
 }
 
-function findNearestResistance(
-  levels: HorizontalLevel[],
-  price: number,
-): HorizontalLevel | null {
-  return (
-    levels
-      .filter(
-        (level) =>
-          level.kind === "high" &&
-          level.price >= price &&
-          level.confirmed,
-      )
-      .sort((a, b) => a.price - b.price)[0] ?? null
-  );
+function detectRegime(candles: Candle[]): MarketRegime {
+  if (candles.length < 30) return "consolidation";
+
+  const trend = getStructureTrend(candles);
+
+  if (trend === "bullish") return "uptrend";
+  if (trend === "bearish") return "downtrend";
+
+  return "consolidation";
 }
 
-// ============================================================================
-// HISTORICAL LIQUIDITY SWEEPS
-// ============================================================================
-
-function findHistoricalSweeps(
+function findRecentSweep(
   candles: Candle[],
   levels: HorizontalLevel[],
-): SweepResult[] {
-  const results: SweepResult[] = [];
-  const start = Math.max(2, candles.length - 100);
+  direction: SignalDirection,
+): { index: number; level: number; extreme: number } | null {
+  const start = Math.max(2, candles.length - 30);
 
-  for (let i = start; i < candles.length; i++) {
+  for (let i = candles.length - 2; i >= start; i--) {
     const candle = candles[i];
 
-    for (const level of levels) {
-      if (!level.confirmed || level.index >= i) {
-        continue;
-      }
+    const candidates = levels.filter(
+      (level) =>
+        level.index < i &&
+        (direction === "long" ? level.kind === "low" : level.kind === "high"),
+    );
 
-      if (
-        level.kind === "high" &&
-        candle.high > level.price &&
-        candle.close < level.price
-      ) {
-        results.push({
+    for (const level of candidates) {
+      if (direction === "long") {
+        if (candle.low < level.price && candle.close > level.price) {
+          return {
+            index: i,
+            level: level.price,
+            extreme: candle.low,
+          };
+        }
+      } else if (candle.high > level.price && candle.close < level.price) {
+        return {
           index: i,
           level: level.price,
           extreme: candle.high,
-          kind: "high",
-        });
-      }
-
-      if (
-        level.kind === "low" &&
-        candle.low < level.price &&
-        candle.close > level.price
-      ) {
-        results.push({
-          index: i,
-          level: level.price,
-          extreme: candle.low,
-          kind: "low",
-        });
+        };
       }
     }
   }
 
-  return results;
+  return null;
 }
 
-// ============================================================================
-// HISTORICAL STRUCTURE BREAKS
-// ============================================================================
-
-function findHistoricalBreaks(
+function findBreakAfterSweep(
   candles: Candle[],
-  levels: HorizontalLevel[],
-): BreakResult[] {
-  const results: BreakResult[] = [];
+  sweepIndex: number,
+  direction: SignalDirection,
+): { index: number; level: number } | null {
+  const before = candles.slice(Math.max(0, sweepIndex - 10), sweepIndex + 1);
+  if (before.length < 2) return null;
 
-  for (let i = 2; i < candles.length; i++) {
+  const level = direction === "long"
+    ? Math.max(...before.map((c) => c.high))
+    : Math.min(...before.map((c) => c.low));
+
+  for (let i = sweepIndex + 1; i < candles.length; i++) {
+    const candle = candles[i];
+    const body = Math.abs(candle.close - candle.open);
+
+    if (direction === "long") {
+      if (candle.close > level && candle.close > candle.open && body > 0) {
+        return { index: i, level };
+      }
+    } else if (candle.close < level && candle.close < candle.open && body > 0) {
+      return { index: i, level };
+    }
+  }
+
+  return null;
+}
+
+function findRetest(
+  candles: Candle[],
+  startIndex: number,
+  level: number,
+  direction: SignalDirection,
+  tolerance: number,
+): number {
+  for (let i = startIndex + 1; i < candles.length; i++) {
     const candle = candles[i];
 
-    const earlierHighs = levels.filter(
-      (level) =>
-        level.kind === "high" &&
-        level.confirmed &&
-        level.index < i,
-    );
-
-    const earlierLows = levels.filter(
-      (level) =>
-        level.kind === "low" &&
-        level.confirmed &&
-        level.index < i,
-    );
-
-    const latestHigh = earlierHighs[0];
-    const latestLow = earlierLows[0];
-
-    if (
-      latestHigh &&
-      candle.close > latestHigh.price &&
-      candle.close > candle.open
-    ) {
-      results.push({
-        index: i,
-        level: latestHigh.price,
-        direction: "bullish",
-      });
-    }
-
-    if (
-      latestLow &&
-      candle.close < latestLow.price &&
-      candle.close < candle.open
-    ) {
-      results.push({
-        index: i,
-        level: latestLow.price,
-        direction: "bearish",
-      });
-    }
+    if (direction === "long") {
+      if (
+        candle.low <= level + tolerance &&
+        candle.close >= level
+      ) return i;
+    } else if (
+      candle.high >= level - tolerance &&
+      candle.close <= level
+    ) return i;
   }
 
-  return results;
+  return -1;
 }
 
-// ============================================================================
-// RETEST OBSERVATIONS
-// ============================================================================
+function selectEntryLevel(
+  levels: HorizontalLevel[],
+  direction: SignalDirection,
+  currentPrice: number,
+  fallback: number,
+): HorizontalLevel {
+  const candidates = levels.filter((level) =>
+    direction === "long"
+      ? level.kind === "low" && level.price < currentPrice
+      : level.kind === "high" && level.price > currentPrice,
+  );
 
-function findRetests(
-  candles: Candle[],
-  breaks: BreakResult[],
+  candidates.sort((a, b) =>
+    Math.abs(a.price - currentPrice) - Math.abs(b.price - currentPrice),
+  );
+
+  if (candidates.length > 0) return candidates[0];
+
+  return {
+    price: fallback,
+    kind: direction === "long" ? "low" : "high",
+    index: 0,
+    time: 0,
+    touches: 0,
+  };
+}
+
+function getOpposingTargets(
+  levels: HorizontalLevel[],
+  direction: SignalDirection,
+  entry: number,
+  risk: number,
 ): number[] {
-  const results: number[] = [];
+  const targets = levels
+    .filter((level) =>
+      direction === "long"
+        ? level.kind === "high" && level.price > entry
+        : level.kind === "low" && level.price < entry,
+    )
+    .map((level) => level.price)
+    .filter((price) => Math.abs(price - entry) >= risk)
+    .sort((a, b) =>
+      direction === "long" ? a - b : b - a,
+    );
 
-  for (const item of breaks) {
-    for (let i = item.index + 1; i < candles.length; i++) {
-      const candle = candles[i];
-
-      const range = Math.max(candle.high - candle.low, 1e-9);
-      const tolerance = range * 0.15;
-
-      if (
-        item.direction === "bullish" &&
-        candle.low <= item.level + tolerance &&
-        candle.close >= item.level
-      ) {
-        results.push(i);
-        break;
-      }
-
-      if (
-        item.direction === "bearish" &&
-        candle.high >= item.level - tolerance &&
-        candle.close <= item.level
-      ) {
-        results.push(i);
-        break;
-      }
-    }
-  }
-
-  return [...new Set(results)];
+  return Array.from(new Set(targets.map((v) => Number(v.toFixed(8)))));
 }
 
-// ============================================================================
-// FIBONACCI HISTORICAL STUDY
-// ============================================================================
-
-export function calculateHistoricalFibonacci(
-  anchors: {
-    A: number;
-    B: number;
-    C: number;
-  },
-): FibonacciStudy | null {
-  const { A, B, C } = anchors;
-
-  if (
-    !finite(A) ||
-    !finite(B) ||
-    !finite(C) ||
-    A <= 0 ||
-    B <= 0 ||
-    C <= 0 ||
-    A === B
-  ) {
-    return null;
-  }
-
-  const range = B - A;
-  const direction = range > 0 ? "bullish" : "bearish";
-
-  const levels: FibonacciStudyLevel[] = [
-    {
-      ratio: 0,
-      label: "0.0 Reference",
-      price: roundPrice(C),
-    },
-    {
-      ratio: 0.382,
-      label: "0.382 Extension",
-      price: roundPrice(C + range * 0.382),
-    },
-    {
-      ratio: 0.5,
-      label: "0.5 Extension",
-      price: roundPrice(C + range * 0.5),
-    },
-    {
-      ratio: 0.618,
-      label: "0.618 Extension",
-      price: roundPrice(C + range * 0.618),
-    },
-    {
-      ratio: 1,
-      label: "1.0 Extension",
-      price: roundPrice(C + range),
-    },
-    {
-      ratio: 1.618,
-      label: "1.618 Extension",
-      price: roundPrice(C + range * 1.618),
-    },
-    {
-      ratio: 2,
-      label: "2.0 Extension",
-      price: roundPrice(C + range * 2),
-    },
-  ];
+function makeZone(
+  direction: SignalDirection,
+  top: number,
+  bottom: number,
+  index: number,
+  time: number,
+  currentPrice: number,
+  invalidation: number,
+): SupplyDemandZone {
+  const high = Math.max(top, bottom);
+  const low = Math.min(top, bottom);
 
   return {
-    anchorA: roundPrice(A),
-    anchorB: roundPrice(B),
-    anchorC: roundPrice(C),
-    direction,
-    levels,
-  };
+    type: direction === "long" ? "demand" : "supply",
+    top: high,
+    bottom: low,
+    index,
+    formedAt: time * 1000,
+    swingHigh: direction === "long" ? invalidation : high,
+    swingLow: direction === "long" ? low : invalidation,
+    distanceToPrice: Math.abs(currentPrice - (high + low) / 2),
+    atZone: currentPrice >= low && currentPrice <= high,
+  } as unknown as SupplyDemandZone;
 }
-
-function buildFibonacciStudy(
-  candles: Candle[],
-): FibonacciStudy | null {
-  if (candles.length < 20) return null;
-
-  try {
-    const swings = detectSwingPoints(candles, 2);
-
-    if (swings.length < 3) return null;
-
-    const ordered = [...swings].sort(
-      (a, b) => a.index - b.index,
-    );
-
-    const last = ordered[ordered.length - 1];
-    const previous = ordered[ordered.length - 2];
-    const first = ordered[ordered.length - 3];
-
-    if (
-      !finite(first.price) ||
-      !finite(previous.price) ||
-      !finite(last.price)
-    ) {
-      return null;
-    }
-
-    return calculateHistoricalFibonacci({
-      A: first.price,
-      B: previous.price,
-      C: last.price,
-    });
-  } catch {
-    return null;
-  }
-}
-
-// ============================================================================
-// APA CLASSIFICATION
-// ============================================================================
-
-function classifyApaPattern(
-  sweeps: SweepResult[],
-  breaks: BreakResult[],
-  retests: number[],
-): ApaPatternType {
-  const latestSweep = sweeps[sweeps.length - 1];
-  const latestBreak = breaks[breaks.length - 1];
-
-  if (!latestSweep) {
-    return "UNCONFIRMED";
-  }
-
-  if (!latestBreak || latestBreak.index < latestSweep.index) {
-    return "MANIPULATION";
-  }
-
-  const hasRetest = retests.some(
-    (index) => index > latestBreak.index,
-  );
-
-  if (!hasRetest) {
-    return "UNCONFIRMED";
-  }
-
-  if (
-    latestSweep.kind === "low" &&
-    latestBreak.direction === "bullish"
-  ) {
-    return "ACCUMULATION";
-  }
-
-  if (
-    latestSweep.kind === "high" &&
-    latestBreak.direction === "bearish"
-  ) {
-    return "DISTRIBUTION";
-  }
-
-  return "UNCONFIRMED";
-}
-
-// ============================================================================
-// EVIDENCE ASSESSMENT
-// ============================================================================
-
-function calculateEvidence(
-  structure: {
-    d1: StructureTrend;
-    h4: StructureTrend;
-    h1: StructureTrend;
-    m15: StructureTrend;
-  },
-  breaks: BreakResult[],
-  sweeps: SweepResult[],
-  retests: number[],
-): EvidenceResult {
-  const result: EvidenceResult = {
-    bullish: 0,
-    bearish: 0,
-    neutral: 0,
-  };
-
-  for (const trend of Object.values(structure)) {
-    if (trend === "bullish") result.bullish += 1;
-    else if (trend === "bearish") result.bearish += 1;
-    else result.neutral += 1;
-  }
-
-  for (const item of breaks.slice(-10)) {
-    if (item.direction === "bullish") {
-      result.bullish += 2;
-    } else {
-      result.bearish += 2;
-    }
-  }
-
-  for (const item of sweeps.slice(-10)) {
-    if (item.kind === "low") {
-      result.bullish += 1;
-    } else {
-      result.bearish += 1;
-    }
-  }
-
-  result.bullish += retests.length * 0.5;
-  result.bearish += retests.length * 0.5;
-
-  return result;
-}
-
-function calculateBias(
-  evidence: EvidenceResult,
-): StructureTrend {
-  const difference = evidence.bullish - evidence.bearish;
-
-  if (difference >= 2) return "bullish";
-  if (difference <= -2) return "bearish";
-
-  return "neutral";
-}
-
-function calculateConfidence(
-  evidence: EvidenceResult,
-  confirmedSwings: number,
-): "LOW" | "MEDIUM" | "HIGH" {
-  const total =
-    evidence.bullish +
-    evidence.bearish +
-    evidence.neutral;
-
-  if (total < 8 || confirmedSwings < 3) {
-    return "LOW";
-  }
-
-  const directional =
-    Math.abs(evidence.bullish - evidence.bearish);
-
-  if (directional >= 8 && confirmedSwings >= 6) {
-    return "HIGH";
-  }
-
-  if (directional >= 3 && confirmedSwings >= 4) {
-    return "MEDIUM";
-  }
-
-  return "LOW";
-}
-
-// ============================================================================
-// STRUCTURED APA SETUP ASSESSMENT
-// ============================================================================
-
-function buildSetupAssessment(args: {
-  enoughData: boolean;
-  bias: StructureTrend;
-  pattern: ApaPatternType;
-  structure: {
-    d1: StructureTrend;
-    h4: StructureTrend;
-    h1: StructureTrend;
-    m15: StructureTrend;
-  };
-  levels: HorizontalLevel[];
-  support: HorizontalLevel | null;
-  resistance: HorizontalLevel | null;
-  sweeps: SweepResult[];
-  breaks: BreakResult[];
-  retests: number[];
-  events: ApaEvent[];
-}): ApaSetupAssessment {
-  const {
-    enoughData,
-    bias,
-    pattern,
-    structure,
-    levels,
-    support,
-    resistance,
-    sweeps,
-    breaks,
-    retests,
-    events,
-  } = args;
-
-  const reasons: string[] = [];
-
-  const latestSweep = sweeps[sweeps.length - 1];
-  const latestBreak = breaks[breaks.length - 1];
-
-  const bullishSweep = latestSweep?.kind === "low";
-  const bearishSweep = latestSweep?.kind === "high";
-
-  const bullishBreak = latestBreak?.direction === "bullish";
-  const bearishBreak = latestBreak?.direction === "bearish";
-
-  const latestRetest =
-    retests.length > 0
-      ? retests[retests.length - 1]
-      : null;
-
-  const retestAfterBreak =
-    latestRetest !== null &&
-    latestBreak !== undefined &&
-    latestRetest > latestBreak.index;
-
-  const bullishAlignment =
-    structure.h4 === "bullish" &&
-    structure.h1 === "bullish";
-
-  const bearishAlignment =
-    structure.h4 === "bearish" &&
-    structure.h1 === "bearish";
-
-  const timeframeAlignment =
-    bullishAlignment || bearishAlignment;
-
-  const confirmation = {
-    liquiditySweep: Boolean(latestSweep),
-    structureBreak: Boolean(latestBreak),
-    retest: retestAfterBreak,
-    timeframeAlignment,
-  };
-
-  if (!enoughData) {
-    return {
-      status: "INSUFFICIENT_DATA",
-      direction: "neutral",
-      pattern: "UNCONFIRMED",
-      supportingLevels: [],
-      supportingEvents: [],
-      confirmation,
-      explanation:
-        "There are not enough valid candles to assess the APA structure reliably.",
-      reasons: [
-        "At least 30 valid candles are required for the full analysis.",
-      ],
-    };
-  }
-
-  if (support) {
-    reasons.push(
-      `A confirmed historical support level exists at ${support.price}.`,
-    );
-  }
-
-  if (resistance) {
-    reasons.push(
-      `A confirmed historical resistance level exists at ${resistance.price}.`,
-    );
-  }
-
-  if (latestSweep) {
-    reasons.push(
-      `The latest detected historical liquidity sweep is on the ${latestSweep.kind} side.`,
-    );
-  }
-
-  if (latestBreak) {
-    reasons.push(
-      `The latest detected historical structure break is ${latestBreak.direction}.`,
-    );
-  }
-
-  if (retestAfterBreak) {
-    reasons.push(
-      "A historical retest was detected after the latest structure break.",
-    );
-  }
-
-  if (bullishAlignment) {
-    reasons.push(
-      "H4 and H1 structures are both bullish.",
-    );
-  } else if (bearishAlignment) {
-    reasons.push(
-      "H4 and H1 structures are both bearish.",
-    );
-  } else {
-    reasons.push(
-      "H4 and H1 structures are not aligned.",
-    );
-  }
-
-  let status: ApaSetupAssessment["status"] =
-    "NO_CLEAR_SETUP";
-
-  let direction: StructureTrend = bias;
-
-  if (bias === "neutral") {
-    status = "NO_CLEAR_SETUP";
-    direction = "neutral";
-  } else {
-    const directionalSweep =
-      bias === "bullish" ? bullishSweep : bearishSweep;
-
-    const directionalBreak =
-      bias === "bullish" ? bullishBreak : bearishBreak;
-
-    const directionalAlignment =
-      bias === "bullish"
-        ? bullishAlignment
-        : bearishAlignment;
-
-    if (
-      directionalSweep &&
-      directionalBreak &&
-      retestAfterBreak &&
-      directionalAlignment
-    ) {
-      status = "CONFIRMED";
-    } else if (
-      directionalSweep &&
-      directionalBreak
-    ) {
-      status = "DEVELOPING";
-    } else if (
-      directionalSweep ||
-      directionalBreak
-    ) {
-      status = "WAITING_FOR_CONFIRMATION";
-    } else {
-      status = "NO_CLEAR_SETUP";
-    }
-  }
-
-  if (pattern === "UNCONFIRMED") {
-    reasons.push(
-      "The APA phase has not reached a confirmed classification.",
-    );
-  } else {
-    reasons.push(
-      `The detected APA phase is ${pattern}.`,
-    );
-  }
-
-  const supportingLevels = levels
-    .filter((level) => level.confirmed)
-    .slice(0, 8);
-
-  const supportingEvents = events.slice(-10);
-
-  const explanations: Record<
-    ApaSetupAssessment["status"],
-    string
-  > = {
-    CONFIRMED:
-      "The historical APA evidence shows a directional sweep, structure break, subsequent retest and aligned higher-timeframe structure.",
-    DEVELOPING:
-      "Historical APA evidence shows a directional liquidity sweep and structure break, but additional confirmation remains absent.",
-    WAITING_FOR_CONFIRMATION:
-      "Some APA conditions have appeared, but the available historical evidence does not yet establish a complete sequence.",
-    NO_CLEAR_SETUP:
-      "The available evidence does not establish a sufficiently clear directional APA structure.",
-    INSUFFICIENT_DATA:
-      "Insufficient candle data is available for a reliable APA assessment.",
-  };
-
-  return {
-    status,
-    direction,
-    pattern,
-    supportingLevels,
-    supportingEvents,
-    confirmation,
-    explanation: explanations[status],
-    reasons,
-  };
-}
-
-// ============================================================================
-// OBSERVATIONS
-// ============================================================================
-
-function buildObservations(
-  bias: StructureTrend,
-  pattern: ApaPatternType,
-  support: HorizontalLevel | null,
-  resistance: HorizontalLevel | null,
-  fibonacci: FibonacciStudy | null,
-  events: ApaEvent[],
-  confidence: "LOW" | "MEDIUM" | "HIGH",
-): string[] {
-  const observations: string[] = [];
-
-  observations.push(
-    `Directional market bias: ${bias.toUpperCase()}.`,
-  );
-
-  observations.push(
-    `APA classification: ${pattern}.`,
-  );
-
-  if (support) {
-    observations.push(
-      `Nearest historical support: ${support.price}. Strength: ${support.strength}.`,
-    );
-  } else {
-    observations.push(
-      "No confirmed horizontal support below the current price was identified.",
-    );
-  }
-
-  if (resistance) {
-    observations.push(
-      `Nearest historical resistance: ${resistance.price}. Strength: ${resistance.strength}.`,
-    );
-  } else {
-    observations.push(
-      "No confirmed horizontal resistance above the current price was identified.",
-    );
-  }
-
-  if (fibonacci) {
-    observations.push(
-      `Historical Fibonacci study direction: ${fibonacci.direction}.`,
-    );
-  } else {
-    observations.push(
-      "Insufficient confirmed swing anchors for a Fibonacci study.",
-    );
-  }
-
-  const bullishBreaks = events.filter(
-    (event) => event.type === "BULLISH_BOS",
-  ).length;
-
-  const bearishBreaks = events.filter(
-    (event) => event.type === "BEARISH_BOS",
-  ).length;
-
-  observations.push(
-    `Historical bullish structure breaks: ${bullishBreaks}.`,
-  );
-
-  observations.push(
-    `Historical bearish structure breaks: ${bearishBreaks}.`,
-  );
-
-  observations.push(
-    `Historical events identified: ${events.length}.`,
-  );
-
-  observations.push(
-    `Evidence confidence: ${confidence}.`,
-  );
-
-  observations.push(
-    "This report describes historical chart evidence, not a guaranteed future market direction.",
-  );
-
-  return observations;
-}
-
-// ============================================================================
-// MAIN APA ANALYSIS ENGINE
-// ============================================================================
 
 export function buildInstitutionalSignal(
   input: InstitutionalSignalInput,
 ): InstitutionalSignalResult {
-  const {
-    candles,
+  const { candles, currentPrice, pair, mtf } = input;
+
+  if (
+    !candles ||
+    candles.length < 20 ||
+    !Number.isFinite(currentPrice) ||
+    currentPrice <= 0
+  ) {
+    return {
+      setup: null,
+      reason: "Insufficient valid candle or price data.",
+      notes: [],
+    };
+  }
+
+  const m15Candles =
+    input.m15Candles && input.m15Candles.length >= 20
+      ? input.m15Candles
+      : candles;
+
+  const lastCandle = candles[candles.length - 1];
+  const atr = calcATR(candles) || Math.max(lastCandle.high - lastCandle.low, safePipSize(pair));
+  const atrM15 = calcATR(m15Candles) || atr;
+  const pip = safePipSize(pair);
+
+  const levels = getHorizontalLevels(m15Candles);
+  const recent = m15Candles.slice(-40);
+
+  const recentHigh = Math.max(...recent.map((c) => c.high));
+  const recentLow = Math.min(...recent.map((c) => c.low));
+
+  const m15Trend = getStructureTrend(m15Candles, mtf?.m15Structure);
+  const h1Trend = getStructureTrend(input.h1Candles ?? [], mtf?.h1Structure);
+  const h4Trend = getStructureTrend(input.h4Candles ?? [], mtf?.h4Structure);
+  const d1Trend = getStructureTrend(input.d1Candles ?? [], mtf?.d1Structure);
+
+  // APA directional assessment: structure first, then the latest candle.
+  let direction: SignalDirection;
+
+  if (m15Trend === "bullish" && h1Trend !== "bearish") {
+    direction = "long";
+  } else if (m15Trend === "bearish" && h1Trend !== "bullish") {
+    direction = "short";
+  } else if (h1Trend === "bullish" && h4Trend !== "bearish") {
+    direction = "long";
+  } else if (h1Trend === "bearish" && h4Trend !== "bullish") {
+    direction = "short";
+  } else {
+    direction = lastCandle.close >= lastCandle.open ? "long" : "short";
+  }
+
+  const sweep = findRecentSweep(m15Candles, levels, direction);
+  const breakData = sweep
+    ? findBreakAfterSweep(m15Candles, sweep.index, direction)
+    : null;
+
+  const entryLevel = selectEntryLevel(
+    levels,
+    direction,
     currentPrice,
-    pair,
-    timeframe,
-    mtf,
-  } = input;
-
-  const validCandles = (candles ?? []).filter(validCandle);
-
-  const priceIsValid =
-    finite(currentPrice) && currentPrice > 0;
-
-  const effectivePrice = priceIsValid
-    ? currentPrice
-    : validCandles[validCandles.length - 1]?.close ?? 0;
-
-  const enoughData = validCandles.length >= 30;
-
-  const studyCandles =
-    input.m15Candles && input.m15Candles.length >= 10
-      ? input.m15Candles.filter(validCandle)
-      : validCandles;
-
-  const studyHasEnoughData = studyCandles.length >= 30;
-
-  const levels = studyHasEnoughData
-    ? getHorizontalLevels(studyCandles)
-    : [];
-
-  const sweeps = studyHasEnoughData
-    ? findHistoricalSweeps(studyCandles, levels)
-    : [];
-
-  const breaks = studyHasEnoughData
-    ? findHistoricalBreaks(studyCandles, levels)
-    : [];
-
-  const retests = studyHasEnoughData
-    ? findRetests(studyCandles, breaks)
-    : [];
-
-  const d1 = getStructureTrend(
-    input.d1Candles ?? [],
-    mtf?.d1Structure,
+    direction === "long" ? recentLow : recentHigh,
   );
 
-  const h4 = getStructureTrend(
-    input.h4Candles ?? [],
-    mtf?.h4Structure,
-  );
+  const tolerance = Math.max(atrM15 * 0.15, pip * 2);
 
-  const h1 = getStructureTrend(
-    input.h1Candles ?? [],
-    mtf?.h1Structure,
-  );
+  const retestIndex = breakData
+    ? findRetest(
+        m15Candles,
+        breakData.index,
+        breakData.level,
+        direction,
+        tolerance,
+      )
+    : -1;
 
-  const m15 = getStructureTrend(
-    studyCandles,
-    mtf?.m15Structure,
-  );
+  const strict = Boolean(sweep && breakData && retestIndex >= 0);
 
-  const events: ApaEvent[] = [];
+  const pattern: ApaPatternType = strict
+    ? direction === "long" ? "OBR" : "OBC"
+    : direction === "long" ? "BBR" : "BBC1";
 
-  for (const sweep of sweeps) {
-    events.push({
-      type:
-        sweep.kind === "high"
-          ? "LIQUIDITY_SWEEP_HIGH"
-          : "LIQUIDITY_SWEEP_LOW",
-      index: sweep.index,
-      time: studyCandles[sweep.index]?.time ?? 0,
-      price: roundPrice(sweep.level),
-      description:
-        sweep.kind === "high"
-          ? "Historical high-side liquidity sweep observation."
-          : "Historical low-side liquidity sweep observation.",
-    });
+  // A limit proposal must always be on the correct side of current price.
+  // If the market has no suitable historical level, use a clearly marked
+  // provisional reference derived from the recent range.
+  let entry = entryLevel.price;
+
+  if (direction === "long" && entry >= currentPrice) {
+    entry = currentPrice - Math.max(atrM15 * 0.25, pip * 2);
   }
 
-  for (const item of breaks) {
-    events.push({
-      type:
-        item.direction === "bullish"
-          ? "BULLISH_BOS"
-          : "BEARISH_BOS",
-      index: item.index,
-      time: studyCandles[item.index]?.time ?? 0,
-      price: roundPrice(item.level),
-      description:
-        item.direction === "bullish"
-          ? "Historical bullish structure break observation."
-          : "Historical bearish structure break observation.",
-    });
+  if (direction === "short" && entry <= currentPrice) {
+    entry = currentPrice + Math.max(atrM15 * 0.25, pip * 2);
   }
 
-  for (const index of retests) {
-    events.push({
-      type: "RETEST",
-      index,
-      time: studyCandles[index]?.time ?? 0,
-      price: roundPrice(studyCandles[index].close),
-      description:
-        "Historical retest observation of a previously broken level.",
-    });
+  const zoneHalfWidth = Math.max(atrM15 * 0.08, pip);
+  const zoneTop = entry + zoneHalfWidth;
+  const zoneBottom = entry - zoneHalfWidth;
+
+  const invalidation = direction === "long"
+    ? Math.min(
+        sweep?.extreme ?? recentLow,
+        recentLow,
+        entry - pip,
+      )
+    : Math.max(
+        sweep?.extreme ?? recentHigh,
+        recentHigh,
+        entry + pip,
+      );
+
+  const stopBuffer = Math.max(atrM15 * 0.2, pip * 2);
+  let stopLoss = direction === "long"
+    ? invalidation - stopBuffer
+    : invalidation + stopBuffer;
+
+  let risk = Math.abs(entry - stopLoss);
+
+  if (!Number.isFinite(risk) || risk < pip * 2) {
+    risk = Math.max(atrM15, pip * 5);
+    stopLoss = direction === "long" ? entry - risk : entry + risk;
   }
 
-  events.sort((a, b) => a.index - b.index);
-
-  const pattern = classifyApaPattern(
-    sweeps,
-    breaks,
-    retests,
+  const structuralTargets = getOpposingTargets(
+    levels,
+    direction,
+    entry,
+    risk,
   );
 
-  const structure = { d1, h4, h1, m15 };
+  const sign = direction === "long" ? 1 : -1;
 
-  const evidence = calculateEvidence(
-    structure,
-    breaks,
-    sweeps,
-    retests,
-  );
+  const target1 = structuralTargets[0] ??
+    entry + sign * risk * 1.5;
 
-  const bias = calculateBias(evidence);
-  const regime = detectRegime(bias);
+  const target2 = structuralTargets.find(
+    (price) => sign * (price - target1) >= risk * 0.5,
+  ) ?? entry + sign * risk * 2.5;
 
-  const confirmedSwings = levels.filter(
-    (level) => level.confirmed,
-  ).length;
+  const target3 = structuralTargets.find(
+    (price) => sign * (price - target2) >= risk * 0.5,
+  ) ?? entry + sign * risk * 3.5;
 
-  const confidence = calculateConfidence(
-    evidence,
-    confirmedSwings,
-  );
+  const tp1 = direction === "long"
+    ? Math.max(target1, entry + risk)
+    : Math.min(target1, entry - risk);
 
-  const support = priceIsValid
-    ? findNearestSupport(levels, effectivePrice)
-    : null;
+  const tp2 = direction === "long"
+    ? Math.max(target2, tp1 + risk * 0.5)
+    : Math.min(target2, tp1 - risk * 0.5);
 
-  const resistance = priceIsValid
-    ? findNearestResistance(levels, effectivePrice)
-    : null;
+  const tp3 = direction === "long"
+    ? Math.max(target3, tp2 + risk * 0.5)
+    : Math.min(target3, tp2 - risk * 0.5);
 
-  const fibonacci = studyHasEnoughData
-    ? buildFibonacciStudy(studyCandles)
-    : null;
+  const riskPips = Math.max(1, Math.round(risk / pip));
+  const toPips = (price: number) =>
+    Math.max(1, Math.round(Math.abs(price - entry) / pip));
 
-  const observations = buildObservations(
-    bias,
-    pattern,
-    support,
-    resistance,
-    fibonacci,
-    events,
-    confidence,
-  );
-
-  const summary = [
-    `Pair: ${pair}.`,
-    `Analysis timeframe: ${timeframe}.`,
-    `Market bias: ${bias}.`,
-    `Market regime: ${regime}.`,
-    `D1 structure: ${d1}.`,
-    `H4 structure: ${h4}.`,
-    `H1 structure: ${h1}.`,
-    `M15 structure: ${m15}.`,
-    `Historical horizontal levels: ${levels.length}.`,
-    `Historical liquidity sweeps: ${sweeps.length}.`,
-    `Historical structure breaks: ${breaks.length}.`,
-    `Historical retests: ${retests.length}.`,
-    `APA classification: ${pattern}.`,
-    `Evidence confidence: ${confidence}.`,
+  const rewardPips: [number, number, number] = [
+    toPips(tp1),
+    toPips(tp2),
+    toPips(tp3),
   ];
 
-  if (!enoughData) {
-    summary.push(
-      `Limited historical data: ${validCandles.length} valid candles received; 30 are required for the full study.`,
-    );
-  }
+  const rr = (reward: number) =>
+    `1:${(reward / riskPips).toFixed(2)}`;
 
-  const analysis: ApaHistoricalAnalysis = {
+  const riskReward: [string, string, string] = [
+    rr(rewardPips[0]),
+    rr(rewardPips[1]),
+    rr(rewardPips[2]),
+  ];
+
+  const score = Math.min(
+    100,
+    45 +
+      (sweep ? 15 : 0) +
+      (breakData ? 15 : 0) +
+      (retestIndex >= 0 ? 10 : 0) +
+      (entryLevel.touches >= 2 ? 5 : 0) +
+      (m15Trend === (direction === "long" ? "bullish" : "bearish") ? 5 : 0) +
+      (h1Trend === (direction === "long" ? "bullish" : "bearish") ? 5 : 0),
+  );
+
+  const confidence: "HIGH" | "MEDIUM" =
+    strict && score >= 85 ? "HIGH" : "MEDIUM";
+
+  const signalLabel: SignalLabel =
+    direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
+
+  const zone = makeZone(
+    direction,
+    zoneTop,
+    zoneBottom,
+    entryLevel.index,
+    entryLevel.time || lastCandle.time,
+    currentPrice,
+    invalidation,
+  );
+
+  const swingStart = direction === "long" ? stopLoss : stopLoss;
+  const swingEnd = direction === "long" ? tp3 : tp3;
+  const fibRange = Math.abs(swingEnd - swingStart);
+
+  const fibonacci: FibonacciData = {
+    swingStart: roundTo(pair, swingStart),
+    swingEnd: roundTo(pair, swingEnd),
+    range: roundTo(pair, fibRange),
+    direction,
+    ret_0_5: roundTo(pair, swingEnd - sign * fibRange * 0.5),
+    ret_0_618: roundTo(pair, swingEnd - sign * fibRange * 0.618),
+    ext_1_272: roundTo(pair, tp1),
+    ext_1_618: roundTo(pair, tp2),
+    ext_2_0: roundTo(pair, tp3),
+    tp1: roundTo(pair, tp1),
+    tp2: roundTo(pair, tp2),
+    tp3: roundTo(pair, tp3),
+  };
+
+  const notes = [
+    "APA horizontal-level analysis; simulated limit-order proposal only.",
+    `Direction: ${direction.toUpperCase()}.`,
+    `M15 structure: ${m15Trend}. H1: ${h1Trend}. H4: ${h4Trend}. D1: ${d1Trend}.`,
+    `Horizontal ${entryLevel.kind} level: ${roundTo(pair, entryLevel.price)}.`,
+    `Level touches detected: ${entryLevel.touches}.`,
+    `Liquidity sweep: ${sweep ? "detected" : "not confirmed"}.`,
+    `Break of structure: ${breakData ? "detected" : "not confirmed"}.`,
+    `Retest: ${retestIndex >= 0 ? "detected" : "not confirmed"}.`,
+    `APA classification: ${strict ? "confirmed sequence" : "provisional scenario"}.`,
+    `Entry: ${roundTo(pair, entry)}. Stop: ${roundTo(pair, stopLoss)}.`,
+    `TP1: ${roundTo(pair, tp1)}. TP2: ${roundTo(pair, tp2)}. TP3: ${roundTo(pair, tp3)}.`,
+    "Targets are structural references or clearly identified fallback estimates, not validated forecasts.",
+  ];
+
+  const setup: TradingSignal = {
     pair,
-    timeframe,
-    timestamp:
-      validCandles[validCandles.length - 1]?.time ??
-      Math.floor(Date.now() / 1000),
-
-    currentPrice: effectivePrice,
-
-    regime,
-    bias,
-    structure,
-
-    horizontalLevels: levels,
-    nearestSupport: support,
-    nearestResistance: resistance,
-
-    events,
-    pattern,
-    fibonacci,
-
-    evidence: {
-      ...evidence,
-      total:
-        evidence.bullish +
-        evidence.bearish +
-        evidence.neutral,
-    },
-
+    timeframe: input.timeframe,
+    timestamp: lastCandle.time,
+    direction,
+    orderType: "limit",
+    signalLabel,
+    entry: roundTo(pair, entry),
+    stopLoss: roundTo(pair, stopLoss),
+    takeProfit1: roundTo(pair, tp1),
+    takeProfit2: roundTo(pair, tp2),
+    takeProfit3: roundTo(pair, tp3),
+    riskPips,
+    rewardPips,
+    riskReward,
     confidence,
-    summary,
-    observations,
-
-    dataQuality: {
-      sufficientCandles: enoughData && studyHasEnoughData,
-      confirmedSwings,
-      completeStructure:
-        d1 !== "neutral" &&
-        h4 !== "neutral" &&
-        h1 !== "neutral",
-      validPrice: priceIsValid,
+    score,
+    notes,
+    zone,
+    fibonacci,
+    institutional: {
+      strategy: "APA_HORIZONTAL_LEVELS",
+      pattern,
+      strict,
+      provisional: !strict,
+      poiType: "horizontal-level",
+      entryLevel: "limit",
+      immediate: false,
+      horizontalLevel: roundTo(pair, entryLevel.price),
+      horizontalLevelType: entryLevel.kind,
+      horizontalLevelTouches: entryLevel.touches,
+      liquiditySweep: sweep
+        ? {
+            level: roundTo(pair, sweep.level),
+            extreme: roundTo(pair, sweep.extreme),
+            index: sweep.index,
+          }
+        : null,
+      breakOfStructure: breakData
+        ? {
+            level: roundTo(pair, breakData.level),
+            index: breakData.index,
+          }
+        : null,
+      retestIndex: retestIndex >= 0 ? retestIndex : null,
+      m15Trend,
+      h1Trend,
+      h4Trend,
+      d1Trend,
+      marketRegime: detectRegime(m15Candles),
+      sniperMode: input.sniperMode ?? "scoring",
+      orderFlow: input.orderFlow ?? null,
+      simulatedOnly: true,
     },
   };
 
-  const setupAssessment = buildSetupAssessment({
-    enoughData: enoughData && studyHasEnoughData,
-    bias,
-    pattern,
-    structure,
-    levels,
-    support,
-    resistance,
-    sweeps,
-    breaks,
-    retests,
-    events,
-  });
-
   return {
-    setupAssessment,
-    analysis,
-
-    reason: setupAssessment.explanation,
-
-    notes: [
-      ...summary,
-      ...observations,
-      ...setupAssessment.reasons,
-    ],
+    setup,
+    reason: `${strict ? "APA sequence identified" : "Provisional APA scenario"}: ${signalLabel} at ${roundTo(pair, entry)}. This is a paper-analysis proposal, not a live execution instruction.`,
+    notes: [],
   };
 }

@@ -1,30 +1,26 @@
 
-import { NextResponse } from "next/server";
+// src/app/api/analyze-chart/route.ts
 
+import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
 import { getCandlesWithSource } from "@/lib/data/candles";
-
+import { computeOverlays } from "@/lib/overlays";
 import {
   buildInstitutionalSignal,
   type MTFContext,
   type AnalysisTimeframe,
   type UsdStrength,
 } from "@/lib/signal";
-
+import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
 import { detectMarketStructure } from "@/lib/market-structure";
-
-import {
-  gateSignal,
-  resolveTierFromDb,
-} from "@/lib/subscription";
-
+import { gateSignal, resolveTierFromDb } from "@/lib/subscription";
 import { isAdminEmail } from "@/lib/admin";
 import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
+import { computeOrderFlow } from "@/lib/order-flow";
 import AnalysisEvent from "@/lib/models/analysis-event";
-
-export const dynamic = "force-dynamic";
+import AutoSignal from "@/lib/models/auto-signal";
 
 const USD_MAJORS = [
   "EUR/USD",
@@ -35,12 +31,6 @@ const USD_MAJORS = [
   "USD/CHF",
   "USD/CAD",
 ];
-
-const ANALYSIS_TIMEFRAME: AnalysisTimeframe = "5m";
-
-// ============================================================================
-// USD STRENGTH CONTEXT
-// ============================================================================
 
 async function buildUsdStrength(): Promise<UsdStrength> {
   const results = await Promise.all(
@@ -56,18 +46,12 @@ async function buildUsdStrength(): Promise<UsdStrength> {
 
         const d1Trend =
           d1Candles.length >= 20
-            ? String(
-                detectMarketStructure(d1Candles).trend ??
-                  "neutral",
-              )
+            ? String(detectMarketStructure(d1Candles).trend ?? "neutral")
             : "neutral";
 
         const h4Trend =
           h4Candles.length >= 20
-            ? String(
-                detectMarketStructure(h4Candles).trend ??
-                  "neutral",
-              )
+            ? String(detectMarketStructure(h4Candles).trend ?? "neutral")
             : "neutral";
 
         const [, quote] = pair.split("/");
@@ -75,21 +59,11 @@ async function buildUsdStrength(): Promise<UsdStrength> {
 
         let vote = 0;
 
-        if (d1Trend === "bullish") {
-          vote += usdIsQuote ? -1 : 1;
-        }
+        if (d1Trend === "bullish") vote += usdIsQuote ? -1 : 1;
+        if (d1Trend === "bearish") vote += usdIsQuote ? 1 : -1;
 
-        if (d1Trend === "bearish") {
-          vote += usdIsQuote ? 1 : -1;
-        }
-
-        if (h4Trend === "bullish") {
-          vote += usdIsQuote ? -1 : 1;
-        }
-
-        if (h4Trend === "bearish") {
-          vote += usdIsQuote ? 1 : -1;
-        }
+        if (h4Trend === "bullish") vote += usdIsQuote ? -1 : 1;
+        if (h4Trend === "bearish") vote += usdIsQuote ? 1 : -1;
 
         return {
           pair,
@@ -97,12 +71,7 @@ async function buildUsdStrength(): Promise<UsdStrength> {
           h4: h4Trend,
           vote,
         };
-      } catch (error) {
-        console.error(
-          `[APA] USD strength failed for ${pair}:`,
-          error,
-        );
-
+      } catch {
         return {
           pair,
           d1: "neutral",
@@ -113,10 +82,7 @@ async function buildUsdStrength(): Promise<UsdStrength> {
     }),
   );
 
-  const score = results.reduce(
-    (sum, item) => sum + item.vote,
-    0,
-  );
+  const score = results.reduce((sum, item) => sum + item.vote, 0);
 
   const bias: UsdStrength["bias"] =
     score >= 4
@@ -132,33 +98,136 @@ async function buildUsdStrength(): Promise<UsdStrength> {
   };
 }
 
-// ============================================================================
-// STRUCTURE HELPERS
-// ============================================================================
-
-function getStructure(candles: any[]) {
-  if (!candles || candles.length < 20) {
-    return {
-      trend: "neutral",
-    };
-  }
-
-  try {
-    return detectMarketStructure(candles);
-  } catch {
-    return {
-      trend: "neutral",
-    };
-  }
+function signalKeyFrom(signal: any, timeframe: string): string {
+  return [
+    signal.pair,
+    timeframe,
+    signal.direction,
+    Number(signal.entry).toFixed(5),
+    Number(signal.stopLoss).toFixed(5),
+  ].join("|");
 }
 
-// ============================================================================
-// POST
-// ============================================================================
+function isValidLimitSetup(signal: any): boolean {
+  if (!signal) return false;
+
+  if (signal.orderType !== "limit") return false;
+
+  if (
+    signal.signalLabel !== "BUY LIMIT" &&
+    signal.signalLabel !== "SELL LIMIT"
+  ) {
+    return false;
+  }
+
+  if (
+    signal.direction !== "long" &&
+    signal.direction !== "short"
+  ) {
+    return false;
+  }
+
+  if (
+    signal.direction === "long" &&
+    signal.signalLabel !== "BUY LIMIT"
+  ) {
+    return false;
+  }
+
+  if (
+    signal.direction === "short" &&
+    signal.signalLabel !== "SELL LIMIT"
+  ) {
+    return false;
+  }
+
+  const prices = [
+    signal.entry,
+    signal.stopLoss,
+    signal.takeProfit1,
+    signal.takeProfit2,
+    signal.takeProfit3,
+  ];
+
+  if (!prices.every((price) => Number.isFinite(Number(price)))) {
+    return false;
+  }
+
+  if (
+    Number(signal.entry) <= 0 ||
+    Number(signal.stopLoss) <= 0 ||
+    Number(signal.takeProfit1) <= 0 ||
+    Number(signal.takeProfit2) <= 0 ||
+    Number(signal.takeProfit3) <= 0
+  ) {
+    return false;
+  }
+
+  if (signal.direction === "long") {
+    return (
+      signal.stopLoss < signal.entry &&
+      signal.takeProfit1 > signal.entry &&
+      signal.takeProfit2 > signal.takeProfit1 &&
+      signal.takeProfit3 > signal.takeProfit2
+    );
+  }
+
+  return (
+    signal.stopLoss > signal.entry &&
+    signal.takeProfit1 < signal.entry &&
+    signal.takeProfit2 < signal.takeProfit1 &&
+    signal.takeProfit3 < signal.takeProfit2
+  );
+}
+
+function mapSignal(signal: any) {
+  return {
+    direction: signal.direction,
+
+    orderType: "limit",
+
+    orderTypeDescription:
+      "APA Horizontal-Level Pending Limit Proposal",
+
+    signalLabel: signal.signalLabel,
+
+    entryPrice: signal.entry,
+    stopLossPrice: signal.stopLoss,
+
+    takeProfit1Price: signal.takeProfit1,
+    takeProfit2Price: signal.takeProfit2,
+    takeProfit3Price: signal.takeProfit3,
+
+    riskPips: signal.riskPips,
+    rewardPips: signal.rewardPips,
+    riskReward: signal.riskReward,
+
+    confidence: signal.confidence,
+    confidenceScore: signal.score,
+
+    notes: signal.notes,
+
+    institutional: {
+      ...signal.institutional,
+      strategy: "APA_HORIZONTAL_LEVELS",
+      simulatedOnly: true,
+    },
+
+    fibonacci: signal.fibonacci,
+
+    setupId: `apa-${Date.now()}`,
+
+    zone: signal.zone,
+
+    simulatedOnly: true,
+  };
+}
 
 export async function POST(request: Request) {
   try {
-    // 1. AUTHENTICATION
+    // --------------------------------------------------
+    // AUTHENTICATION
+    // --------------------------------------------------
 
     const session = await getSession();
 
@@ -169,7 +238,9 @@ export async function POST(request: Request) {
       );
     }
 
-    // 2. DATABASE AND CONFIGURATION
+    // --------------------------------------------------
+    // DATABASE AND GLOBAL CONFIGURATION
+    // --------------------------------------------------
 
     await dbConnect();
 
@@ -185,32 +256,24 @@ export async function POST(request: Request) {
       );
     }
 
-    // 3. REQUEST VALIDATION
+    // --------------------------------------------------
+    // REQUEST VALIDATION
+    // --------------------------------------------------
 
     const body = await request.json().catch(() => null);
 
-    if (!body || typeof body !== "object") {
+    if (!body) {
       return NextResponse.json(
         { error: "Invalid JSON" },
         { status: 400 },
       );
     }
 
-    const pair = String(body.pair || "EUR/USD").trim();
+    const pair = String(body.pair || "EUR/USD");
 
-    if (!PAIRS.includes(pair)) {
-      return NextResponse.json(
-        {
-          error: "Unsupported pair",
-          pair,
-        },
-        { status: 400 },
-      );
-    }
+    const timeframe = "5m" as AnalysisTimeframe;
 
-    const timeframe = ANALYSIS_TIMEFRAME;
-
-    // 4. SUBSCRIPTION
+    const autoSave = body.autoSave === true;
 
     const userId =
       (session as any)?.userId ||
@@ -222,7 +285,16 @@ export async function POST(request: Request) {
       String(userId || ""),
     );
 
-    // 5. MULTI-TIMEFRAME DATA
+    if (!PAIRS.includes(pair)) {
+      return NextResponse.json(
+        { error: "Unsupported pair" },
+        { status: 400 },
+      );
+    }
+
+    // --------------------------------------------------
+    // MULTI-TIMEFRAME CANDLE DATA
+    // --------------------------------------------------
 
     const [
       d1Data,
@@ -230,6 +302,7 @@ export async function POST(request: Request) {
       h1Data,
       m15Data,
       m5Data,
+      m1Data,
       usdStrength,
     ] = await Promise.all([
       getCandlesWithSource(pair, "1D", 200),
@@ -237,6 +310,7 @@ export async function POST(request: Request) {
       getCandlesWithSource(pair, "1H", 200),
       getCandlesWithSource(pair, "15m", 200),
       getCandlesWithSource(pair, timeframe, 300),
+      getCandlesWithSource(pair, "1m", 200),
       buildUsdStrength(),
     ]);
 
@@ -245,18 +319,14 @@ export async function POST(request: Request) {
     const h1Candles = (h1Data.candles ?? []).slice(-200);
     const m15Candles = (m15Data.candles ?? []).slice(-200);
     const m5Candles = (m5Data.candles ?? []).slice(-300);
+    const m1Candles = (m1Data.candles ?? []).slice(-200);
 
-    // 6. DATA VALIDATION
-
-    if (m5Candles.length < 30) {
+    if (m5Candles.length < 20) {
       return NextResponse.json(
         {
-          status: "insufficient_data",
+          status: "neutral",
           error: "Insufficient M5 data",
-          message:
-            "At least 30 M5 candles are required for a complete APA historical study.",
-          analysis: null,
-          setupAssessment: null,
+          message: "Not enough candles for APA horizontal-level analysis.",
           signal: null,
           signals: [],
         },
@@ -264,74 +334,313 @@ export async function POST(request: Request) {
       );
     }
 
-    // 7. MULTI-TIMEFRAME STRUCTURE
+    // --------------------------------------------------
+    // MARKET STRUCTURE
+    // --------------------------------------------------
 
-    const d1Structure = getStructure(d1Candles);
-    const h4Structure = getStructure(h4Candles);
-    const h1Structure = getStructure(h1Candles);
-    const m15Structure = getStructure(m15Candles);
+    const d1Structure =
+      d1Candles.length >= 20
+        ? detectMarketStructure(d1Candles)
+        : { trend: "neutral" };
+
+    const h4Structure =
+      h4Candles.length >= 20
+        ? detectMarketStructure(h4Candles)
+        : { trend: "neutral" };
+
+    const h1Structure =
+      h1Candles.length >= 20
+        ? detectMarketStructure(h1Candles)
+        : { trend: "neutral" };
+
+    const m15Structure =
+      m15Candles.length >= 20
+        ? detectMarketStructure(m15Candles)
+        : undefined;
+
+    // --------------------------------------------------
+    // OVERLAYS AND HORIZONTAL-LEVEL ANALYSIS INPUTS
+    // --------------------------------------------------
+
+    const m5Overlays = computeOverlays(pair, m5Candles);
+
+    const m15Overlays =
+      m15Candles.length >= 20
+        ? computeOverlays(pair, m15Candles)
+        : undefined;
+
+    const vp = (m5Overlays as any).volumeProfile ?? null;
 
     const mtf: MTFContext = {
       d1Structure,
       h4Structure,
       h1Structure,
+
+      h1Zones: [],
+
       m15Structure,
+
+      m15Zones: (m15Overlays as any)?.sdZones ?? [],
+
+      fvgs: (m5Overlays as any).fvgs ?? [],
+
+      orderBlocks: (m5Overlays as any).orderBlocks ?? [],
+
+      liquiditySweeps:
+        (m5Overlays as any).liquiditySweeps ?? [],
+
       usdStrength,
     };
 
-    // 8. CURRENT MARKET DATA
+    console.log(
+      `[APA-analyze] ${pair} ${timeframe} · ` +
+        `strategy=APA_HORIZONTAL_LEVELS · ` +
+        `USD=${usdStrength.bias}(${usdStrength.score}) · ` +
+        `D1=${d1Structure.trend} · ` +
+        `H4=${h4Structure.trend} · ` +
+        `H1=${h1Structure.trend} · ` +
+        `M15=${m15Structure?.trend ?? "n/a"} · ` +
+        `M5 POC=${vp?.poc ?? "n/a"} · ` +
+        `tier=${userTier}`,
+    );
+
+    // --------------------------------------------------
+    // VERIFIED CURRENT PRICE
+    // --------------------------------------------------
 
     const latestCandle = m5Candles[m5Candles.length - 1];
 
-    const currentPrice = Number(latestCandle.close);
+    const currentPrice = latestCandle.close;
 
-    if (
-      !Number.isFinite(currentPrice) ||
-      currentPrice <= 0
-    ) {
-      return NextResponse.json(
-        {
-          error: "Invalid market price",
-          message: "Latest candle has no valid closing price.",
-        },
-        { status: 409 },
-      );
-    }
+    const verifiedPrice = await getVerifiedPrice(pair, {
+      price: currentPrice,
+      source: m5Data.source,
+      timeframe,
+      time: latestCandle.time,
+    });
 
-    // 9. APA ENGINE
+    // --------------------------------------------------
+    // ORDER FLOW
+    // --------------------------------------------------
+
+    const orderFlow = computeOrderFlow(m5Candles, 20);
+
+    // --------------------------------------------------
+    // APA SIGNAL GENERATION
+    // --------------------------------------------------
 
     const result = buildInstitutionalSignal({
       pair,
       timeframe,
+
       candles: m5Candles,
+
+      overlays: m5Overlays,
+
+      verifiedPrice,
+
       currentPrice,
+
       mtf,
+
       d1Candles,
       h4Candles,
       h1Candles,
       m15Candles,
+
+      m15Overlays,
+      m1Candles,
+
+      sniperMode: cfg.sniperMode,
+
+      lockedSetup: null,
+
+      orderFlow,
     });
 
-    if (!result.analysis) {
-      return NextResponse.json(
-        {
-          status: "analysis_unavailable",
-          strategy: "APA_HORIZONTAL_LEVELS",
-          message: result.reason,
-          analysis: null,
-          setupAssessment: result.setupAssessment ?? null,
-          signal: null,
-          signals: [],
-          currentPrice,
-          mtf,
-        },
-        { status: 200 },
-      );
+    // --------------------------------------------------
+    // NO VALID SETUP
+    // --------------------------------------------------
+
+    if (!result.setup) {
+      return NextResponse.json({
+        status: "neutral",
+
+        strategy: "APA_HORIZONTAL_LEVELS",
+
+        simulatedOnly: true,
+
+        message:
+          result.reason ||
+          "APA analysis completed. No sufficiently supported limit-order proposal was identified.",
+
+        currentPrice,
+
+        mtf,
+
+        signal: null,
+
+        signals: [],
+      });
     }
 
-    const analysis = result.analysis;
+    const primary = result.setup;
 
-    // 10. ANALYSIS LOGGING
+    // --------------------------------------------------
+    // STRICT LIMIT-ONLY VALIDATION
+    // --------------------------------------------------
+
+    if (!isValidLimitSetup(primary)) {
+      console.warn(
+        `[APA-analyze] Rejected non-limit or invalid setup for ${pair}`,
+      );
+
+      return NextResponse.json({
+        status: "neutral",
+
+        strategy: "APA_HORIZONTAL_LEVELS",
+
+        simulatedOnly: true,
+
+        message:
+          "Analysis completed, but the proposed setup did not pass APA limit-order validation.",
+
+        currentPrice,
+
+        mtf,
+
+        signal: null,
+
+        signals: [],
+      });
+    }
+
+    // --------------------------------------------------
+    // AUTO-SAVE SIMULATED APA PROPOSAL
+    // --------------------------------------------------
+
+    if (autoSave) {
+      try {
+        const key = signalKeyFrom(primary, timeframe);
+
+        const existing = await AutoSignal.findOne({
+          signalKey: key,
+
+          status: {
+            $in: [
+              "active",
+              "hit_tp1",
+              "hit_tp2",
+              "hit_tp3",
+            ],
+          },
+        });
+
+        if (!existing) {
+          const zone = primary.zone
+            ? {
+                top: primary.zone.top,
+                bottom: primary.zone.bottom,
+                type: primary.zone.type,
+                formedAt: Number(
+                  primary.zone.formedAt ?? Date.now(),
+                ),
+                index: primary.zone.index,
+              }
+            : null;
+
+          await AutoSignal.create({
+            pair: primary.pair,
+
+            timeframe,
+
+            direction: primary.direction,
+
+            orderType: "limit",
+
+            signalLabel: primary.signalLabel,
+
+            entry: primary.entry,
+
+            stopLoss: primary.stopLoss,
+
+            takeProfit1: primary.takeProfit1,
+            takeProfit2: primary.takeProfit2,
+            takeProfit3: primary.takeProfit3,
+
+            takeProfit4: 0,
+
+            riskPips: primary.riskPips,
+            rewardPips: primary.rewardPips,
+            riskReward: primary.riskReward,
+
+            confidence: primary.confidence,
+            score: primary.score,
+
+            zone,
+
+            fibonacci: primary.fibonacci,
+
+            institutional: {
+              ...primary.institutional,
+              strategy: "APA_HORIZONTAL_LEVELS",
+              simulatedOnly: true,
+            },
+
+            notes: primary.notes,
+
+            status: "active",
+
+            expiresAt: new Date(
+              Date.now() + 24 * 60 * 60 * 1000,
+            ),
+
+            signalKey: key,
+
+            source: "live-candle",
+          });
+        }
+      } catch (err) {
+        console.error(
+          "[APA-analyze] autoSave failed:",
+          err,
+        );
+      }
+    }
+
+    // --------------------------------------------------
+    // RESPONSE MAPPING
+    // --------------------------------------------------
+
+    const mappedSignal = mapSignal(primary);
+
+    const payload = {
+      status: "signal",
+
+      strategy: "APA_HORIZONTAL_LEVELS",
+
+      simulatedOnly: true,
+
+      analysis:
+        `APA ${primary.signalLabel}\n` +
+        `Entry: ${primary.entry}\n` +
+        `SL: ${primary.stopLoss}\n` +
+        `TP1: ${primary.takeProfit1}\n` +
+        `TP2: ${primary.takeProfit2}\n` +
+        `TP3: ${primary.takeProfit3}`,
+
+      currentPrice,
+
+      mtf,
+
+      signal: mappedSignal,
+
+      signals: [mappedSignal],
+    };
+
+    // --------------------------------------------------
+    // ANALYSIS EVENT LOGGING
+    // --------------------------------------------------
 
     try {
       await AnalysisEvent.create({
@@ -344,90 +653,23 @@ export async function POST(request: Request) {
         ),
 
         pair,
+
         timeframe,
 
-        direction: analysis.bias,
+        direction: primary.direction,
 
         tierAtTime: userTier,
       });
-    } catch (error) {
+    } catch (err) {
       console.error(
-        "[APA] AnalysisEvent logging failed:",
-        error,
+        "[APA-analyze] AnalysisEvent logging failed:",
+        err,
       );
     }
 
-    // 11. APA RESPONSE
-
-    const payload = {
-      status: "analysis",
-      success: true,
-
-      strategy: "APA_HORIZONTAL_LEVELS",
-
-      simulatedOnly: true,
-
-      message: result.reason,
-
-      pair,
-      timeframe,
-      currentPrice,
-
-      timestamp: analysis.timestamp,
-
-      // Complete historical APA report.
-      analysis,
-
-      // New structured APA setup assessment.
-      setupAssessment: result.setupAssessment,
-
-      // Convenient fields for dashboard components.
-      marketOverview: {
-        bias: analysis.bias,
-        regime: analysis.regime,
-        confidence: analysis.confidence,
-        pattern: analysis.pattern,
-      },
-
-      marketStructure: analysis.structure,
-
-      keyLevels: {
-        support: analysis.nearestSupport,
-        resistance: analysis.nearestResistance,
-        all: analysis.horizontalLevels,
-      },
-
-      liquidity: {
-        sweeps: analysis.events.filter(
-          (event) =>
-            event.type === "LIQUIDITY_SWEEP_HIGH" ||
-            event.type === "LIQUIDITY_SWEEP_LOW",
-        ),
-      },
-
-      structureEvents: analysis.events.filter(
-        (event) =>
-          event.type === "BULLISH_BOS" ||
-          event.type === "BEARISH_BOS" ||
-          event.type === "RETEST",
-      ),
-
-      fibonacci: analysis.fibonacci,
-
-      evidence: analysis.evidence,
-
-      observations: analysis.observations,
-
-      dataQuality: analysis.dataQuality,
-
-      mtf,
-
-      // Historical study only. No executable orders.
-      signal: null,
-      signals: [],
-    };
-
-    // 12. ADMIN ACCESS
+    // --------------------------------------------------
+    // SUBSCRIPTION GATING
+    // --------------------------------------------------
 
     const email = String(
       (session as any)?.email ?? "",
@@ -441,13 +683,14 @@ export async function POST(request: Request) {
       return NextResponse.json(payload);
     }
 
-    // 13. SUBSCRIPTION GATING
-
     return NextResponse.json(
       gateSignal(payload, userTier),
     );
   } catch (error: any) {
-    console.error("[APA analysis error]", error);
+    console.error(
+      "APA analysis error:",
+      error,
+    );
 
     return NextResponse.json(
       {
