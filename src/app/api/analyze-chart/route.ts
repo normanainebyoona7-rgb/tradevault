@@ -83,7 +83,7 @@ export async function POST(request: Request) {
 
     const pair = String(body.pair || "EUR/USD");
     const timeframe = "5m" as AnalysisTimeframe;
-    const autoSave = body.autoSave === true; // only true for AI auto-analysis, false for manual clicks
+    const autoSave = body.autoSave === true;
 
     const userId =
       (session as any)?.userId || (session as any)?.id ||
@@ -123,8 +123,16 @@ export async function POST(request: Request) {
     const m5Overlays = computeOverlays(pair, m5Candles);
     const m15Overlays = m15Candles.length >= 20 ? computeOverlays(pair, m15Candles) : undefined;
 
+    const m5ZoneCount = (m5Overlays as any).sdZones?.length ?? 0;
+    const m15ZoneCount = (m15Overlays as any)?.sdZones?.length ?? 0;
+    const m5SupplyCount = (m5Overlays as any).sdZones?.filter((z: any) => z.type === "supply").length ?? 0;
+    const m5DemandCount = (m5Overlays as any).sdZones?.filter((z: any) => z.type === "demand").length ?? 0;
+    const vp = (m5Overlays as any).volumeProfile ?? null;
+
     const mtf: MTFContext = {
-      d1Structure, h4Structure, h1Structure,
+      d1Structure,
+      h4Structure,
+      h1Structure,
       h1Zones: [],
       m15Structure,
       m15Zones: (m15Overlays as any)?.sdZones ?? [],
@@ -133,6 +141,13 @@ export async function POST(request: Request) {
       liquiditySweeps: (m5Overlays as any).liquiditySweeps ?? [],
       usdStrength,
     };
+
+    console.log(
+      `[APA-analyze] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · ` +
+        `D1=${d1Structure.trend} · H4=${h4Structure.trend} · H1=${h1Structure.trend} · M15=${m15Structure?.trend ?? "n/a"} · ` +
+        `M5 zones=${m5ZoneCount} (supply=${m5SupplyCount}, demand=${m5DemandCount}) · M15 zones=${m15ZoneCount} · ` +
+        `M5 POC=${vp?.poc ?? "n/a"} · tier=${userTier}`,
+    );
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
     const verifiedPrice = await getVerifiedPrice(pair, {
@@ -145,23 +160,37 @@ export async function POST(request: Request) {
     const orderFlow = computeOrderFlow(m5Candles, 20);
 
     const result = buildInstitutionalSignal({
-      pair, timeframe,
-      candles: m5Candles, overlays: m5Overlays, verifiedPrice, currentPrice,
-      mtf, d1Candles, h4Candles, h1Candles, m15Candles, m15Overlays, m1Candles,
-      sniperMode: cfg.sniperMode, lockedSetup: null, orderFlow,
+      pair,
+      timeframe,
+      candles: m5Candles,
+      overlays: m5Overlays,
+      verifiedPrice,
+      currentPrice,
+      mtf,
+      d1Candles,
+      h4Candles,
+      h1Candles,
+      m15Candles,
+      m15Overlays,
+      m1Candles,
+      sniperMode: cfg.sniperMode,
+      lockedSetup: null,
+      orderFlow,
     });
 
     if (!result.setup) {
       return NextResponse.json({
-        status: "neutral", message: result.reason || "No valid setup.",
-        mtf, signal: null, signals: [],
+        status: "neutral",
+        message: result.reason || "No valid APA setup.",
+        mtf,
+        signal: null,
+        signals: [],
       });
     }
 
     const primary = result.setup;
 
-    // ---- AUTO-SAVE to AutoSignal collection ----
-    // Only saves when autoSave: true (AI auto-analysis). Manual Analyze clicks leave no trace.
+    // ---- AUTO-SAVE APA signal ----
     if (autoSave) {
       try {
         const key = signalKeyFrom(primary, timeframe);
@@ -193,26 +222,39 @@ export async function POST(request: Request) {
           });
         }
       } catch (err) {
-        console.error("[analyze-chart] autoSave failed:", err);
+        console.error("[APA-analyze] autoSave failed:", err);
       }
     }
 
     const mapSignal = (s: any) => ({
-      direction: s.direction, orderType: s.orderType,
-      orderTypeDescription: s.orderType === "market" ? "Place Market Order Immediately" : "Place Pending Limit Order",
+      direction: s.direction,
+      orderType: s.orderType,
+      orderTypeDescription:
+        s.orderType === "market"
+          ? "APA Immediate Market Entry — Execute Now"
+          : "APA Pending Limit Order at POI",
       signalLabel: s.signalLabel,
-      entryPrice: s.entry, stopLossPrice: s.stopLoss,
-      takeProfit1Price: s.takeProfit1, takeProfit2Price: s.takeProfit2,
-      takeProfit3Price: s.takeProfit3, takeProfit4Price: s.takeProfit4,
-      riskPips: s.riskPips, rewardPips: s.rewardPips, riskReward: s.riskReward,
-      confidence: s.confidence, confidenceScore: s.score,
-      notes: s.notes, institutional: s.institutional, fibonacci: s.fibonacci,
-      setupId: `sd-${Date.now()}`, zone: s.zone,
+      entryPrice: s.entry,
+      stopLossPrice: s.stopLoss,
+      takeProfit1Price: s.takeProfit1,
+      takeProfit2Price: s.takeProfit2,
+      takeProfit3Price: s.takeProfit3,
+      takeProfit4Price: s.takeProfit4,
+      riskPips: s.riskPips,
+      rewardPips: s.rewardPips,
+      riskReward: s.riskReward,
+      confidence: s.confidence,
+      confidenceScore: s.score,
+      notes: s.notes,
+      institutional: s.institutional,
+      fibonacci: s.fibonacci,
+      setupId: `apa-${Date.now()}`,
+      zone: s.zone,
     });
 
     const payload = {
       status: "signal",
-      analysis: `🎯 ${primary.signalLabel}\nEntry: ${primary.entry}\nSL: ${primary.stopLoss}\nTP1: ${primary.takeProfit1}`,
+      analysis: `🎯 APA ${primary.signalLabel}\nEntry: ${primary.entry}\nSL: ${primary.stopLoss}\nTP1: ${primary.takeProfit1}`,
       mtf,
       signal: mapSignal(primary),
       signals: [mapSignal(primary)],
@@ -227,13 +269,14 @@ export async function POST(request: Request) {
     } catch {}
 
     const email = String((session as any)?.email ?? "");
-    const sessionIsAdmin = (session as any)?.isAdmin === true || (email && isAdminEmail(email));
+    const sessionIsAdmin =
+      (session as any)?.isAdmin === true || (email && isAdminEmail(email));
     if (sessionIsAdmin) return NextResponse.json(payload);
     return NextResponse.json(gateSignal(payload, userTier));
   } catch (error: any) {
-    console.error("Analysis error:", error);
+    console.error("APA analysis error:", error);
     return NextResponse.json(
-      { error: "Analysis failed", message: error?.message ?? String(error) },
+      { error: "APA analysis failed", message: error?.message ?? String(error) },
       { status: 500 },
     );
   }
