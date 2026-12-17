@@ -2,7 +2,7 @@
 // PURE Supply/Demand Zone Strategy — follows only the 8-part cheat sheet series.
 // No SMA, no liquidity, no order blocks, no FVG, no indicators.
 // Strategy: Wait for price at zone → confirm with Large Range Candle / Engulfing / Pin Bar
-//          → SL beyond zone edge → TPs at Fibonacci extensions.
+//          → SL beyond zone edge → TPs at balanced Fibonacci extensions.
 
 export interface ZoneCandle {
   open: number;
@@ -177,7 +177,6 @@ export function detectZones(candles: ZoneCandle[]): SupplyDemandZone[] {
 
       const atZone = currentPrice >= zoneBottom * 0.999 && currentPrice <= zoneTop * 1.001;
 
-      // Distance to nearest edge of the zone, always >= 0 (two-sided)
       const distanceToPrice =
         currentPrice > zoneTop
           ? currentPrice - zoneTop
@@ -207,7 +206,6 @@ export function detectZones(candles: ZoneCandle[]): SupplyDemandZone[] {
 
       const atZone = currentPrice >= zoneBottom * 0.999 && currentPrice <= zoneTop * 1.001;
 
-      // Distance to nearest edge of the zone, always >= 0 (two-sided)
       const distanceToPrice =
         currentPrice < zoneBottom
           ? zoneBottom - currentPrice
@@ -411,6 +409,7 @@ export function detectEntrySignal(
 }
 
 // ===== STEP 3: FIBONACCI =====
+// Balanced extensions: TP1 = swingStart + 1.15*range, TP2 = 1.5*range, TP3 = 1.9*range
 
 function computeFibonacci(swingStart: number, swingEnd: number): FibonacciLevels {
   const range = swingEnd - swingStart;
@@ -419,9 +418,9 @@ function computeFibonacci(swingStart: number, swingEnd: number): FibonacciLevels
     swingStart,
     swingEnd,
     swingRange: Math.abs(range),
-    ext_1_272: swingEnd + range * 0.272,
-    ext_1_618: swingEnd + range * 0.618,
-    ext_2_0: swingEnd + range * 1.0,
+    ext_1_272: swingStart + range * 1.15,
+    ext_1_618: swingStart + range * 1.5,
+    ext_2_0:   swingStart + range * 1.9,
     ret_0_236: swingEnd - range * 0.236,
   };
 }
@@ -560,20 +559,22 @@ export function runZoneStrategy(
     stopLoss = Math.max(zoneEdge, entryCandleHigh) + buffer;
   }
 
-  // TPs
+  // TPs — balanced, realistic, monotonic, TP1 at least 1R
   const entry = currentPrice;
+  const riskRaw = Math.max(Math.abs(entry - stopLoss), pipSize * 5);
+
   let finalTp1 = fibonacci.ext_1_272;
   let finalTp2 = fibonacci.ext_1_618;
   let finalTp3 = fibonacci.ext_2_0;
 
   if (direction === "long") {
-    if (finalTp1 <= entry) finalTp1 = entry + fibonacci.swingRange * 0.5;
-    if (finalTp2 <= finalTp1) finalTp2 = entry + fibonacci.swingRange * 1.0;
-    if (finalTp3 <= finalTp2) finalTp3 = entry + fibonacci.swingRange * 1.5;
+    finalTp1 = Math.max(finalTp1, entry + riskRaw * 1.0);
+    finalTp2 = Math.max(finalTp2, finalTp1 + riskRaw * 0.5);
+    finalTp3 = Math.max(finalTp3, finalTp2 + riskRaw * 0.5);
   } else {
-    if (finalTp1 >= entry) finalTp1 = entry - fibonacci.swingRange * 0.5;
-    if (finalTp2 >= finalTp1) finalTp2 = entry - fibonacci.swingRange * 1.0;
-    if (finalTp3 >= finalTp2) finalTp3 = entry - fibonacci.swingRange * 1.5;
+    finalTp1 = Math.min(finalTp1, entry - riskRaw * 1.0);
+    finalTp2 = Math.min(finalTp2, finalTp1 - riskRaw * 0.5);
+    finalTp3 = Math.min(finalTp3, finalTp2 - riskRaw * 0.5);
   }
 
   const riskPips = Math.round(Math.abs(entry - stopLoss) / pipSize);

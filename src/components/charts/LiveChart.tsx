@@ -1392,13 +1392,13 @@ export function LiveChart({
                 { label: "Entry", value: signal.entryPrice, tone: "text-foreground" },
                 { label: "Stop loss", value: signal.stopLossPrice, tone: "text-rose-600 dark:text-rose-400" },
                 ...(signal.takeProfit1Price != null
-                  ? [{ label: "TP1 · 1.272 ext", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP1 · 1.15 ext", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit2Price != null
-                  ? [{ label: "TP2 · 1.618 ext", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP2 · 1.5 ext", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit3Price != null
-                  ? [{ label: "TP3 · 2.0 ext", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP3 · 1.9 ext", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 { label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" },
               ];
