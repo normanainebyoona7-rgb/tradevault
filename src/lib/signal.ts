@@ -9,7 +9,8 @@ import {
 // ============================================================================
 // TRADEVAULT APA ANALYSIS ENGINE
 //
-// Historical and educational market analysis.
+// Historical and educational APA assessment.
+// Horizontal levels remain the primary analytical reference.
 //
 // Includes:
 // - Multi-timeframe market structure
@@ -19,10 +20,10 @@ import {
 // - Retest observations
 // - Fibonacci historical study
 // - APA phase classification
-// - Directional market bias
-// - Evidence-based confidence assessment
+// - Evidence-based directional assessment
+// - Structured setup assessment for frontend consumption
 //
-// This engine does not generate or execute trading orders.
+// No order generation or execution.
 // ============================================================================
 
 export type AnalysisTimeframe =
@@ -107,8 +108,8 @@ export interface UsdStrength {
   }[];
 }
 
-// Retained for compatibility with existing project modules.
-// These types do not create trading orders.
+// Compatibility types retained for existing project modules.
+// They do not represent generated or executable orders.
 
 export interface TradingSignal {
   pair: string;
@@ -124,6 +125,7 @@ export interface TradingSignal {
   riskPips?: number;
   rewardPips?: number;
   riskReward?: string[];
+
   confidence: "LOW" | "MEDIUM" | "HIGH";
   score: number;
 
@@ -159,6 +161,34 @@ export interface InstitutionalSignalInput {
   h4Candles?: Candle[];
   h1Candles?: Candle[];
   m15Candles?: Candle[];
+}
+
+export interface ApaSetupAssessment {
+  status:
+    | "CONFIRMED"
+    | "DEVELOPING"
+    | "WAITING_FOR_CONFIRMATION"
+    | "NO_CLEAR_SETUP"
+    | "INSUFFICIENT_DATA";
+
+  direction: StructureTrend;
+
+  pattern: ApaPatternType;
+
+  supportingLevels: HorizontalLevel[];
+
+  supportingEvents: ApaEvent[];
+
+  confirmation: {
+    liquiditySweep: boolean;
+    structureBreak: boolean;
+    retest: boolean;
+    timeframeAlignment: boolean;
+  };
+
+  explanation: string;
+
+  reasons: string[];
 }
 
 export interface ApaHistoricalAnalysis {
@@ -207,7 +237,7 @@ export interface ApaHistoricalAnalysis {
 }
 
 export interface InstitutionalSignalResult {
-  setup: null;
+  setupAssessment: ApaSetupAssessment;
   analysis: ApaHistoricalAnalysis;
   reason: string;
   notes: string[];
@@ -359,32 +389,32 @@ function findNearestSupport(
   levels: HorizontalLevel[],
   price: number,
 ): HorizontalLevel | null {
-  const supports = levels
-    .filter(
-      (level) =>
-        level.kind === "low" &&
-        level.price <= price &&
-        level.confirmed,
-    )
-    .sort((a, b) => b.price - a.price);
-
-  return supports[0] ?? null;
+  return (
+    levels
+      .filter(
+        (level) =>
+          level.kind === "low" &&
+          level.price <= price &&
+          level.confirmed,
+      )
+      .sort((a, b) => b.price - a.price)[0] ?? null
+  );
 }
 
 function findNearestResistance(
   levels: HorizontalLevel[],
   price: number,
 ): HorizontalLevel | null {
-  const resistances = levels
-    .filter(
-      (level) =>
-        level.kind === "high" &&
-        level.price >= price &&
-        level.confirmed,
-    )
-    .sort((a, b) => a.price - b.price);
-
-  return resistances[0] ?? null;
+  return (
+    levels
+      .filter(
+        (level) =>
+          level.kind === "high" &&
+          level.price >= price &&
+          level.confirmed,
+      )
+      .sort((a, b) => a.price - b.price)[0] ?? null
+  );
 }
 
 // ============================================================================
@@ -674,13 +704,17 @@ function classifyApaPattern(
     return "UNCONFIRMED";
   }
 
-  if (latestSweep.kind === "low" &&
-      latestBreak.direction === "bullish") {
+  if (
+    latestSweep.kind === "low" &&
+    latestBreak.direction === "bullish"
+  ) {
     return "ACCUMULATION";
   }
 
-  if (latestSweep.kind === "high" &&
-      latestBreak.direction === "bearish") {
+  if (
+    latestSweep.kind === "high" &&
+    latestBreak.direction === "bearish"
+  ) {
     return "DISTRIBUTION";
   }
 
@@ -708,9 +742,7 @@ function calculateEvidence(
     neutral: 0,
   };
 
-  const trends = Object.values(structure);
-
-  for (const trend of trends) {
+  for (const trend of Object.values(structure)) {
     if (trend === "bullish") result.bullish += 1;
     else if (trend === "bearish") result.bearish += 1;
     else result.neutral += 1;
@@ -774,6 +806,227 @@ function calculateConfidence(
   }
 
   return "LOW";
+}
+
+// ============================================================================
+// STRUCTURED APA SETUP ASSESSMENT
+// ============================================================================
+
+function buildSetupAssessment(args: {
+  enoughData: boolean;
+  bias: StructureTrend;
+  pattern: ApaPatternType;
+  structure: {
+    d1: StructureTrend;
+    h4: StructureTrend;
+    h1: StructureTrend;
+    m15: StructureTrend;
+  };
+  levels: HorizontalLevel[];
+  support: HorizontalLevel | null;
+  resistance: HorizontalLevel | null;
+  sweeps: SweepResult[];
+  breaks: BreakResult[];
+  retests: number[];
+  events: ApaEvent[];
+}): ApaSetupAssessment {
+  const {
+    enoughData,
+    bias,
+    pattern,
+    structure,
+    levels,
+    support,
+    resistance,
+    sweeps,
+    breaks,
+    retests,
+    events,
+  } = args;
+
+  const reasons: string[] = [];
+
+  const latestSweep = sweeps[sweeps.length - 1];
+  const latestBreak = breaks[breaks.length - 1];
+
+  const bullishSweep = latestSweep?.kind === "low";
+  const bearishSweep = latestSweep?.kind === "high";
+
+  const bullishBreak = latestBreak?.direction === "bullish";
+  const bearishBreak = latestBreak?.direction === "bearish";
+
+  const latestRetest =
+    retests.length > 0
+      ? retests[retests.length - 1]
+      : null;
+
+  const retestAfterBreak =
+    latestRetest !== null &&
+    latestBreak !== undefined &&
+    latestRetest > latestBreak.index;
+
+  const bullishAlignment =
+    structure.h4 === "bullish" &&
+    structure.h1 === "bullish";
+
+  const bearishAlignment =
+    structure.h4 === "bearish" &&
+    structure.h1 === "bearish";
+
+  const timeframeAlignment =
+    bullishAlignment || bearishAlignment;
+
+  const confirmation = {
+    liquiditySweep: Boolean(latestSweep),
+    structureBreak: Boolean(latestBreak),
+    retest: retestAfterBreak,
+    timeframeAlignment,
+  };
+
+  if (!enoughData) {
+    return {
+      status: "INSUFFICIENT_DATA",
+      direction: "neutral",
+      pattern: "UNCONFIRMED",
+      supportingLevels: [],
+      supportingEvents: [],
+      confirmation,
+      explanation:
+        "There are not enough valid candles to assess the APA structure reliably.",
+      reasons: [
+        "At least 30 valid candles are required for the full analysis.",
+      ],
+    };
+  }
+
+  if (support) {
+    reasons.push(
+      `A confirmed historical support level exists at ${support.price}.`,
+    );
+  }
+
+  if (resistance) {
+    reasons.push(
+      `A confirmed historical resistance level exists at ${resistance.price}.`,
+    );
+  }
+
+  if (latestSweep) {
+    reasons.push(
+      `The latest detected historical liquidity sweep is on the ${latestSweep.kind} side.`,
+    );
+  }
+
+  if (latestBreak) {
+    reasons.push(
+      `The latest detected historical structure break is ${latestBreak.direction}.`,
+    );
+  }
+
+  if (retestAfterBreak) {
+    reasons.push(
+      "A historical retest was detected after the latest structure break.",
+    );
+  }
+
+  if (bullishAlignment) {
+    reasons.push(
+      "H4 and H1 structures are both bullish.",
+    );
+  } else if (bearishAlignment) {
+    reasons.push(
+      "H4 and H1 structures are both bearish.",
+    );
+  } else {
+    reasons.push(
+      "H4 and H1 structures are not aligned.",
+    );
+  }
+
+  let status: ApaSetupAssessment["status"] =
+    "NO_CLEAR_SETUP";
+
+  let direction: StructureTrend = bias;
+
+  if (bias === "neutral") {
+    status = "NO_CLEAR_SETUP";
+    direction = "neutral";
+  } else {
+    const directionalSweep =
+      bias === "bullish" ? bullishSweep : bearishSweep;
+
+    const directionalBreak =
+      bias === "bullish" ? bullishBreak : bearishBreak;
+
+    const directionalAlignment =
+      bias === "bullish"
+        ? bullishAlignment
+        : bearishAlignment;
+
+    if (
+      directionalSweep &&
+      directionalBreak &&
+      retestAfterBreak &&
+      directionalAlignment
+    ) {
+      status = "CONFIRMED";
+    } else if (
+      directionalSweep &&
+      directionalBreak
+    ) {
+      status = "DEVELOPING";
+    } else if (
+      directionalSweep ||
+      directionalBreak
+    ) {
+      status = "WAITING_FOR_CONFIRMATION";
+    } else {
+      status = "NO_CLEAR_SETUP";
+    }
+  }
+
+  if (pattern === "UNCONFIRMED") {
+    reasons.push(
+      "The APA phase has not reached a confirmed classification.",
+    );
+  } else {
+    reasons.push(
+      `The detected APA phase is ${pattern}.`,
+    );
+  }
+
+  const supportingLevels = levels
+    .filter((level) => level.confirmed)
+    .slice(0, 8);
+
+  const supportingEvents = events.slice(-10);
+
+  const explanations: Record<
+    ApaSetupAssessment["status"],
+    string
+  > = {
+    CONFIRMED:
+      "The historical APA evidence shows a directional sweep, structure break, subsequent retest and aligned higher-timeframe structure.",
+    DEVELOPING:
+      "Historical APA evidence shows a directional liquidity sweep and structure break, but additional confirmation remains absent.",
+    WAITING_FOR_CONFIRMATION:
+      "Some APA conditions have appeared, but the available historical evidence does not yet establish a complete sequence.",
+    NO_CLEAR_SETUP:
+      "The available evidence does not establish a sufficiently clear directional APA structure.",
+    INSUFFICIENT_DATA:
+      "Insufficient candle data is available for a reliable APA assessment.",
+  };
+
+  return {
+    status,
+    direction,
+    pattern,
+    supportingLevels,
+    supportingEvents,
+    confirmation,
+    explanation: explanations[status],
+    reasons,
+  };
 }
 
 // ============================================================================
@@ -891,19 +1144,21 @@ export function buildInstitutionalSignal(
       ? input.m15Candles.filter(validCandle)
       : validCandles;
 
-  const levels = enoughData
+  const studyHasEnoughData = studyCandles.length >= 30;
+
+  const levels = studyHasEnoughData
     ? getHorizontalLevels(studyCandles)
     : [];
 
-  const sweeps = enoughData
+  const sweeps = studyHasEnoughData
     ? findHistoricalSweeps(studyCandles, levels)
     : [];
 
-  const breaks = enoughData
+  const breaks = studyHasEnoughData
     ? findHistoricalBreaks(studyCandles, levels)
     : [];
 
-  const retests = enoughData
+  const retests = studyHasEnoughData
     ? findRetests(studyCandles, breaks)
     : [];
 
@@ -1009,7 +1264,7 @@ export function buildInstitutionalSignal(
     ? findNearestResistance(levels, effectivePrice)
     : null;
 
-  const fibonacci = enoughData
+  const fibonacci = studyHasEnoughData
     ? buildFibonacciStudy(studyCandles)
     : null;
 
@@ -1080,7 +1335,7 @@ export function buildInstitutionalSignal(
     observations,
 
     dataQuality: {
-      sufficientCandles: enoughData,
+      sufficientCandles: enoughData && studyHasEnoughData,
       confirmedSwings,
       completeStructure:
         d1 !== "neutral" &&
@@ -1090,17 +1345,30 @@ export function buildInstitutionalSignal(
     },
   };
 
+  const setupAssessment = buildSetupAssessment({
+    enoughData: enoughData && studyHasEnoughData,
+    bias,
+    pattern,
+    structure,
+    levels,
+    support,
+    resistance,
+    sweeps,
+    breaks,
+    retests,
+    events,
+  });
+
   return {
-    setup: null,
+    setupAssessment,
     analysis,
 
-    reason: enoughData
-      ? "APA historical analysis completed. Market structure, horizontal levels, liquidity observations, retests and historical Fibonacci study have been assessed."
-      : "APA analysis report generated with limited data. More historical candles are required for a complete assessment.",
+    reason: setupAssessment.explanation,
 
     notes: [
       ...summary,
       ...observations,
+      ...setupAssessment.reasons,
     ],
   };
 }

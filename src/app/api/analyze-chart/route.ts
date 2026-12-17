@@ -256,6 +256,7 @@ export async function POST(request: Request) {
           message:
             "At least 30 M5 candles are required for a complete APA historical study.",
           analysis: null,
+          setupAssessment: null,
           signal: null,
           signals: [],
         },
@@ -311,9 +312,6 @@ export async function POST(request: Request) {
       m15Candles,
     });
 
-    // The analysis engine should always return an analysis object.
-    // Still handle unexpected failures safely.
-
     if (!result.analysis) {
       return NextResponse.json(
         {
@@ -321,6 +319,7 @@ export async function POST(request: Request) {
           strategy: "APA_HORIZONTAL_LEVELS",
           message: result.reason,
           analysis: null,
+          setupAssessment: result.setupAssessment ?? null,
           signal: null,
           signals: [],
           currentPrice,
@@ -358,7 +357,7 @@ export async function POST(request: Request) {
       );
     }
 
-    // 11. PROFESSIONAL APA RESPONSE
+    // 11. APA RESPONSE
 
     const payload = {
       status: "analysis",
@@ -378,6 +377,9 @@ export async function POST(request: Request) {
 
       // Complete historical APA report.
       analysis,
+
+      // New structured APA setup assessment.
+      setupAssessment: result.setupAssessment,
 
       // Convenient fields for dashboard components.
       marketOverview: {
@@ -420,7 +422,7 @@ export async function POST(request: Request) {
 
       mtf,
 
-      // No executable orders are generated.
+      // Historical study only. No executable orders.
       signal: null,
       signals: [],
     };
