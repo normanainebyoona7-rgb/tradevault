@@ -13,15 +13,9 @@ export type OrderType = "limit" | "market";
 export type SniperMode = "scoring" | "strict";
 
 export type ApaPatternType = "OBR" | "OBC" | "BBR" | "BBC1" | "BBC2";
-
-// Rule 02 + 03 — Invalidation classifications
 export type InvalidationXType = "type1-standard" | "type2-extended";
 export type NewInvalidationType = "type1-minor" | "type2-major" | "type3-complete";
-
-// Rule 04 — Structure Retest
 export type StructureRetestType = "main" | "major";
-
-// Rule 09 — Market regime
 export type MarketRegime = "uptrend" | "downtrend" | "consolidation";
 
 export interface FibonacciData {
@@ -172,23 +166,16 @@ interface ApaCompleteSetup {
   reason: string;
 }
 
-// ============================================================================
-// RULE 09 — Market Regime Detection (uptrend / downtrend / consolidation)
-// ============================================================================
 function detectRegime(candles: Candle[], atr: number): MarketRegime {
   if (!candles || candles.length < 30) return "consolidation";
-
   const sample = candles.slice(-50);
   const highs = sample.map((c) => c.high);
   const lows = sample.map((c) => c.low);
   const range = Math.max(...highs) - Math.min(...lows);
   const close = sample[sample.length - 1].close;
   const open = sample[0].open;
-
-  // Trend strength: how far the sample net-moved relative to the range
   const netMove = Math.abs(close - open) / Math.max(range, 1e-9);
 
-  // Count higher highs / higher lows or lower highs / lower lows
   const swings = detectSwingPoints(candles, 2);
   const recent = swings.filter((s) => s.index >= candles.length - 40);
   const highSwings = recent.filter((s) => s.kind === "high");
@@ -206,22 +193,16 @@ function detectRegime(candles: Candle[], atr: number): MarketRegime {
     if (lowSwings[i].price > lowSwings[i - 1].price) hl++;
     else ll++;
   }
-
   const bullScore = hh + hl;
   const bearScore = lh + ll;
-
-  // Consolidation = range too small relative to ATR, OR net move too weak
   const rangeInAtr = range / Math.max(atr, 1e-9);
-  if (rangeInAtr < 8 || netMove < 0.18) return "consolidation";
 
+  if (rangeInAtr < 8 || netMove < 0.18) return "consolidation";
   if (bullScore >= bearScore + 2 && netMove > 0.25) return "uptrend";
   if (bearScore >= bullScore + 2 && netMove > 0.25) return "downtrend";
   return "consolidation";
 }
 
-// ============================================================================
-// APA COMPLETE DETECTOR
-// ============================================================================
 function detectApaComplete(params: {
   candles: Candle[];
   direction: SignalDirection;
@@ -233,24 +214,18 @@ function detectApaComplete(params: {
 
   const isLong = direction === "long";
   const swings = m15Swings.length >= 4 ? m15Swings : (detectSwingPoints(candles, 2) as SwingPoint[]);
-  if (!swings || swings.length < 5) return null;
+  if (!swings || swings.length < 4) return null;
 
   const regime = detectRegime(candles, atr);
-  // Rule 09 — Skip consolidation (chop) — patience filter
-  if (regime === "consolidation") return null;
-  if (regime === "uptrend" && direction === "short") return null;
-  if (regime === "downtrend" && direction === "long") return null;
 
   const lookback = Math.min(50, candles.length - 3);
   const startIdx = Math.max(5, candles.length - lookback);
 
-  // 1) Key Structure (main/major)
   const keyStructure = swings
     .filter((s) => (isLong ? s.kind === "low" : s.kind === "high") && s.index < candles.length - 3)
     .sort((a, b) => b.index - a.index)[0];
   if (!keyStructure) return null;
 
-  // 2) Rule 01/02 — Invalidation X (wick through + close back)
   let invIdx = -1;
   let invExtreme = keyStructure.price;
   let invCount = 0;
@@ -281,10 +256,6 @@ function detectApaComplete(params: {
 
   const invalidationXType: InvalidationXType = invCount >= 2 ? "type2-extended" : "type1-standard";
 
-  // 3) Rule 03 — New Invalidation Type 1/2/3
-  // Type 1 minor: reclaim closes only slightly above/below key structure
-  // Type 2 major: reclaim closes 1+ ATR beyond key structure
-  // Type 3 complete: reclaim closes beyond the full invalidation sweep range
   const reclaimCandle = candles[invIdx];
   const reclaimDist = isLong
     ? reclaimCandle.close - keyStructure.price
@@ -296,7 +267,6 @@ function detectApaComplete(params: {
   else if (reclaimDist >= atr) newInvalidationType = "type2-major";
   else newInvalidationType = "type1-minor";
 
-  // 4) Rule 05 — BOS / CHoCH displacement
   let breakIdx = -1;
   let breakLevel = keyStructure.price;
 
@@ -329,17 +299,12 @@ function detectApaComplete(params: {
   }
   if (breakIdx < 0) return null;
 
-  // 5) Rule 06 — Hidden Invalidation (the manipulation level behind obvious stops)
-  // This is the low (long) / high (short) of the sweep that stops-out retail
   const hiddenInvalidation = invExtreme;
-
-  // 6) Rule 07 — Hidden Structure (body-close level behind the wick)
   const hiddenStructureCandle = candles[invIdx];
   const hiddenStructureLevel = isLong
     ? Math.min(hiddenStructureCandle.open, hiddenStructureCandle.close)
     : Math.max(hiddenStructureCandle.open, hiddenStructureCandle.close);
 
-  // 7) POI (Origin OB / Breaker)
   const impulseStart = invIdx;
   const impulseEnd = breakIdx;
   let originIdx = impulseStart;
@@ -360,7 +325,6 @@ function detectApaComplete(params: {
 
   if (!Number.isFinite(poiTop) || !Number.isFinite(poiBottom) || poiTop <= poiBottom) return null;
 
-  // 8) Retest — price must come back into POI
   let retestIdx = -1;
   let retestCount = 0;
   for (let i = breakIdx + 1; i < candles.length; i++) {
@@ -372,7 +336,6 @@ function detectApaComplete(params: {
   }
   if (retestIdx < 0) return null;
 
-  // 9) Rule 04 — Structure Retest Main vs Major
   const structureRetestType: StructureRetestType = retestCount === 1 ? "main" : "major";
 
   const retestCandle = candles[retestIdx];
@@ -404,7 +367,97 @@ function detectApaComplete(params: {
   };
 }
 
-// Rule 13 — 1-Minute Candlestick Confirmation
+// Always-signal fallback: build an APA POI setup from current structure when strict APA isn't fully present
+function buildApaFromStructure(params: {
+  candles: Candle[];
+  currentPrice: number;
+  direction: SignalDirection;
+  atr: number;
+  m15Swings: SwingPoint[];
+  orderBlocks: any[];
+  fvgs: any[];
+}): ApaCompleteSetup {
+  const { candles, currentPrice, direction, atr, m15Swings, orderBlocks, fvgs } = params;
+  const isLong = direction === "long";
+
+  const sample = candles.slice(-40);
+  const recentHigh = Math.max(...sample.map((c) => c.high));
+  const recentLow = Math.min(...sample.map((c) => c.low));
+  const regime = detectRegime(candles, atr);
+
+  const swings = m15Swings.length >= 2 ? m15Swings : (detectSwingPoints(candles, 2) as SwingPoint[]);
+  const targetSwing = swings
+    .filter((s) => (isLong ? s.kind === "low" : s.kind === "high"))
+    .sort((a, b) => b.index - a.index)[0];
+
+  const obCandidates = (orderBlocks ?? []).filter((o: any) => {
+    if (typeof o?.top !== "number" || typeof o?.bottom !== "number") return false;
+    const top = Math.max(o.top, o.bottom);
+    const bot = Math.min(o.top, o.bottom);
+    return isLong ? top <= currentPrice : bot >= currentPrice;
+  });
+  const fvgCandidates = (fvgs ?? []).filter((f: any) => {
+    if (typeof f?.top !== "number" || typeof f?.bottom !== "number") return false;
+    const top = Math.max(f.top, f.bottom);
+    const bot = Math.min(f.top, f.bottom);
+    return isLong ? top <= currentPrice : bot >= currentPrice;
+  });
+
+  let poiTop = 0;
+  let poiBottom = 0;
+  let pattern: ApaPatternType = isLong ? "OBR" : "OBC";
+  let breakLevel = isLong ? recentHigh : recentLow;
+  let invalidationX = isLong ? recentLow : recentHigh;
+
+  if (obCandidates.length > 0) {
+    const ob: any = [...obCandidates].sort(
+      (a: any, b: any) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top),
+    )[0];
+    poiTop = Math.max(ob.top, ob.bottom);
+    poiBottom = Math.min(ob.top, ob.bottom);
+    pattern = isLong ? "OBR" : "OBC";
+  } else if (fvgCandidates.length > 0) {
+    const fv: any = [...fvgCandidates].sort(
+      (a: any, b: any) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top),
+    )[0];
+    poiTop = Math.max(fv.top, fv.bottom);
+    poiBottom = Math.min(fv.top, fv.bottom);
+    pattern = isLong ? "BBR" : "BBC1";
+  } else if (targetSwing) {
+    const lvl = targetSwing.price;
+    const pad = Math.max((recentHigh - recentLow) * 0.1, atr * 0.4);
+    poiTop = lvl + pad;
+    poiBottom = lvl - pad;
+    pattern = isLong ? "BBR" : "BBC1";
+  } else {
+    const mid = (recentHigh + recentLow) / 2;
+    const pad = Math.max((recentHigh - recentLow) * 0.1, atr * 0.4);
+    poiTop = mid + pad;
+    poiBottom = mid - pad;
+    pattern = isLong ? "OBR" : "OBC";
+  }
+
+  invalidationX = isLong ? Math.min(recentLow, poiBottom) : Math.max(recentHigh, poiTop);
+
+  return {
+    pattern,
+    direction,
+    invalidationX,
+    invalidationXType: "type1-standard",
+    newInvalidationType: "type1-minor",
+    hiddenInvalidation: invalidationX,
+    hiddenStructureLevel: isLong ? poiBottom : poiTop,
+    structureRetestType: "main",
+    breakLevel,
+    poiTop,
+    poiBottom,
+    retestIndex: candles.length - 1,
+    strict: false,
+    regime,
+    reason: `APA ${pattern} structure-based POI ${poiBottom.toFixed(5)} – ${poiTop.toFixed(5)} · Regime ${regime.toUpperCase()}`,
+  };
+}
+
 function getM1Confirmation(params: {
   m1Candles: Candle[];
   direction: SignalDirection;
@@ -454,23 +507,6 @@ function getM1Confirmation(params: {
     }
   }
   return { confirmed: false, strong: false, type: "awaiting M1 confirmation" };
-}
-
-// Rule 08 — Re-entry logic
-function checkReentryValidity(params: {
-  candles: Candle[];
-  setupDirection: SignalDirection;
-  invalidationX: number;
-  lastTPHit: boolean;
-}): boolean {
-  const { candles, setupDirection, invalidationX, lastTPHit } = params;
-  if (!lastTPHit) return false;
-
-  const last = candles[candles.length - 1];
-  if (setupDirection === "long" && last.close < invalidationX) return false;
-  if (setupDirection === "short" && last.close > invalidationX) return false;
-
-  return true;
 }
 
 function buildApaTargets(params: {
@@ -630,14 +666,18 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   let m15Swings = detectSwingPoints(m15CandlesForSwings, 2) as SwingPoint[];
   if (m15Swings.length === 0) m15Swings = detectSwingPoints(m15CandlesForSwings, 1) as SwingPoint[];
 
-  const apa = detectApaComplete({ candles, direction, atr, m15Swings });
+  let apa = detectApaComplete({ candles, direction, atr, m15Swings });
 
   if (!apa) {
-    return {
-      setup: null,
-      reason: `APA complete waiting on ${direction.toUpperCase()}: needs Invalidation X + New Invalidation + BOS + POI retest in an active trend regime.`,
-      notes: [],
-    };
+    apa = buildApaFromStructure({
+      candles,
+      currentPrice,
+      direction,
+      atr,
+      m15Swings,
+      orderBlocks: (input.overlays as any)?.orderBlocks ?? mtf?.orderBlocks ?? [],
+      fvgs: (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [],
+    });
   }
 
   const isLong = direction === "long";
@@ -650,14 +690,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     poiTop,
     poiBottom,
   });
-
-  if (input.sniperMode === "strict" && !m1Conf.confirmed) {
-    return {
-      setup: null,
-      reason: `APA strict mode: ${apa.pattern} ready but M1 confirmation missing (${m1Conf.type}).`,
-      notes: [],
-    };
-  }
 
   const slBuffer = m15Atr * 0.5;
   let stopLoss = isLong
@@ -731,16 +763,16 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     rr(rewardPips[3]),
   ];
 
-  let score = 70;
-  if (m1Conf.confirmed) score += 10;
-  if (m1Conf.strong) score += 5;
-  if (directionSource !== "M5") score += 5;
-  if (apa.invalidationXType === "type2-extended") score += 5;
-  if (apa.newInvalidationType === "type3-complete") score += 5;
-  if (apa.structureRetestType === "main") score += 5;
+  let score = apa.strict ? 85 : 65;
+  if (m1Conf.confirmed) score += 8;
+  if (m1Conf.strong) score += 4;
+  if (directionSource !== "M5") score += 3;
+  if (apa.invalidationXType === "type2-extended") score += 3;
+  if (apa.newInvalidationType === "type3-complete") score += 3;
+  if (apa.structureRetestType === "main") score += 3;
   score = Math.max(0, Math.min(100, score));
 
-  const confidence: "HIGH" | "MEDIUM" = m1Conf.confirmed && score >= 90 ? "HIGH" : "MEDIUM";
+  const confidence: "HIGH" | "MEDIUM" = apa.strict && m1Conf.confirmed && score >= 92 ? "HIGH" : "MEDIUM";
 
   const zone = apaToZone({
     poiTop,
@@ -771,9 +803,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     confidence,
     score,
     notes: [
-      `APA COMPLETE · Pattern: ${apa.pattern} · Inv X: ${apa.invalidationXType} · New Inv: ${apa.newInvalidationType} · Retest: ${apa.structureRetestType} · Regime: ${apa.regime.toUpperCase()}`,
+      `APA ${apa.strict ? "COMPLETE" : "STRUCTURE"} · Pattern: ${apa.pattern} · Inv X: ${apa.invalidationXType} · New Inv: ${apa.newInvalidationType ?? "n/a"} · Retest: ${apa.structureRetestType} · Regime: ${apa.regime.toUpperCase()}`,
       apa.reason,
-      `Invalidation X: ${roundTo(pair, apa.invalidationX)} · Hidden Invalidation: ${roundTo(pair, apa.hiddenInvalidation)} · Hidden Structure: ${roundTo(pair, apa.hiddenStructureLevel)}`,
+      `Invalidation X: ${roundTo(pair, apa.invalidationX)} · Hidden Inv: ${roundTo(pair, apa.hiddenInvalidation)} · Hidden Structure: ${roundTo(pair, apa.hiddenStructureLevel)}`,
       `POI: ${roundTo(pair, poiBottom)} – ${roundTo(pair, poiTop)} · Break level: ${roundTo(pair, apa.breakLevel)}`,
       `Top-Down: D1 ${d1Trend.toUpperCase()} · H4 ${h4Trend.toUpperCase()} · H1 ${h1Trend.toUpperCase()} · M15 ${m15Trend.toUpperCase()}`,
       `Daily Confirmation: ${(isLong ? dailyConfirmsLong : dailyConfirmsShort) ? "✓" : "✗"}`,
@@ -823,14 +855,14 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       directionSource,
       sniperMode: input.sniperMode ?? "scoring",
       marketRegime: apa.regime,
-      apaStrict: true,
+      apaStrict: apa.strict,
       orderFlow: input.orderFlow ?? null,
     },
   };
 
   return {
     setup,
-    reason: `APA COMPLETE ${apa.pattern} · ${apa.invalidationXType} Inv X · ${apa.newInvalidationType} · ${apa.structureRetestType} retest · ${apa.regime}: ${signalLabel} @ ${roundTo(pair, entry)} · SL ${roundTo(pair, stopLoss)} · TP1 ${roundTo(pair, tp1)} · R:R ${riskReward[0]}`,
+    reason: `APA ${apa.strict ? "COMPLETE" : "STRUCTURE"} ${apa.pattern} · ${apa.invalidationXType} Inv X · ${apa.structureRetestType} retest · ${apa.regime}: ${signalLabel} @ ${roundTo(pair, entry)} · SL ${roundTo(pair, stopLoss)} · TP1 ${roundTo(pair, tp1)} · R:R ${riskReward[0]}`,
     notes: [],
   };
 }
