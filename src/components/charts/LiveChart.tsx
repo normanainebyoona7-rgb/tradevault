@@ -36,8 +36,13 @@ import {
 
 const TIMEFRAMES = ["5m", "15m", "1H", "4H", "1D"];
 const TF_SECONDS: Record<string, number> = {
-  "1m": 60, "5m": 300, "15m": 900, "30m": 1800,
-  "1H": 3600, "4H": 14400, "1D": 86400,
+  "1m": 60,
+  "5m": 300,
+  "15m": 900,
+  "30m": 1800,
+  "1H": 3600,
+  "4H": 14400,
+  "1D": 86400,
 };
 const TICK_INTERVAL_MS = 4000;
 
@@ -443,7 +448,8 @@ export function LiveChart({
     }
 
     // =========================================================================
-    // APA STRATEGY PROJECTION BOXES (Grey SL zone + Cyan/Red Reward box + Arrow)
+    // APA STRATEGY PROJECTION VISUALS
+    // Grey SL box + Cyan/Red Reward box + Dashed arrow + Pills + APA badge
     // =========================================================================
     for (const setup of activeSetupRef.current) {
       if (!setup.zone || !Number.isFinite(setup.entryPrice)) continue;
@@ -454,11 +460,11 @@ export function LiveChart({
       const pattern = String(setup.institutional?.pattern ?? "APA").toUpperCase();
       const zoneTf = String(setup.institutional?.zoneTimeframe ?? "5m").toUpperCase();
 
-      // 1. POI zone box
+      // POI zone box
       addBox(startTime, setup.zone.top, setup.zone.bottom, {
-        fill: isLong ? "rgba(16,185,129,0.26)" : "rgba(244,63,94,0.26)",
+        fill: isLong ? "rgba(16,185,129,0.24)" : "rgba(244,63,94,0.24)",
         border: isLong ? "rgba(5,150,105,1)" : "rgba(225,29,72,1)",
-        label: `${zoneTf} ${pattern} ${isLong ? "DEMAND" : "SUPPLY"}${isHistory ? " · AUTO" : ""}${isMarket ? " · IMMEDIATE" : ""}`,
+        label: `${zoneTf} ${pattern} ${isLong ? "POI" : "POI"}${isHistory ? " · AUTO" : ""}${isMarket ? " · IMMEDIATE" : ""}`,
         labelColor: isLong ? "#059669" : "#e11d48",
       });
 
@@ -475,7 +481,6 @@ export function LiveChart({
       const yTP4 = yTP4Raw == null ? null : (yTP4Raw as unknown as number);
 
       if (yEntry != null && ySL != null) {
-        // Projection box spans from entry candle forward like the APA TV screenshots
         const lastCandle = candles[candles.length - 1];
         const xCandleRaw = timeScale.timeToCoordinate(lastCandle.time as UTCTimestamp);
         const xCandle = xCandleRaw == null ? right * 0.55 : (xCandleRaw as unknown as number);
@@ -505,7 +510,7 @@ export function LiveChart({
           host.appendChild(box);
         };
 
-        // APA visuals: SL box is grey (like TV screenshots), reward box is cyan-green for BUY / red-pink for SELL
+        // APA style: grey SL box + cyan/red reward box
         const rewardFill = isLong ? "rgba(56,189,248,0.28)" : "rgba(244,63,94,0.28)";
         const rewardBorder = isLong ? "rgba(14,165,233,0.9)" : "rgba(225,29,72,0.9)";
         const slFill = "rgba(148,163,184,0.38)";
@@ -514,7 +519,7 @@ export function LiveChart({
         drawPositionBox(yEntry, yTP4, rewardFill, rewardBorder);
         drawPositionBox(yEntry, ySL, slFill, slBorder);
 
-        // Entry horizontal line — shows exact signalLabel (BUY / SELL / BUY LIMIT / SELL LIMIT)
+        // Entry line reflects exact signalLabel (BUY / SELL / BUY LIMIT / SELL LIMIT)
         const entryLabel = String(
           setup.signalLabel || (isLong ? "BUY" : "SELL"),
         ).toUpperCase();
@@ -529,7 +534,6 @@ export function LiveChart({
           boxWidth,
         );
 
-        // Dashed TP lines inside the reward box
         drawHorizontalLine(tp1, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
         drawHorizontalLine(tp2, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
         drawHorizontalLine(tp3, "", "#0f766e", true, 1, 6, boxLeft, boxWidth);
@@ -545,7 +549,7 @@ export function LiveChart({
           boxWidth,
         );
 
-        // Dashed diagonal projection arrow Entry -> TP4 (like APA screenshots)
+        // Dashed diagonal arrow Entry -> TP4
         if (yTP4 != null) {
           const x0 = boxLeft + 12;
           const x1 = boxLeft + Math.max(30, boxWidth * 0.38);
@@ -576,7 +580,6 @@ export function LiveChart({
           host.appendChild(tip);
         }
 
-        // Pip distance pills (exact APA style: grey SL pips on top, reward pips bottom, R:R pill)
         const pair = setup.pair;
         const pip = pipSize(pair) || 0.0001;
         const rewardPips = Math.abs(tp4 - setup.entryPrice) / pip;
@@ -619,7 +622,6 @@ export function LiveChart({
           );
         }
 
-        // Right-edge TP / SL labels
         drawHorizontalLine(tp1, "TP1", "#0d9488", true, 1, 6);
         drawHorizontalLine(tp2, "TP2", "#0d9488", true, 1, 6);
         drawHorizontalLine(tp3, "TP3", "#0d9488", true, 1, 6);
@@ -627,7 +629,6 @@ export function LiveChart({
         drawHorizontalLine(setup.stopLossPrice, "SL", "#dc2626", true, 1, 6);
       }
 
-      // Directional arrow at the entry candle
       const lastCandle = candles[candles.length - 1];
       const arrowXRaw = timeScale.timeToCoordinate(lastCandle.time as UTCTimestamp);
       const arrowYRaw = series.priceToCoordinate(setup.entryPrice);
@@ -717,7 +718,6 @@ export function LiveChart({
     };
   }, [drawBoxes]);
 
-  // ---- LOAD SAVED AI SIGNALS FROM HISTORY (always keeps at least 1 most recent) ----
   const loadHistorySignals = useCallback(async (pair: string, tf: string) => {
     try {
       const res = await fetch(
@@ -1553,13 +1553,13 @@ export function LiveChart({
                   ? [{ label: "TP1 · 1:3", value: signal.takeProfit1Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit2Price != null
-                  ? [{ label: "TP2 · 1:4", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP2 · 1:4.5", value: signal.takeProfit2Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit3Price != null
-                  ? [{ label: "TP3 · 1:5", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }]
+                  ? [{ label: "TP3 · 1:6", value: signal.takeProfit3Price, tone: "text-emerald-600 dark:text-emerald-400" }]
                   : []),
                 ...(signal.takeProfit4Price != null
-                  ? [{ label: "TP4 · 1:6.5", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" }]
+                  ? [{ label: "TP4 · 1:8", value: signal.takeProfit4Price, tone: "text-sky-600 dark:text-sky-400" }]
                   : []),
                 { label: "Risk", value: signal.riskPips, tone: "text-foreground", suffix: " pips" },
               ];
