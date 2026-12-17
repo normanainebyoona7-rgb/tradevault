@@ -1,4 +1,3 @@
-
 // src/app/api/analyze-chart/route.ts
 
 import { NextResponse } from "next/server";
@@ -9,6 +8,7 @@ import {
   buildInstitutionalSignal,
   type MTFContext,
   type AnalysisTimeframe,
+  type TradingSignal,
   type UsdStrength,
 } from "@/lib/signal";
 import { getVerifiedPrice } from "@/lib/analysis";
@@ -30,6 +30,16 @@ const USD_MAJORS = [
   "USD/JPY",
   "USD/CHF",
   "USD/CAD",
+];
+
+const VALID_TIMEFRAMES: AnalysisTimeframe[] = [
+  "1m",
+  "5m",
+  "15m",
+  "30m",
+  "1H",
+  "4H",
+  "1D",
 ];
 
 async function buildUsdStrength(): Promise<UsdStrength> {
@@ -98,7 +108,7 @@ async function buildUsdStrength(): Promise<UsdStrength> {
   };
 }
 
-function signalKeyFrom(signal: any, timeframe: string): string {
+function signalKeyFrom(signal: TradingSignal, timeframe: string): string {
   return [
     signal.pair,
     timeframe,
@@ -108,7 +118,7 @@ function signalKeyFrom(signal: any, timeframe: string): string {
   ].join("|");
 }
 
-function isValidLimitSetup(signal: any): boolean {
+function isValidLimitSetup(signal: TradingSignal | null): boolean {
   if (!signal) return false;
 
   if (signal.orderType !== "limit") return false;
@@ -180,7 +190,7 @@ function isValidLimitSetup(signal: any): boolean {
   );
 }
 
-function mapSignal(signal: any) {
+function mapSignal(signal: TradingSignal) {
   return {
     direction: signal.direction,
 
@@ -209,8 +219,8 @@ function mapSignal(signal: any) {
 
     institutional: {
       ...signal.institutional,
-      strategy: "APA_HORIZONTAL_LEVELS",
-      simulatedOnly: true,
+      strategy: "APA_HORIZONTAL_LEVELS" as const,
+      simulatedOnly: true as const,
     },
 
     fibonacci: signal.fibonacci,
@@ -271,7 +281,13 @@ export async function POST(request: Request) {
 
     const pair = String(body.pair || "EUR/USD");
 
-    const timeframe = "5m" as AnalysisTimeframe;
+    const requestedTimeframe = String(body.timeframe || "5m");
+
+    const timeframe: AnalysisTimeframe = VALID_TIMEFRAMES.includes(
+      requestedTimeframe as AnalysisTimeframe,
+    )
+      ? (requestedTimeframe as AnalysisTimeframe)
+      : "5m";
 
     const autoSave = body.autoSave === true;
 
@@ -301,7 +317,7 @@ export async function POST(request: Request) {
       h4Data,
       h1Data,
       m15Data,
-      m5Data,
+      scanData,
       m1Data,
       usdStrength,
     ] = await Promise.all([
@@ -318,14 +334,14 @@ export async function POST(request: Request) {
     const h4Candles = (h4Data.candles ?? []).slice(-200);
     const h1Candles = (h1Data.candles ?? []).slice(-200);
     const m15Candles = (m15Data.candles ?? []).slice(-200);
-    const m5Candles = (m5Data.candles ?? []).slice(-300);
+    const scanCandles = (scanData.candles ?? []).slice(-300);
     const m1Candles = (m1Data.candles ?? []).slice(-200);
 
-    if (m5Candles.length < 20) {
+    if (scanCandles.length < 20) {
       return NextResponse.json(
         {
           status: "neutral",
-          error: "Insufficient M5 data",
+          error: `Insufficient ${timeframe} data`,
           message: "Not enough candles for APA horizontal-level analysis.",
           signal: null,
           signals: [],
@@ -362,14 +378,14 @@ export async function POST(request: Request) {
     // OVERLAYS AND HORIZONTAL-LEVEL ANALYSIS INPUTS
     // --------------------------------------------------
 
-    const m5Overlays = computeOverlays(pair, m5Candles);
+    const scanOverlays = computeOverlays(pair, scanCandles);
 
     const m15Overlays =
       m15Candles.length >= 20
         ? computeOverlays(pair, m15Candles)
         : undefined;
 
-    const vp = (m5Overlays as any).volumeProfile ?? null;
+    const vp = (scanOverlays as any).volumeProfile ?? null;
 
     const mtf: MTFContext = {
       d1Structure,
@@ -382,12 +398,12 @@ export async function POST(request: Request) {
 
       m15Zones: (m15Overlays as any)?.sdZones ?? [],
 
-      fvgs: (m5Overlays as any).fvgs ?? [],
+      fvgs: (scanOverlays as any).fvgs ?? [],
 
-      orderBlocks: (m5Overlays as any).orderBlocks ?? [],
+      orderBlocks: (scanOverlays as any).orderBlocks ?? [],
 
       liquiditySweeps:
-        (m5Overlays as any).liquiditySweeps ?? [],
+        (scanOverlays as any).liquiditySweeps ?? [],
 
       usdStrength,
     };
@@ -400,7 +416,7 @@ export async function POST(request: Request) {
         `H4=${h4Structure.trend} · ` +
         `H1=${h1Structure.trend} · ` +
         `M15=${m15Structure?.trend ?? "n/a"} · ` +
-        `M5 POC=${vp?.poc ?? "n/a"} · ` +
+        `POC=${vp?.poc ?? "n/a"} · ` +
         `tier=${userTier}`,
     );
 
@@ -408,13 +424,13 @@ export async function POST(request: Request) {
     // VERIFIED CURRENT PRICE
     // --------------------------------------------------
 
-    const latestCandle = m5Candles[m5Candles.length - 1];
+    const latestCandle = scanCandles[scanCandles.length - 1];
 
     const currentPrice = latestCandle.close;
 
     const verifiedPrice = await getVerifiedPrice(pair, {
       price: currentPrice,
-      source: m5Data.source,
+      source: scanData.source,
       timeframe,
       time: latestCandle.time,
     });
@@ -423,7 +439,7 @@ export async function POST(request: Request) {
     // ORDER FLOW
     // --------------------------------------------------
 
-    const orderFlow = computeOrderFlow(m5Candles, 20);
+    const orderFlow = computeOrderFlow(scanCandles, 20);
 
     // --------------------------------------------------
     // APA SIGNAL GENERATION
@@ -433,9 +449,9 @@ export async function POST(request: Request) {
       pair,
       timeframe,
 
-      candles: m5Candles,
+      candles: scanCandles,
 
-      overlays: m5Overlays,
+      overlays: scanOverlays,
 
       verifiedPrice,
 

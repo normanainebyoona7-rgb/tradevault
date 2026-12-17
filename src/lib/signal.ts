@@ -1,4 +1,3 @@
-
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
 import type { VerifiedPrice } from "@/lib/analysis";
@@ -40,6 +39,47 @@ export interface FibonacciData {
   tp3: number;
 }
 
+// ----------------------------------------------------------------------------
+// Institutional metadata attached to every APA signal.
+// Replaces the previous `any` so the scanner / analyze-chart / LiveChart
+// can be typed against it.
+// ----------------------------------------------------------------------------
+
+export interface InstitutionalSweep {
+  level: number;
+  extreme: number;
+  index: number;
+}
+
+export interface InstitutionalBreak {
+  level: number;
+  index: number;
+}
+
+export interface InstitutionalMeta {
+  strategy: "APA_HORIZONTAL_LEVELS";
+  pattern: ApaPatternType;
+  strict: boolean;
+  provisional: boolean;
+  poiType: "horizontal-level";
+  entryLevel: "limit";
+  immediate: false;
+  horizontalLevel: number;
+  horizontalLevelType: "high" | "low";
+  horizontalLevelTouches: number;
+  liquiditySweep: InstitutionalSweep | null;
+  breakOfStructure: InstitutionalBreak | null;
+  retestIndex: number | null;
+  m15Trend: string;
+  h1Trend: string;
+  h4Trend: string;
+  d1Trend: string;
+  marketRegime: MarketRegime;
+  sniperMode: SniperMode;
+  orderFlow: OrderFlowSummary | null;
+  simulatedOnly: true;
+}
+
 export interface TradingSignal {
   pair: string;
   timeframe: AnalysisTimeframe;
@@ -60,7 +100,7 @@ export interface TradingSignal {
   notes: string[];
   zone: SupplyDemandZone | null;
   fibonacci: FibonacciData;
-  institutional: any;
+  institutional: InstitutionalMeta;
 }
 
 export interface UsdStrength {
@@ -83,7 +123,7 @@ export interface LockedSetup {
   zoneType: "demand" | "supply";
   createdAt: number;
   originalNotes?: string[];
-  originalInstitutional?: any;
+  originalInstitutional?: InstitutionalMeta;
   originalConfidence?: "HIGH" | "MEDIUM";
   originalScore?: number;
 }
@@ -634,6 +674,41 @@ export function buildInstitutionalSignal(
     "Targets are structural references or clearly identified fallback estimates, not validated forecasts.",
   ];
 
+  const institutional: InstitutionalMeta = {
+    strategy: "APA_HORIZONTAL_LEVELS",
+    pattern,
+    strict,
+    provisional: !strict,
+    poiType: "horizontal-level",
+    entryLevel: "limit",
+    immediate: false,
+    horizontalLevel: roundTo(pair, entryLevel.price),
+    horizontalLevelType: entryLevel.kind,
+    horizontalLevelTouches: entryLevel.touches,
+    liquiditySweep: sweep
+      ? {
+          level: roundTo(pair, sweep.level),
+          extreme: roundTo(pair, sweep.extreme),
+          index: sweep.index,
+        }
+      : null,
+    breakOfStructure: breakData
+      ? {
+          level: roundTo(pair, breakData.level),
+          index: breakData.index,
+        }
+      : null,
+    retestIndex: retestIndex >= 0 ? retestIndex : null,
+    m15Trend,
+    h1Trend,
+    h4Trend,
+    d1Trend,
+    marketRegime: detectRegime(m15Candles),
+    sniperMode: input.sniperMode ?? "scoring",
+    orderFlow: input.orderFlow ?? null,
+    simulatedOnly: true,
+  };
+
   const setup: TradingSignal = {
     pair,
     timeframe: input.timeframe,
@@ -654,40 +729,7 @@ export function buildInstitutionalSignal(
     notes,
     zone,
     fibonacci,
-    institutional: {
-      strategy: "APA_HORIZONTAL_LEVELS",
-      pattern,
-      strict,
-      provisional: !strict,
-      poiType: "horizontal-level",
-      entryLevel: "limit",
-      immediate: false,
-      horizontalLevel: roundTo(pair, entryLevel.price),
-      horizontalLevelType: entryLevel.kind,
-      horizontalLevelTouches: entryLevel.touches,
-      liquiditySweep: sweep
-        ? {
-            level: roundTo(pair, sweep.level),
-            extreme: roundTo(pair, sweep.extreme),
-            index: sweep.index,
-          }
-        : null,
-      breakOfStructure: breakData
-        ? {
-            level: roundTo(pair, breakData.level),
-            index: breakData.index,
-          }
-        : null,
-      retestIndex: retestIndex >= 0 ? retestIndex : null,
-      m15Trend,
-      h1Trend,
-      h4Trend,
-      d1Trend,
-      marketRegime: detectRegime(m15Candles),
-      sniperMode: input.sniperMode ?? "scoring",
-      orderFlow: input.orderFlow ?? null,
-      simulatedOnly: true,
-    },
+    institutional,
   };
 
   return {

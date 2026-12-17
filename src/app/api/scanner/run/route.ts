@@ -8,6 +8,7 @@ import {
   buildInstitutionalSignal,
   type AnalysisTimeframe,
   type MTFContext,
+  type TradingSignal,
 } from "@/lib/signal";
 import { getGlobalConfig } from "@/lib/models/config";
 
@@ -45,7 +46,7 @@ export async function GET() {
     const results: Array<{
       pair: string;
       timeframe: AnalysisTimeframe;
-      analysis: unknown;
+      analysis: TradingSignal | null;
       reason: string;
       notes: string[];
     }> = [];

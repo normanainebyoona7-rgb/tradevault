@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -110,13 +109,28 @@ function numericValue(value: unknown): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
+// ---------------------------------------------------------------------------
+// APA horizontal-level overlay
+//
+// Reads the fields that `buildInstitutionalSignal` in src/lib/signal.ts
+// actually emits:
+//   institutional.horizontalLevel / horizontalLevelType
+//   institutional.breakOfStructure { level, index } | null
+//   institutional.liquiditySweep  { level, extreme, index } | null
+//   setup.zone.top / setup.zone.bottom
+//
+// The previous version read poiTop / poiBottom / breakLevel / m15PoolHigh /
+// m15PoolLow / hiddenStructureLevel — none of which exist on the signal —
+// so it returned [] and no structural lines were drawn.
+// ---------------------------------------------------------------------------
 function getApaLevels(setup: ChartSetup): Array<{
   price: number;
   label: string;
   color: string;
   dashed: boolean;
 }> {
-  const institutional = setup.institutional ?? {};
+  const inst: any = setup.institutional ?? {};
+
   const levels: Array<{
     price: number;
     label: string;
@@ -141,12 +155,24 @@ function getApaLevels(setup: ChartSetup): Array<{
     levels.push({ price, label, color, dashed });
   };
 
-  add(institutional.poiTop, "APA POI HIGH", "#0d9488");
-  add(institutional.poiBottom, "APA POI LOW", "#0d9488");
-  add(institutional.breakLevel, "BREAK LEVEL", "#d97706");
-  add(institutional.m15PoolHigh, "LIQUIDITY HIGH", "#8b5cf6");
-  add(institutional.m15PoolLow, "LIQUIDITY LOW", "#8b5cf6");
-  add(institutional.hiddenStructureLevel, "STRUCTURE", "#64748b");
+  // APA horizontal reference level (the entry anchor)
+  const levelType =
+    typeof inst.horizontalLevelType === "string"
+      ? inst.horizontalLevelType.toUpperCase()
+      : "LEVEL";
+
+  add(inst.horizontalLevel, `APA ${levelType} LEVEL`, "#0d9488");
+
+  // Break of structure
+  add(inst.breakOfStructure?.level, "BREAK LEVEL", "#d97706");
+
+  // Liquidity sweep — the level that was swept, and the extreme wick
+  add(inst.liquiditySweep?.level, "SWEEP LEVEL", "#8b5cf6");
+  add(inst.liquiditySweep?.extreme, "SWEEP EXTREME", "#8b5cf6");
+
+  // POI zone edges (the box is also drawn separately)
+  add(setup.zone?.top, "POI HIGH", "#14b8a6");
+  add(setup.zone?.bottom, "POI LOW", "#14b8a6");
 
   return levels;
 }
