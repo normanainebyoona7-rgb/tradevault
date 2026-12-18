@@ -16,6 +16,7 @@ export interface FibonacciData {
   swingEnd: number;
   range: number;
   direction: SignalDirection;
+  source: "confirmed-swing" | "range-fallback";
   ret_0_5: number;
   ret_0_618: number;
   ext_1_272: number;
@@ -58,26 +59,6 @@ export interface UsdStrength {
   details: { pair: string; d1: string; h4: string; vote: number }[];
 }
 
-export interface LockedSetup {
-  setupId: string;
-  pair: string;
-  direction: "long" | "short";
-  entry: number;
-  stopLoss: number;
-  takeProfit1: number;
-  takeProfit2: number;
-  takeProfit3: number;
-  takeProfit4: number;
-  zoneTop: number;
-  zoneBottom: number;
-  zoneType: "demand" | "supply";
-  createdAt: number;
-  originalConfidence?: "HIGH" | "MEDIUM" | "LOW";
-  originalScore?: number;
-  originalNotes?: string[];
-  originalInstitutional?: any;
-}
-
 export interface MTFContext {
   d1Structure?: any;
   h4Structure?: any;
@@ -110,7 +91,6 @@ export interface InstitutionalSignalInput {
   m15Overlays?: Overlays;
   m1Candles?: Candle[];
   sniperMode?: SniperMode;
-  lockedSetup?: LockedSetup | null;
 }
 
 export interface InstitutionalSignalResult {
@@ -197,52 +177,80 @@ function isNearTrendline(
   return Math.abs(candles[candles.length - 1].close - projected) <= atr * 0.4;
 }
 
-function buildTrendFibonacci(
+export function buildTrendFibonacci(
   candles: Candle[],
   direction: SignalDirection,
   entry: number,
   stopLoss: number,
 ): FibonacciData {
   const swings = detectSwingPoints(candles, 2);
-
-  let swingStart = 0;
-  let swingEnd = 0;
+  let swingStart: number | undefined;
+  let swingEnd: number | undefined;
 
   if (direction === "long") {
-    const lowSwing = [...swings]
-      .filter((s) => s.kind === "low" && s.price <= entry)
-      .sort((a, b) => b.index - a.index)[0];
-    const highSwing = [...swings]
-      .filter((s) => s.kind === "high" && s.price >= entry)
-      .sort((a, b) => b.index - a.index)[0];
+    const highs = swings
+      .filter((swing) => swing.kind === "high" && swing.price >= entry)
+      .sort((a, b) => b.index - a.index);
 
-    swingStart = lowSwing?.price ?? Math.min(...candles.slice(-40).map((c) => c.low));
-    swingEnd =
-      highSwing?.price ??
-      Math.max(...candles.slice(-40).map((c) => c.high), entry + Math.abs(entry - stopLoss) * 2);
+    for (const high of highs) {
+      const low = swings
+        .filter(
+          (swing) =>
+            swing.kind === "low" &&
+            swing.index < high.index &&
+            swing.price <= entry &&
+            swing.price < high.price,
+        )
+        .sort((a, b) => b.index - a.index)[0];
+
+      if (low) {
+        swingStart = low.price;
+        swingEnd = high.price;
+        break;
+      }
+    }
   } else {
-    const highSwing = [...swings]
-      .filter((s) => s.kind === "high" && s.price >= entry)
-      .sort((a, b) => b.index - a.index)[0];
-    const lowSwing = [...swings]
-      .filter((s) => s.kind === "low" && s.price <= entry)
-      .sort((a, b) => b.index - a.index)[0];
+    const lows = swings
+      .filter((swing) => swing.kind === "low" && swing.price <= entry)
+      .sort((a, b) => b.index - a.index);
 
-    swingStart = highSwing?.price ?? Math.max(...candles.slice(-40).map((c) => c.high));
-    swingEnd =
-      lowSwing?.price ??
-      Math.min(...candles.slice(-40).map((c) => c.low), entry - Math.abs(entry - stopLoss) * 2);
+    for (const low of lows) {
+      const high = swings
+        .filter(
+          (swing) =>
+            swing.kind === "high" &&
+            swing.index < low.index &&
+            swing.price >= entry &&
+            swing.price > low.price,
+        )
+        .sort((a, b) => b.index - a.index)[0];
+
+      if (high) {
+        swingStart = high.price;
+        swingEnd = low.price;
+        break;
+      }
+    }
   }
 
-  if (direction === "long" && swingEnd <= swingStart) {
-    swingEnd = swingStart + Math.abs(entry - stopLoss) * 2;
-  }
-  if (direction === "short" && swingEnd >= swingStart) {
-    swingEnd = swingStart - Math.abs(entry - stopLoss) * 2;
+  let source: FibonacciData["source"] = "confirmed-swing";
+  if (swingStart == null || swingEnd == null) {
+    const recent = candles.slice(-40);
+    const recentHigh = Math.max(...recent.map((candle) => candle.high));
+    const recentLow = Math.min(...recent.map((candle) => candle.low));
+    const range = Math.max(recentHigh - recentLow, Math.abs(entry - stopLoss));
+
+    source = "range-fallback";
+    if (direction === "long") {
+      swingStart = entry - range * 0.25;
+      swingEnd = entry + range * 0.75;
+    } else {
+      swingStart = entry + range * 0.25;
+      swingEnd = entry - range * 0.75;
+    }
   }
 
   const range = Math.abs(swingEnd - swingStart);
-  const risk = Math.abs(entry - stopLoss) || 1;
   const dirSign = direction === "long" ? 1 : -1;
 
   const ret_0_5 = swingEnd - dirSign * range * 0.5;
@@ -253,34 +261,22 @@ function buildTrendFibonacci(
   const ext_2_0 = swingStart + dirSign * range * 2.0;
   const ext_2_618 = swingStart + dirSign * range * 2.618;
 
-  const minTp1 = entry + dirSign * risk * 1.5;
-  const minTp2 = entry + dirSign * risk * 2.5;
-  const minTp3 = entry + dirSign * risk * 4.0;
-  const minTp4 = entry + dirSign * risk * 6.0;
-
-  const pick = (fibLevel: number, minR: number) =>
-    direction === "long" ? Math.max(fibLevel, minR) : Math.min(fibLevel, minR);
-
-  const tp1 = pick(ext_1_272, minTp1);
-  const tp2 = pick(ext_1_618, minTp2);
-  const tp3 = pick(ext_2_0, minTp3);
-  const tp4 = pick(ext_2_618, minTp4);
-
   return {
     swingStart,
     swingEnd,
     range,
     direction,
+    source,
     ret_0_5,
     ret_0_618,
     ext_1_272,
     ext_1_618,
     ext_2_0,
     ext_2_618,
-    tp1,
-    tp2,
-    tp3,
-    tp4,
+    tp1: ext_1_272,
+    tp2: ext_1_618,
+    tp3: ext_2_0,
+    tp4: ext_2_618,
   };
 }
 
@@ -375,101 +371,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     return {
       setup: null,
       reason: "Price data is insufficient to calculate valid risk levels.",
-      notes: [],
-    };
-  }
-
-  // ---- LOCKED SETUP BYPASS ----
-  if (input.lockedSetup) {
-    const ls = input.lockedSetup;
-    const zone: SupplyDemandZone = {
-      type: ls.zoneType,
-      top: ls.zoneTop,
-      bottom: ls.zoneBottom,
-      index: 0,
-      formedAt: ls.createdAt,
-      swingHigh: ls.zoneTop,
-      swingLow: ls.zoneBottom,
-      distanceToPrice: Math.abs(currentPrice - ls.entry),
-      atZone: currentPrice >= ls.zoneBottom && currentPrice <= ls.zoneTop,
-    } as SupplyDemandZone;
-
-    const risk = Math.abs(ls.entry - ls.stopLoss);
-    const riskPips = Math.round(risk / pipSize(pair));
-    const toPips = (p: number) => Math.round(Math.abs(p - ls.entry) / pipSize(pair));
-    const rewardPips: [number, number, number, number] = [
-      toPips(ls.takeProfit1),
-      toPips(ls.takeProfit2),
-      toPips(ls.takeProfit3),
-      toPips(ls.takeProfit4),
-    ];
-    const rr = (r: number) => `1:${(r / (riskPips || 1)).toFixed(1)}`;
-    const riskReward: [string, string, string, string] = [
-      rr(rewardPips[0]),
-      rr(rewardPips[1]),
-      rr(rewardPips[2]),
-      rr(rewardPips[3]),
-    ];
-
-    const fib: FibonacciData = {
-      swingStart: ls.entry,
-      swingEnd: ls.takeProfit4,
-      range: Math.abs(ls.takeProfit4 - ls.entry),
-      direction: ls.direction,
-      ret_0_5: ls.entry,
-      ret_0_618: ls.entry,
-      ext_1_272: ls.takeProfit1,
-      ext_1_618: ls.takeProfit2,
-      ext_2_0: ls.takeProfit3,
-      ext_2_618: ls.takeProfit4,
-      tp1: ls.takeProfit1,
-      tp2: ls.takeProfit2,
-      tp3: ls.takeProfit3,
-      tp4: ls.takeProfit4,
-    };
-
-    const created = new Date(ls.createdAt);
-    const hhmm = `${String(created.getUTCHours()).padStart(2, "0")}:${String(created.getUTCMinutes()).padStart(2, "0")} UTC`;
-
-    return {
-      setup: {
-        pair,
-        timeframe: input.timeframe,
-        timestamp: lastCandle.time,
-        direction: ls.direction,
-        orderType: "limit",
-        signalLabel: ls.direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
-        entry: ls.entry,
-        stopLoss: ls.stopLoss,
-        takeProfit1: ls.takeProfit1,
-        takeProfit2: ls.takeProfit2,
-        takeProfit3: ls.takeProfit3,
-        takeProfit4: ls.takeProfit4,
-        riskPips,
-        rewardPips,
-        riskReward,
-        confidence: ls.originalConfidence ?? "MEDIUM",
-        score: ls.originalScore ?? 75,
-        notes: [
-          `🔒 LOCKED SETUP — active since ${hhmm}`,
-          `Same direction/entry/SL/TP as original analyze — cannot flip until TP1, SL, or zone invalidation`,
-          `Setup ID: ${ls.setupId}`,
-          `Entry: ${roundTo(pair, ls.entry)} (limit)`,
-          `SL: ${roundTo(pair, ls.stopLoss)}`,
-          `TP1 ${roundTo(pair, ls.takeProfit1)} · TP2 ${roundTo(pair, ls.takeProfit2)} · TP3 ${roundTo(pair, ls.takeProfit3)} · TP4 ${roundTo(pair, ls.takeProfit4)}`,
-          ...(ls.originalNotes ?? []),
-        ],
-        zone,
-        fibonacci: fib,
-        institutional: {
-          ...(ls.originalInstitutional ?? {}),
-          locked: true,
-          lockedSince: ls.createdAt,
-          lockedSetupId: ls.setupId,
-          sniperMode: mode,
-        },
-      },
-      reason: `Locked setup (${ls.direction}) from ${hhmm} — waiting for TP1 or SL.`,
       notes: [],
     };
   }
@@ -680,6 +581,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (Math.abs(entry - stopLoss) < minDistance) {
     stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
     slBasis = "min-atr-floor";
+  }
+  if (
+    (direction === "long" && stopLoss >= entry) ||
+    (direction === "short" && stopLoss <= entry)
+  ) {
+    stopLoss = direction === "long" ? entry - minDistance : entry + minDistance;
+    slBasis = "directional-atr-fallback";
   }
 
   const fibSourceCandles =
@@ -958,6 +866,8 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       ? "nearest M15 swing beyond zone + 0.75 M15 ATR"
       : slBasis === "zone-edge"
         ? "zone opposite edge + 0.75 M15 ATR buffer"
+        : slBasis === "directional-atr-fallback"
+          ? "1.5 M15 ATR fallback on the invalidation side of entry"
         : "1.5 M15 ATR min-distance floor";
 
   const entryNote =
@@ -1019,6 +929,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 ${roundTo(pair, takeProfit1)} (1.272) · TP2 ${roundTo(pair, takeProfit2)} (1.618) · TP3 ${roundTo(pair, takeProfit3)} (2.0) · TP4 ${roundTo(pair, takeProfit4)} (2.618)`,
+        ...(fib.source === "range-fallback"
+          ? ["Fibonacci levels use the recent range because no confirmed directional swing pair was available."]
+          : []),
         ...(strictFallbackNote ? [strictFallbackNote] : []),
       ],
       zone: chosenZone,

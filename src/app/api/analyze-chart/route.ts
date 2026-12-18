@@ -8,7 +8,6 @@ import {
   type MTFContext,
   type AnalysisTimeframe,
   type UsdStrength,
-  type LockedSetup,
 } from "@/lib/signal";
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
@@ -18,7 +17,6 @@ import { isAdminEmail } from "@/lib/admin";
 import { dbConnect } from "@/lib/db/mongodb";
 import { getGlobalConfig } from "@/lib/models/config";
 import AnalysisEvent from "@/lib/models/analysis-event";
-import ActiveSetup from "@/lib/models/active-setup";
 
 const USD_MAJORS = [
   "EUR/USD",
@@ -120,53 +118,6 @@ export async function POST(request: Request) {
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
 
-    // ---- ACTIVE SETUP LOCK CHECK ----
-    const existing: any = await ActiveSetup.findOne({ pair, status: "active" }).sort({ createdAt: -1 }).lean();
-    let lockedSetup: LockedSetup | null = null;
-    let closeReason: "tp1_hit" | "sl_hit" | "zone_invalidated" | null = null;
-
-    if (existing) {
-      const hitTp1 = existing.direction === "long" ? currentPrice >= existing.takeProfit1 : currentPrice <= existing.takeProfit1;
-      const hitSl = existing.direction === "long" ? currentPrice <= existing.stopLoss : currentPrice >= existing.stopLoss;
-      const zoneBroken =
-        existing.direction === "long"
-          ? currentPrice < existing.zoneBottom
-          : currentPrice > existing.zoneTop;
-
-      if (hitTp1) closeReason = "tp1_hit";
-      else if (hitSl) closeReason = "sl_hit";
-      else if (zoneBroken) closeReason = "zone_invalidated";
-
-      if (closeReason) {
-        await ActiveSetup.updateOne(
-          { _id: existing._id },
-          { $set: { status: "closed", closeReason, closedAt: new Date() } },
-        );
-        console.log(`[analyze-chart] Closed setup ${existing.setupId} (${pair}) — ${closeReason}`);
-      } else {
-        lockedSetup = {
-          setupId: existing.setupId,
-          pair: existing.pair,
-          direction: existing.direction,
-          entry: existing.entry,
-          stopLoss: existing.stopLoss,
-          takeProfit1: existing.takeProfit1,
-          takeProfit2: existing.takeProfit2,
-          takeProfit3: existing.takeProfit3,
-          takeProfit4: existing.takeProfit4,
-          zoneTop: existing.zoneTop,
-          zoneBottom: existing.zoneBottom,
-          zoneType: existing.zoneType,
-          createdAt: new Date(existing.createdAt).getTime(),
-          originalConfidence: existing.originalConfidence,
-          originalScore: existing.originalScore,
-          originalNotes: existing.originalNotes ?? [],
-          originalInstitutional: existing.originalInstitutional ?? {},
-        };
-        console.log(`[analyze-chart] LOCKED active setup ${existing.setupId} (${pair} ${existing.direction})`);
-      }
-    }
-
     const d1Structure = d1Candles.length >= 20 ? detectMarketStructure(d1Candles) : { trend: "neutral" };
     const h4Structure = h4Candles.length >= 20 ? detectMarketStructure(h4Candles) : { trend: "neutral" };
     const h1Structure = h1Candles.length >= 20 ? detectMarketStructure(h1Candles) : { trend: "neutral" };
@@ -201,7 +152,7 @@ export async function POST(request: Request) {
     };
 
     console.log(
-      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · locked=${lockedSetup ? lockedSetup.setupId : "no"} · tier=${userTier}`,
+      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · tier=${userTier}`,
     );
 
     const verifiedPrice = await getVerifiedPrice(pair, {
@@ -226,7 +177,6 @@ export async function POST(request: Request) {
       m15Overlays,
       m1Candles,
       sniperMode: cfg.sniperMode,
-      lockedSetup,
     });
 
     if (!result.setup) {
@@ -240,41 +190,12 @@ export async function POST(request: Request) {
     }
 
     const primary = result.setup;
-    const isNewSetup = !lockedSetup;
-
-    if (isNewSetup) {
-      try {
-        await ActiveSetup.create({
-          pair,
-          setupId: primary.institutional?.setupId || `sd-${Date.now()}`,
-          direction: primary.direction,
-          entry: primary.entry,
-          stopLoss: primary.stopLoss,
-          takeProfit1: primary.takeProfit1,
-          takeProfit2: primary.takeProfit2,
-          takeProfit3: primary.takeProfit3,
-          takeProfit4: primary.takeProfit4,
-          zoneTop: primary.zone?.top ?? primary.entry,
-          zoneBottom: primary.zone?.bottom ?? primary.entry,
-          zoneType: primary.zone?.type ?? (primary.direction === "long" ? "demand" : "supply"),
-          originalConfidence: primary.confidence,
-          originalScore: primary.score,
-          originalNotes: primary.notes,
-          originalInstitutional: primary.institutional,
-          status: "active",
-          closeReason: "",
-          closedAt: null,
-        });
-        console.log(`[analyze-chart] Saved NEW active setup (${pair} ${primary.direction} @ ${primary.entry})`);
-      } catch (e) {
-        console.error("[analyze-chart] Failed to save active setup:", e);
-      }
-    }
+    const setupId = primary.institutional?.setupId || `sd-${Date.now()}`;
 
     const mapSignal = (s: any) => ({
       direction: s.direction,
       orderType: s.orderType,
-      orderTypeDescription: lockedSetup ? "Locked active setup" : "Place Pending Limit Order",
+      orderTypeDescription: "Place Pending Limit Order",
       signalLabel: s.signalLabel,
       entryPrice: s.entry,
       stopLossPrice: s.stopLoss,
@@ -290,14 +211,13 @@ export async function POST(request: Request) {
       notes: s.notes,
       institutional: s.institutional,
       fibonacci: s.fibonacci,
-      setupId: lockedSetup ? lockedSetup.setupId : `sd-${Date.now()}`,
+      setupId,
       zone: s.zone,
-      locked: !!lockedSetup,
     });
 
     const payload = {
       status: "signal",
-      analysis: `🎯 ${primary.signalLabel}${lockedSetup ? " (LOCKED)" : ""}\nEntry: ${primary.entry}\nSL: ${primary.stopLoss}\nTP1: ${primary.takeProfit1}`,
+      analysis: `🎯 ${primary.signalLabel}\nEntry: ${primary.entry}\nSL: ${primary.stopLoss}\nTP1: ${primary.takeProfit1}`,
       mtf,
       signal: mapSignal(primary),
       signals: [mapSignal(primary)],
