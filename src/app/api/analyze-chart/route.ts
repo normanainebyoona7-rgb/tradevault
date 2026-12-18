@@ -202,7 +202,6 @@ export async function POST(request: Request) {
       takeProfit1Price: s.takeProfit1,
       takeProfit2Price: s.takeProfit2,
       takeProfit3Price: s.takeProfit3,
-      takeProfit4Price: s.takeProfit4,
       riskPips: s.riskPips,
       rewardPips: s.rewardPips,
       riskReward: s.riskReward,

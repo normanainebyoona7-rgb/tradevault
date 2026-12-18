@@ -45,7 +45,7 @@ export function tierRank(tier: Tier): number {
 
 // free -> entry + SL only
 // vip  -> entry + SL + TP1 + TP2
-// vvip -> entry + SL + TP1..TP4 + risk management (if present)
+// vvip -> entry + SL + TP1..TP3 + risk management (if present)
 export function gateSignal(payload: any, tier: Tier): any {
   if (!payload?.signal) return payload;
 

@@ -35,6 +35,7 @@ require.extensions[".ts"] = (module, filename) => {
 
 const {
   buildInstitutionalSignal,
+  buildRiskRewardTargets,
   buildTrendFibonacci,
 } = require("./src/lib/signal.ts");
 const { computeVolumeProfile } = require("./src/lib/overlays.ts");
@@ -79,11 +80,13 @@ const longFib = buildTrendFibonacci(
 );
 assert.equal(longFib.source, "confirmed-swing");
 assert.ok(longFib.swingStart < longFib.swingEnd);
-assert.equal(longFib.tp1, longFib.swingStart + longFib.range * 1.272);
-assert.ok(longFib.tp1 > 104.5, "long extensions must be above the entry");
-assert.ok(longFib.tp1 < longFib.tp2);
-assert.ok(longFib.tp2 < longFib.tp3);
-assert.ok(longFib.tp3 < longFib.tp4);
+assert.equal(
+  longFib.ext_1_272,
+  longFib.swingStart + longFib.range * 1.272,
+);
+assert.ok(longFib.ext_1_272 < longFib.ext_1_618);
+assert.ok(longFib.ext_1_618 < longFib.ext_2_0);
+assert.ok(longFib.ext_2_0 < longFib.ext_2_618);
 
 const shortCandles = makeSwingCandles(
   swingCloses.map((close) => 200 - close),
@@ -97,11 +100,32 @@ const shortFib = buildTrendFibonacci(
 );
 assert.equal(shortFib.source, "confirmed-swing");
 assert.ok(shortFib.swingStart > shortFib.swingEnd);
-assert.equal(shortFib.tp1, shortFib.swingStart - shortFib.range * 1.272);
-assert.ok(shortFib.tp1 < 95.5, "short extensions must be below the entry");
-assert.ok(shortFib.tp1 > shortFib.tp2);
-assert.ok(shortFib.tp2 > shortFib.tp3);
-assert.ok(shortFib.tp3 > shortFib.tp4);
+assert.equal(
+  shortFib.ext_1_272,
+  shortFib.swingStart - shortFib.range * 1.272,
+);
+assert.ok(shortFib.ext_1_272 > shortFib.ext_1_618);
+assert.ok(shortFib.ext_1_618 > shortFib.ext_2_0);
+assert.ok(shortFib.ext_2_0 > shortFib.ext_2_618);
+
+const longRiskTargets = buildRiskRewardTargets(
+  1.1,
+  1.099,
+  "long",
+  "EUR/USD",
+);
+assert.deepEqual(longRiskTargets, [1.101, 1.102, 1.103]);
+const shortRiskTargets = buildRiskRewardTargets(
+  1.1,
+  1.101,
+  "short",
+  "EUR/USD",
+);
+assert.deepEqual(shortRiskTargets, [1.099, 1.098, 1.097]);
+assert.deepEqual(
+  buildRiskRewardTargets(3750, 3749.9, "long", "XAU/USD"),
+  [3750.1, 3750.2, 3750.3],
+);
 
 const rangeFallbackFib = buildTrendFibonacci(
   makeSwingCandles(Array(20).fill(100)),
@@ -111,7 +135,7 @@ const rangeFallbackFib = buildTrendFibonacci(
   "EUR/USD",
 );
 assert.equal(rangeFallbackFib.source, "range-fallback");
-assert.ok(rangeFallbackFib.tp1 > 100);
+assert.ok(rangeFallbackFib.ext_1_272 > 100);
 
 const narrowGoldCandles = makeSwingCandles(
   [3749.99, 3750, 3750.01, 3750, 3749.99, 3750, 3750.01, 3750.02, 3750.01, 3750, 3750.01, 3750.02, 3750.01, 3750, 3749.99, 3750],
@@ -128,10 +152,10 @@ const narrowGoldFib = buildTrendFibonacci(
   "XAU/USD",
 );
 const roundedGoldTargets = [
-  narrowGoldFib.tp1,
-  narrowGoldFib.tp2,
-  narrowGoldFib.tp3,
-  narrowGoldFib.tp4,
+  narrowGoldFib.ext_1_272,
+  narrowGoldFib.ext_1_618,
+  narrowGoldFib.ext_2_0,
+  narrowGoldFib.ext_2_618,
 ].map((target) => Number(target.toFixed(2)));
 assert.equal(narrowGoldFib.source, "range-fallback");
 assert.ok(
@@ -229,8 +253,12 @@ assert.ok(
 );
 assert.ok(result.setup.stopLoss < result.setup.entry, "long stops must remain below entry");
 assert.ok(
-  result.setup.takeProfit1 > result.setup.entry,
-  "long Fibonacci targets must remain above entry",
+  result.setup.takeProfit1 > result.setup.entry &&
+    result.setup.takeProfit1 < result.setup.takeProfit2 &&
+    result.setup.takeProfit2 < result.setup.takeProfit3,
+  "long risk/reward targets must increase in price toward TP3",
 );
+assert.deepEqual(result.setup.riskReward, ["1:1.0", "1:2.0", "1:3.0"]);
+assert.equal(result.setup.rewardPips.length, 3);
 
 console.log("Signal model checks passed.");

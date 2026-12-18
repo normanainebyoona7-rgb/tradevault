@@ -23,10 +23,6 @@ export interface FibonacciData {
   ext_1_618: number;
   ext_2_0: number;
   ext_2_618: number;
-  tp1: number;
-  tp2: number;
-  tp3: number;
-  tp4: number;
 }
 
 export interface TradingSignal {
@@ -41,10 +37,9 @@ export interface TradingSignal {
   takeProfit1: number;
   takeProfit2: number;
   takeProfit3: number;
-  takeProfit4: number;
   riskPips: number;
-  rewardPips: [number, number, number, number];
-  riskReward: [string, string, string, string];
+  rewardPips: [number, number, number];
+  riskReward: [string, string, string];
   confidence: "HIGH" | "MEDIUM" | "LOW";
   score: number;
   notes: string[];
@@ -280,11 +275,27 @@ export function buildTrendFibonacci(
     ext_1_618,
     ext_2_0,
     ext_2_618,
-    tp1: ext_1_272,
-    tp2: ext_1_618,
-    tp3: ext_2_0,
-    tp4: ext_2_618,
   };
+}
+
+export function buildRiskRewardTargets(
+  entry: number,
+  stopLoss: number,
+  direction: SignalDirection,
+  pair: string,
+): [number, number, number] {
+  const roundedEntry = roundTo(pair, entry);
+  const roundedStopLoss = roundTo(pair, stopLoss);
+  const risk = Math.abs(roundedEntry - roundedStopLoss);
+  const directionSign = direction === "long" ? 1 : -1;
+  const targetAtRiskMultiple = (multiple: number) =>
+    roundTo(pair, roundedEntry + directionSign * risk * multiple);
+
+  return [
+    targetAtRiskMultiple(1),
+    targetAtRiskMultiple(2),
+    targetAtRiskMultiple(3),
+  ];
 }
 
 function getCandleConfirmation(
@@ -611,26 +622,29 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     pair,
   );
 
-  const takeProfit1 = fib.tp1;
-  const takeProfit2 = fib.tp2;
-  const takeProfit3 = fib.tp3;
-  const takeProfit4 = fib.tp4;
-
-  const risk = Math.abs(entry - stopLoss);
+  const [takeProfit1, takeProfit2, takeProfit3] = buildRiskRewardTargets(
+    entry,
+    stopLoss,
+    direction,
+    pair,
+  );
+  const roundedEntry = roundTo(pair, entry);
+  const roundedStopLoss = roundTo(pair, stopLoss);
+  const risk = Math.abs(roundedEntry - roundedStopLoss);
   const riskPips = Math.round(risk / pipSize(pair));
-  const toPips = (p: number) => Math.round(Math.abs(p - entry) / pipSize(pair));
-  const rewardPips: [number, number, number, number] = [
+  const toPips = (p: number) =>
+    Math.round(Math.abs(p - roundedEntry) / pipSize(pair));
+  const rewardPips: [number, number, number] = [
     toPips(takeProfit1),
     toPips(takeProfit2),
     toPips(takeProfit3),
-    toPips(takeProfit4),
   ];
-  const rr = (r: number) => `1:${(r / (riskPips || 1)).toFixed(1)}`;
-  const riskReward: [string, string, string, string] = [
-    rr(rewardPips[0]),
-    rr(rewardPips[1]),
-    rr(rewardPips[2]),
-    rr(rewardPips[3]),
+  const rr = (target: number) =>
+    `1:${(Math.abs(target - roundedEntry) / risk).toFixed(1)}`;
+  const riskReward: [string, string, string] = [
+    rr(takeProfit1),
+    rr(takeProfit2),
+    rr(takeProfit3),
   ];
 
   const session = getSession();
@@ -784,7 +798,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     (direction === "long" && premiumDiscountZone === "discount") ||
     (direction === "short" && premiumDiscountZone === "premium");
   const midEntry = entryLevel === "mid" || entryLevel === "poc";
-  const rrOk = rewardPips[0] >= riskPips * 2;
+  const rrOk = rewardPips[2] >= riskPips * 2;
   const gates = {
     biasAligned,
     macroAligned,
@@ -920,7 +934,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       takeProfit1: roundTo(pair, takeProfit1),
       takeProfit2: roundTo(pair, takeProfit2),
       takeProfit3: roundTo(pair, takeProfit3),
-      takeProfit4: roundTo(pair, takeProfit4),
       riskPips,
       rewardPips,
       riskReward,
@@ -941,7 +954,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         `Confluence: HTF ${macroAligned ? "yes" : "no"} · M15 ${m15Aligned ? "yes" : "no"} · sweep ${recentSweep ? "yes" : "no"} · FVG ${hasFvgOverlap ? "yes" : "no"} · OB ${hasObOverlap ? "yes" : "no"} · volume ${volumeStrong ? "yes" : "no"} · POC-in-zone ${pocAligned ? "yes" : "no"}`,
         `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
-        `TP1 ${roundTo(pair, takeProfit1)} (1.272) · TP2 ${roundTo(pair, takeProfit2)} (1.618) · TP3 ${roundTo(pair, takeProfit3)} (2.0) · TP4 ${roundTo(pair, takeProfit4)} (2.618)`,
+        `Risk/reward targets: TP1 ${roundTo(pair, takeProfit1)} (${riskReward[0]}) · TP2 ${roundTo(pair, takeProfit2)} (${riskReward[1]}) · TP3 ${roundTo(pair, takeProfit3)} (${riskReward[2]})`,
         ...(fib.source === "range-fallback"
           ? ["Fibonacci levels use a precision-safe recent-range fallback because no sufficiently wide confirmed directional swing pair was available."]
           : []),
@@ -959,10 +972,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         ext_1_618: roundTo(pair, fib.ext_1_618),
         ext_2_0: roundTo(pair, fib.ext_2_0),
         ext_2_618: roundTo(pair, fib.ext_2_618),
-        tp1: roundTo(pair, fib.tp1),
-        tp2: roundTo(pair, fib.tp2),
-        tp3: roundTo(pair, fib.tp3),
-        tp4: roundTo(pair, fib.tp4),
       },
       institutional: {
         analysisTimeframe: "1H",

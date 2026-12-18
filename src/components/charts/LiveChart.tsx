@@ -746,18 +746,18 @@ export function LiveChart({
 
       const targetLevels = [
         {
-          price: setup.fibonacci?.ext_1_272 ?? setup.takeProfit1Price,
-          label: "TP1 · Fib 1.272",
+          price: setup.takeProfit1Price,
+          label: "TP1",
           color: "#0d9488",
         },
         {
-          price: setup.fibonacci?.ext_1_618 ?? setup.takeProfit2Price,
-          label: "TP2 · Fib 1.618",
+          price: setup.takeProfit2Price,
+          label: "TP2",
           color: "#0d9488",
         },
         {
-          price: setup.fibonacci?.ext_2_0 ?? setup.takeProfit3Price,
-          label: "TP3 · Fib 2.0",
+          price: setup.takeProfit3Price,
+          label: "TP3",
           color: "#0284c7",
         },
       ]
@@ -2098,6 +2098,7 @@ export function LiveChart({
                 value: any;
                 tone: string;
                 suffix?: string;
+                riskReward?: string;
               }> = [
                 {
                   label: "Simulated entry",
@@ -2112,27 +2113,30 @@ export function LiveChart({
                 ...(signal.takeProfit1Price != null
                   ? [
                       {
-                        label: "TP1 · Fib 1.272",
+                        label: "TP1",
                         value: signal.takeProfit1Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
+                        riskReward: signal.riskReward?.[0],
                       },
                     ]
                   : []),
                 ...(signal.takeProfit2Price != null
                   ? [
                       {
-                        label: "TP2 · Fib 1.618",
+                        label: "TP2",
                         value: signal.takeProfit2Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
+                        riskReward: signal.riskReward?.[1],
                       },
                     ]
                   : []),
                 ...(signal.takeProfit3Price != null
                   ? [
                       {
-                        label: "TP3 · Fib 2.0",
+                        label: "TP3",
                         value: signal.takeProfit3Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
+                        riskReward: signal.riskReward?.[2],
                       },
                     ]
                   : []),
@@ -2210,6 +2214,11 @@ export function LiveChart({
                                   Number(item.value),
                                 )}
                         </div>
+                        {item.riskReward && (
+                          <div className="text-[10px] text-muted-foreground">
+                            R:R {item.riskReward}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
