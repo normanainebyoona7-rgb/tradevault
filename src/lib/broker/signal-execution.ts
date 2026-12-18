@@ -198,7 +198,6 @@ export async function createExecutableSignal(input: {
       signal = await Signal.create({
         pair: levels.pair,
         direction: levels.direction,
-        orderType: levels.orderType,
         entry: String(levels.entry),
         stopLoss: String(levels.stopLoss),
         takeProfit1: String(levels.takeProfit1),
@@ -211,6 +210,7 @@ export async function createExecutableSignal(input: {
         expiresAt: input.expiresAt ?? new Date(Date.now() + 4 * 60 * 60 * 1000),
         dedupeKey,
         ...input.metadata,
+        orderType: levels.orderType,
       });
     } catch (error: any) {
       if (dedupeKey && error?.code === 11000) {

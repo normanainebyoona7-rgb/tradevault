@@ -1,8 +1,8 @@
 // src/app/api/analyze-chart/route.ts
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { getCandlesWithSource } from "@/lib/data/candles";
-import { computeOverlays } from "@/lib/overlays";
+import { getCandlesWithSource, getClosedCandles } from "@/lib/data/candles";
+import { computeOverlays, computeVolumeProfile } from "@/lib/overlays";
 import {
   buildInstitutionalSignal,
   type MTFContext,
@@ -103,16 +103,16 @@ export async function POST(request: Request) {
       getCandlesWithSource(pair, "1H", 200),
       getCandlesWithSource(pair, "15m", 200),
       getCandlesWithSource(pair, timeframe, 300),
-      getCandlesWithSource(pair, "1m", 200),
+      getCandlesWithSource(pair, "1m", 1500),
       buildUsdStrength(),
     ]);
 
-    const d1Candles = (d1Data.candles ?? []).slice(-200);
-    const h4Candles = (h4Data.candles ?? []).slice(-200);
-    const h1Candles = (h1Data.candles ?? []).slice(-200);
-    const m15Candles = (m15Data.candles ?? []).slice(-200);
-    const m5Candles = (m5Data.candles ?? []).slice(-300);
-    const m1Candles = (m1Data.candles ?? []).slice(-200);
+    const d1Candles = getClosedCandles(d1Data.candles ?? [], "1D").slice(-200);
+    const h4Candles = getClosedCandles(h4Data.candles ?? [], "4H").slice(-200);
+    const h1Candles = getClosedCandles(h1Data.candles ?? [], "1H").slice(-200);
+    const m15Candles = getClosedCandles(m15Data.candles ?? [], "15m").slice(-200);
+    const m5Candles = getClosedCandles(m5Data.candles ?? [], "5m").slice(-300);
+    const m1Candles = getClosedCandles(m1Data.candles ?? [], "1m").slice(-1500);
 
     if (m5Candles.length < 20) {
       return NextResponse.json({ error: "Insufficient M5 data" }, { status: 409 });
@@ -172,17 +172,28 @@ export async function POST(request: Request) {
     const h1Structure = h1Candles.length >= 20 ? detectMarketStructure(h1Candles) : { trend: "neutral" };
     const m15Structure = m15Candles.length >= 20 ? detectMarketStructure(m15Candles) : undefined;
 
-    const m5Overlays = computeOverlays(pair, m5Candles);
+    const profileCandles = m1Candles.length >= 20 ? m1Candles : m5Candles;
+    const profileTimeframe = m1Candles.length >= 20 ? "1m" : "5m";
+    const m5Overlays = {
+      ...computeOverlays(pair, m5Candles),
+      volumeProfile: computeVolumeProfile(profileCandles, profileTimeframe),
+    };
     const m15Overlays =
       m15Candles.length >= 20 ? computeOverlays(pair, m15Candles) : undefined;
+    const h1Overlays =
+      h1Candles.length >= 20 ? computeOverlays(pair, h1Candles) : undefined;
 
     const mtf: MTFContext = {
       d1Structure,
       h4Structure,
       h1Structure,
-      h1Zones: (m5Overlays as any).sdZones ?? [],
+      h1Zones: h1Overlays?.sdZones ?? [],
+      h1OrderBlocks: h1Overlays?.orderBlocks ?? [],
+      h1Fvgs: h1Overlays?.fvgs ?? [],
       m15Structure,
       m15Zones: (m15Overlays as any)?.sdZones ?? [],
+      m15OrderBlocks: m15Overlays?.orderBlocks ?? [],
+      m15Fvgs: m15Overlays?.fvgs ?? [],
       fvgs: (m5Overlays as any).fvgs ?? [],
       orderBlocks: (m5Overlays as any).orderBlocks ?? [],
       liquiditySweeps: (m5Overlays as any).liquiditySweeps ?? [],

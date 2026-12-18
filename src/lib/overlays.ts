@@ -86,7 +86,8 @@ export interface VolumeProfile {
   val: number;
   totalVolume: number;
   valueAreaPercent: number;
-  source: "feed-volume" | "range-proxy";
+  source: "ohlcv-estimate" | "bar-count-proxy";
+  timeframe?: string;
 }
 
 export interface Overlays {
@@ -418,7 +419,10 @@ function calcLargeRangeCandles(candles: Candle[]): LargeRangeMarker[] {
 
 // ===== VOLUME PROFILE =====
 
-function calcVolumeProfile(candles: Candle[]): VolumeProfile | null {
+export function computeVolumeProfile(
+  candles: Candle[],
+  timeframe?: string,
+): VolumeProfile | null {
   if (candles.length === 0) return null;
 
   const low = Math.min(...candles.map((c) => c.low));
@@ -427,7 +431,7 @@ function calcVolumeProfile(candles: Candle[]): VolumeProfile | null {
     return null;
   }
 
-  const binCount = 36;
+  const binCount = 48;
   const step = (high - low) / binCount;
   const bins: VolumeProfileBin[] = Array.from({ length: binCount }, (_, i) => ({
     price: low + step * (i + 0.5),
@@ -440,21 +444,21 @@ function calcVolumeProfile(candles: Candle[]): VolumeProfile | null {
   );
 
   for (const candle of candles) {
-    const range = candle.high - candle.low;
-    if (range <= 0) continue;
-    const weight = hasFeedVolume ? Math.max(0, candle.volume) : 1;
+    const volume = hasFeedVolume
+      ? Number.isFinite(candle.volume) && candle.volume > 0
+        ? candle.volume
+        : 0
+      : 1;
+    if (volume === 0) continue;
 
-    for (let i = 0; i < bins.length; i++) {
-      const bottom = low + i * step;
-      const top = bottom + step;
-      const overlap = Math.min(candle.high, top) - Math.max(candle.low, bottom);
-      if (overlap <= 0) continue;
-
-      const volume = weight * (overlap / range);
-      bins[i].volume += volume;
-      if (candle.is_green) bins[i].buyVolume += volume;
-      else bins[i].sellVolume += volume;
-    }
+    const representativePrice = (candle.high + candle.low + candle.close) / 3;
+    const binIndex = Math.max(
+      0,
+      Math.min(binCount - 1, Math.floor((representativePrice - low) / step)),
+    );
+    bins[binIndex].volume += volume;
+    if (candle.close >= candle.open) bins[binIndex].buyVolume += volume;
+    else bins[binIndex].sellVolume += volume;
   }
 
   const totalVolume = bins.reduce((sum, bin) => sum + bin.volume, 0);
@@ -491,7 +495,8 @@ function calcVolumeProfile(candles: Candle[]): VolumeProfile | null {
     val: low + lowIndex * step,
     totalVolume,
     valueAreaPercent,
-    source: hasFeedVolume ? "feed-volume" : "range-proxy",
+    source: hasFeedVolume ? "ohlcv-estimate" : "bar-count-proxy",
+    ...(timeframe ? { timeframe } : {}),
   };
 }
 
@@ -592,7 +597,7 @@ export function computeOverlays(pair: string, candles: Candle[]): Overlays {
 
   // ===== LARGE RANGE MARKERS =====
   const largeRangeCandles = calcLargeRangeCandles(candles);
-  const volumeProfile = calcVolumeProfile(candles);
+  const volumeProfile = computeVolumeProfile(candles);
 
   // ===== ICT STRUCTURE =====
   const structure = detectMarketStructure(candles);
