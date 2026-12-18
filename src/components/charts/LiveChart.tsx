@@ -58,6 +58,13 @@ export type ViewerRole = "admin" | "vvip" | "vip" | "free";
 interface ChartSetup {
   pair: string;
   direction: "long" | "short";
+  fibonacci?: {
+    ret_0_5: number;
+    ret_0_618: number;
+    ext_1_272: number;
+    ext_1_618: number;
+    ext_2_0: number;
+  };
   zone?: {
     top: number;
     bottom: number;
@@ -69,7 +76,6 @@ interface ChartSetup {
   takeProfit1Price: number;
   takeProfit2Price?: number | null;
   takeProfit3Price?: number | null;
-  fibonacci?: any;
   institutional?: any;
   notes?: string[];
   orderType?: string;
@@ -739,9 +745,21 @@ export function LiveChart({
       }
 
       const targetLevels = [
-        { price: setup.takeProfit1Price, label: "TP1", color: "#0d9488" },
-        { price: setup.takeProfit2Price, label: "TP2", color: "#0d9488" },
-        { price: setup.takeProfit3Price, label: "TP3", color: "#0284c7" },
+        {
+          price: setup.fibonacci?.ext_1_272 ?? setup.takeProfit1Price,
+          label: "TP1 · Fib 1.272",
+          color: "#0d9488",
+        },
+        {
+          price: setup.fibonacci?.ext_1_618 ?? setup.takeProfit2Price,
+          label: "TP2 · Fib 1.618",
+          color: "#0d9488",
+        },
+        {
+          price: setup.fibonacci?.ext_2_0 ?? setup.takeProfit3Price,
+          label: "TP3 · Fib 2.0",
+          color: "#0284c7",
+        },
       ]
         .filter(
           (level) =>
@@ -795,6 +813,23 @@ export function LiveChart({
           "rgba(148,163,184,0.20)",
           "#64748b",
         );
+
+        if (setup.fibonacci) {
+          drawHorizontalLine(
+            setup.fibonacci.ret_0_5,
+            "Fib 0.5 retracement",
+            "#8b5cf6",
+            true,
+            1,
+          );
+          drawHorizontalLine(
+            setup.fibonacci.ret_0_618,
+            "Fib 0.618 retracement",
+            "#a78bfa",
+            true,
+            1,
+          );
+        }
 
         drawHorizontalLine(
           setup.entryPrice,
