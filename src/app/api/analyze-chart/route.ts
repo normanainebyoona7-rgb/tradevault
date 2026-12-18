@@ -21,10 +21,14 @@ import AnalysisEvent from "@/lib/models/analysis-event";
 import ActiveSetup from "@/lib/models/active-setup";
 
 const USD_MAJORS = [
-  "EUR/USD", "GBP/USD", "AUD/USD", "NZD/USD", "USD/JPY", "USD/CHF", "USD/CAD",
+  "EUR/USD",
+  "GBP/USD",
+  "AUD/USD",
+  "NZD/USD",
+  "USD/JPY",
+  "USD/CHF",
+  "USD/CAD",
 ];
-
-const LOCK_MAX_AGE_HOURS = 6;
 
 async function buildUsdStrength(): Promise<UsdStrength> {
   const results = await Promise.all(
@@ -56,7 +60,9 @@ async function buildUsdStrength(): Promise<UsdStrength> {
   );
 
   const score = results.reduce((s, r) => s + r.vote, 0);
-  const bias: UsdStrength["bias"] = score >= 4 ? "usd-strong" : score <= -4 ? "usd-weak" : "mixed";
+  const bias: UsdStrength["bias"] =
+    score >= 4 ? "usd-strong" : score <= -4 ? "usd-weak" : "mixed";
+
   return { score, bias, details: results };
 }
 
@@ -81,8 +87,10 @@ export async function POST(request: Request) {
     const timeframe = "5m" as AnalysisTimeframe;
 
     const userId =
-      (session as any)?.userId || (session as any)?.id ||
-      (session as any)?.user?._id || (session as any)?._id;
+      (session as any)?.userId ||
+      (session as any)?.id ||
+      (session as any)?.user?._id ||
+      (session as any)?._id;
     const userTier = await resolveTierFromDb(String(userId || ""));
 
     if (!PAIRS.includes(pair)) {
@@ -113,30 +121,28 @@ export async function POST(request: Request) {
     const currentPrice = m5Candles[m5Candles.length - 1].close;
 
     // ---- ACTIVE SETUP LOCK CHECK ----
-    const existing: any = await ActiveSetup.findOne({ pair, status: "active" })
-      .sort({ createdAt: -1 })
-      .lean();
+    const existing: any = await ActiveSetup.findOne({ pair, status: "active" }).sort({ createdAt: -1 }).lean();
     let lockedSetup: LockedSetup | null = null;
-    let closeReason: "tp1_hit" | "sl_hit" | "zone_invalidated" | "stale" | null = null;
+    let closeReason: "tp1_hit" | "sl_hit" | "zone_invalidated" | null = null;
 
     if (existing) {
-      const ageHours = (Date.now() - new Date(existing.createdAt).getTime()) / (1000 * 60 * 60);
-
       const hitTp1 = existing.direction === "long" ? currentPrice >= existing.takeProfit1 : currentPrice <= existing.takeProfit1;
       const hitSl = existing.direction === "long" ? currentPrice <= existing.stopLoss : currentPrice >= existing.stopLoss;
-      const zoneBroken = existing.direction === "long" ? currentPrice < existing.zoneBottom : currentPrice > existing.zoneTop;
+      const zoneBroken =
+        existing.direction === "long"
+          ? currentPrice < existing.zoneBottom
+          : currentPrice > existing.zoneTop;
 
       if (hitTp1) closeReason = "tp1_hit";
       else if (hitSl) closeReason = "sl_hit";
       else if (zoneBroken) closeReason = "zone_invalidated";
-      else if (ageHours > LOCK_MAX_AGE_HOURS) closeReason = "stale";
 
       if (closeReason) {
         await ActiveSetup.updateOne(
           { _id: existing._id },
-          { $set: { status: "closed", closeReason: closeReason === "stale" ? "zone_invalidated" : closeReason, closedAt: new Date() } },
+          { $set: { status: "closed", closeReason, closedAt: new Date() } },
         );
-        console.log(`[analyze-chart] Closed setup ${existing.setupId} (${pair}) — ${closeReason} (age ${ageHours.toFixed(1)}h)`);
+        console.log(`[analyze-chart] Closed setup ${existing.setupId} (${pair}) — ${closeReason}`);
       } else {
         lockedSetup = {
           setupId: existing.setupId,
@@ -157,7 +163,7 @@ export async function POST(request: Request) {
           originalNotes: existing.originalNotes ?? [],
           originalInstitutional: existing.originalInstitutional ?? {},
         };
-        console.log(`[analyze-chart] LOCKED active setup ${existing.setupId} (${pair} ${existing.direction}) age ${ageHours.toFixed(1)}h`);
+        console.log(`[analyze-chart] LOCKED active setup ${existing.setupId} (${pair} ${existing.direction})`);
       }
     }
 
@@ -167,31 +173,8 @@ export async function POST(request: Request) {
     const m15Structure = m15Candles.length >= 20 ? detectMarketStructure(m15Candles) : undefined;
 
     const m5Overlays = computeOverlays(pair, m5Candles);
-    const m15Overlays = m15Candles.length >= 20 ? computeOverlays(pair, m15Candles) : undefined;
-
-    const dedupByKey = <T extends Record<string, any>>(arr: T[], keyFn: (item: T) => string): T[] => {
-      const seen = new Set<string>();
-      const out: T[] = [];
-      for (const item of arr) {
-        const k = keyFn(item);
-        if (seen.has(k)) continue;
-        seen.add(k);
-        out.push(item);
-      }
-      return out;
-    };
-
-    const fvgsM5: any[] = (m5Overlays as any).fvgs ?? [];
-    const fvgsM15: any[] = (m15Overlays as any)?.fvgs ?? [];
-    const fvgsMerged = dedupByKey([...fvgsM5, ...fvgsM15], (f) => `${f.index ?? "?"}|${Math.round((f.top ?? 0) * 100000)}|${Math.round((f.bottom ?? 0) * 100000)}`);
-
-    const obsM5: any[] = (m5Overlays as any).orderBlocks ?? [];
-    const obsM15: any[] = (m15Overlays as any)?.orderBlocks ?? [];
-    const obsMerged = dedupByKey([...obsM5, ...obsM15], (o) => `${o.index ?? "?"}|${Math.round((o.top ?? 0) * 100000)}|${Math.round((o.bottom ?? 0) * 100000)}`);
-
-    const sweepsM5: any[] = (m5Overlays as any).liquiditySweeps ?? [];
-    const sweepsM15: any[] = (m15Overlays as any)?.liquiditySweeps ?? [];
-    const sweepsMerged = dedupByKey([...sweepsM5, ...sweepsM15], (s) => `${s.index ?? "?"}|${s.side ?? "?"}|${Math.round((s.level ?? 0) * 100000)}`);
+    const m15Overlays =
+      m15Candles.length >= 20 ? computeOverlays(pair, m15Candles) : undefined;
 
     const mtf: MTFContext = {
       d1Structure,
@@ -200,24 +183,14 @@ export async function POST(request: Request) {
       h1Zones: (m5Overlays as any).sdZones ?? [],
       m15Structure,
       m15Zones: (m15Overlays as any)?.sdZones ?? [],
-      fvgs: fvgsMerged,
-      orderBlocks: obsMerged,
-      liquiditySweeps: sweepsMerged,
+      fvgs: (m5Overlays as any).fvgs ?? [],
+      orderBlocks: (m5Overlays as any).orderBlocks ?? [],
+      liquiditySweeps: (m5Overlays as any).liquiditySweeps ?? [],
       usdStrength,
-      m15StructureFull: m15Structure,
-      m15PremiumDiscount: (m15Overlays as any)?.premiumDiscount ?? null,
-      m15VolumeProfile: (m15Overlays as any)?.volumeProfile ?? null,
-      m15SMCZones: (m15Overlays as any)?.smcSupplyDemand ?? [],
-      m15LiquidityZones: (m15Overlays as any)?.liquidityZones ?? [],
     };
 
-    const m15Events = (m15Structure as any)?.events?.length ?? 0;
-    const m5Events = (m5Overlays as any)?.structure?.events?.length ?? 0;
-    const m15VpSource = (m15Overlays as any)?.volumeProfile?.source ?? "n/a";
-    const m5VpSource = (m5Overlays as any)?.volumeProfile?.source ?? "n/a";
     console.log(
-      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · locked=${lockedSetup ? lockedSetup.setupId : "no"} · tier=${userTier} · ` +
-        `smc= M5 ev${m5Events} VP:${m5VpSource} | M15 ev${m15Events} VP:${m15VpSource} | merged fvg=${fvgsMerged.length} ob=${obsMerged.length} sw=${sweepsMerged.length}`,
+      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · locked=${lockedSetup ? lockedSetup.setupId : "no"} · tier=${userTier}`,
     );
 
     const verifiedPrice = await getVerifiedPrice(pair, {
@@ -331,7 +304,8 @@ export async function POST(request: Request) {
     } catch {}
 
     const email = String((session as any)?.email ?? "");
-    const sessionIsAdmin = (session as any)?.isAdmin === true || (email && isAdminEmail(email));
+    const sessionIsAdmin =
+      (session as any)?.isAdmin === true || (email && isAdminEmail(email));
 
     if (sessionIsAdmin) return NextResponse.json(payload);
     return NextResponse.json(gateSignal(payload, userTier));
