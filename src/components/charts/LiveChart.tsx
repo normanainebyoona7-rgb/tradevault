@@ -111,18 +111,6 @@ function numericValue(value: unknown): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-// ---------------------------------------------------------------------------
-// APA horizontal-level overlay
-//
-// Reads the fields that `buildInstitutionalSignal` in src/lib/signal.ts
-// actually emits, including the new `institutional.smc` block:
-//   institutional.horizontalLevel / horizontalLevelType   (legacy)
-//   institutional.breakOfStructure { level }               (legacy)
-//   institutional.liquiditySweep { level, extreme }        (legacy)
-//   institutional.smc.structureM5  { kind, direction, level, aligned }
-//   institutional.smc.structureM15 { kind, direction, level, aligned }
-//   setup.zone.top / setup.zone.bottom
-// ---------------------------------------------------------------------------
 function getApaLevels(setup: ChartSetup): Array<{
   price: number;
   label: string;
@@ -151,34 +139,28 @@ function getApaLevels(setup: ChartSetup): Array<{
     levels.push({ price, label, color, dashed });
   };
 
-  // Legacy horizontal reference level (kept for backwards compat)
   const levelType =
     typeof inst.horizontalLevelType === "string"
       ? inst.horizontalLevelType.toUpperCase()
       : "LEVEL";
   add(inst.horizontalLevel, `APA ${levelType} LEVEL`, "#0d9488");
 
-  // Legacy break of structure
   add(inst.breakOfStructure?.level, "BREAK LEVEL", "#d97706");
 
-  // New SMC structure — M5
   add(
     smc.structureM5?.aligned ? smc.structureM5?.level : null,
     `${smc.structureM5?.kind ?? "BOS"} ${smc.structureM5?.direction ?? ""}`.trim(),
     "#d97706",
   );
-  // New SMC structure — M15
   add(
     smc.structureM15?.aligned ? smc.structureM15?.level : null,
     `${smc.structureM15?.kind ?? "BOS"} ${smc.structureM15?.direction ?? ""} (M15)`.trim(),
     "#f59e0b",
   );
 
-  // Legacy liquidity sweep
   add(inst.liquiditySweep?.level, "SWEEP LEVEL", "#8b5cf6");
   add(inst.liquiditySweep?.extreme, "SWEEP EXTREME", "#8b5cf6");
 
-  // POI zone edges
   add(setup.zone?.top, "POI HIGH", "#14b8a6");
   add(setup.zone?.bottom, "POI LOW", "#14b8a6");
 
@@ -266,7 +248,6 @@ export function LiveChart({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
 
-  // ---- Layer visibility toggles (all defaults except pivots/sessions/indicators)
   const [layers, setLayers] = useState({
     zones: true,
     fvg: true,
@@ -313,9 +294,7 @@ export function LiveChart({
         ) {
           (screen.orientation as any).unlock();
         }
-      } catch {
-        // Orientation locking is optional.
-      }
+      } catch {}
     };
 
     handleOrientationChange();
@@ -351,9 +330,7 @@ export function LiveChart({
     for (const entry of priceLinesRef.current) {
       try {
         entry.series.removePriceLine(entry.line);
-      } catch {
-        // Ignore removed chart lines.
-      }
+      } catch {}
     }
 
     priceLinesRef.current = [];
@@ -364,9 +341,7 @@ export function LiveChart({
 
     try {
       candleSeriesRef.current?.setMarkers([]);
-    } catch {
-      // Ignore marker cleanup errors.
-    }
+    } catch {}
 
     if (overlayRef.current) {
       overlayRef.current.innerHTML = "";
@@ -394,7 +369,6 @@ export function LiveChart({
     const theme = palette();
     const pairForLabels = activeSetupRef.current[0]?.pair || selectedPair;
 
-    // ---- horizontal line helper (unchanged behaviour) --------------------
     const drawHorizontalLine = (
       price: number | null | undefined,
       label: string,
@@ -444,7 +418,6 @@ export function LiveChart({
       host.appendChild(tag);
     };
 
-    // ---- box helper ------------------------------------------------------
     const drawBox = (
       top: number,
       bottom: number,
@@ -491,7 +464,6 @@ export function LiveChart({
       }
     };
 
-    // ---- marker helper ---------------------------------------------------
     const drawPriceMarker = (
       price: number,
       label: string,
@@ -535,7 +507,6 @@ export function LiveChart({
       }
     };
 
-    // ---- legacy position box (kept for APA setup visuals) ----------------
     const drawPositionBox = (
       yA: number | null,
       yB: number | null,
@@ -559,9 +530,7 @@ export function LiveChart({
       host.appendChild(box);
     };
 
-    // ====================================================================
-    // 1. Volume Profile (background layer — draw first)
-    // ====================================================================
+    // 1. Volume Profile
     if (L.volumeProfile && ov?.volumeProfile) {
       const vp = ov.volumeProfile;
       const bins = Array.isArray(vp.bins) ? vp.bins : [];
@@ -612,9 +581,7 @@ export function LiveChart({
       }
     }
 
-    // ====================================================================
-    // 2. S&D zones (M5 + M15)
-    // ====================================================================
+    // 2. S&D zones
     if (L.zones && ov?.sdZones?.length) {
       for (const z of ov.sdZones) {
         drawBox(
@@ -647,9 +614,7 @@ export function LiveChart({
       }
     }
 
-    // ====================================================================
     // 3. FVG
-    // ====================================================================
     if (L.fvg && ov?.fvgs?.length) {
       for (const f of ov.fvgs as any[]) {
         const top = Math.max(f.top ?? f.high ?? 0, f.bottom ?? f.low ?? 0);
@@ -669,9 +634,7 @@ export function LiveChart({
       }
     }
 
-    // ====================================================================
     // 4. Order Blocks
-    // ====================================================================
     if (L.orderBlocks && ov?.orderBlocks?.length) {
       for (const o of ov.orderBlocks as any[]) {
         const top = Math.max(o.top ?? o.high ?? 0, o.bottom ?? o.low ?? 0);
@@ -691,9 +654,7 @@ export function LiveChart({
       }
     }
 
-    // ====================================================================
-    // 5. SMC supply/demand (purple)
-    // ====================================================================
+    // 5. SMC supply/demand
     if (L.smcZones && ov?.smcSupplyDemand?.length) {
       for (const z of ov.smcSupplyDemand as any[]) {
         const top = Math.max(z.top ?? z.high ?? 0, z.bottom ?? z.low ?? 0);
@@ -713,9 +674,7 @@ export function LiveChart({
       }
     }
 
-    // ====================================================================
-    // 6. Liquidity sweeps (markers)
-    // ====================================================================
+    // 6. Liquidity sweeps
     if (L.sweeps && ov?.liquiditySweeps?.length) {
       for (const s of ov.liquiditySweeps as any[]) {
         const level = Number(s.level ?? s.price ?? 0);
@@ -732,9 +691,7 @@ export function LiveChart({
       }
     }
 
-    // ====================================================================
-    // 7. Liquidity pools (BSL/SSL horizontal)
-    // ====================================================================
+    // 7. Liquidity pools
     if (L.liquidityPools && ov?.liquidityZones?.length) {
       for (const z of ov.liquidityZones as any[]) {
         const price =
@@ -765,9 +722,7 @@ export function LiveChart({
       }
     }
 
-    // ====================================================================
-    // 8. BOS / CHoCH events
-    // ====================================================================
+    // 8. BOS / CHoCH
     if (L.structure && ov?.structure?.events?.length) {
       for (const ev of ov.structure.events) {
         const level = Number(ev.level ?? 0);
@@ -783,9 +738,7 @@ export function LiveChart({
       }
     }
 
-    // ====================================================================
-    // 9. Premium / Discount band
-    // ====================================================================
+    // 9. Premium/Discount
     if (L.premiumDiscount && ov?.premiumDiscount) {
       const pd = ov.premiumDiscount;
       drawBox(
@@ -802,9 +755,7 @@ export function LiveChart({
       drawHorizontalLine(pd.oteLow, "OTE low", "#22d3ee", true, 1);
     }
 
-    // ====================================================================
-    // 10. Pivots (optional)
-    // ====================================================================
+    // 10. Pivots
     if (L.pivots && ov?.pivots) {
       const p = ov.pivots;
       const rows: Array<[string, number, string]> = [
@@ -821,9 +772,7 @@ export function LiveChart({
       }
     }
 
-    // ====================================================================
-    // 11. Sessions (optional)
-    // ====================================================================
+    // 11. Sessions
     if (L.sessions && ov?.sessions?.length) {
       for (const s of ov.sessions) {
         drawBox(
@@ -842,9 +791,7 @@ export function LiveChart({
       }
     }
 
-    // ====================================================================
     // 12. Signal setup + Fib + Entry/SL/TPs
-    // ====================================================================
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
 
@@ -879,7 +826,6 @@ export function LiveChart({
         );
       }
 
-      // Fibonacci levels
       const fib = setup.fibonacci;
       if (fib) {
         const fibRows: Array<[string, any, string]> = [
@@ -1075,7 +1021,6 @@ export function LiveChart({
     };
   }, [drawBoxes]);
 
-  // Redraw whenever a layer toggle changes
   useEffect(() => {
     drawBoxes();
   }, [layers, drawBoxes]);
@@ -1220,18 +1165,14 @@ export function LiveChart({
       cancelled = true;
       clearInterval(reload);
     };
-  }, [
-    selectedPair,
-    timeframe,
-    drawBoxes,
-    clearChartVisuals,
-  ]);
+  }, [selectedPair, timeframe, drawBoxes, clearChartVisuals]);
 
   const runAnalyze = useCallback(
     async (silent: boolean) => {
       if (analyzing || loading || error || candleCount === 0) return;
 
-      if (!silent && !feedFresh) return;
+      // >>> FIX: removed the `!feedFresh` early-return so Analyze always fires
+      // <<<
 
       analysisControllerRef.current?.abort();
 
@@ -1244,10 +1185,7 @@ export function LiveChart({
       const pair = selectedPair;
       const tf = timeframe;
 
-      const timeout = setTimeout(
-        () => controller.abort(),
-        45000,
-      );
+      const timeout = setTimeout(() => controller.abort(), 45000);
 
       if (!silent) {
         setAnalyzing(true);
@@ -1265,10 +1203,16 @@ export function LiveChart({
               ? [data.signal]
               : [];
 
+        // >>> FIX: coerce entryPrice + log dropped signals instead of silently dropping
         activeSetupRef.current = returnedSignals
-          .filter((signal: any) =>
-            Number.isFinite(signal?.entryPrice),
-          )
+          .filter((signal: any) => {
+            const e = Number(signal?.entryPrice);
+            if (!Number.isFinite(e)) {
+              console.warn("[LiveChart] dropping signal — bad entryPrice:", signal);
+              return false;
+            }
+            return true;
+          })
           .map((signal: any) => {
             const direction =
               signal.direction === "short" ? "short" : "long";
@@ -1277,6 +1221,9 @@ export function LiveChart({
               ...signal,
               pair,
               direction,
+              entryPrice: Number(signal.entryPrice),
+              stopLossPrice: Number(signal.stopLossPrice),
+              takeProfit1Price: Number(signal.takeProfit1Price),
               orderType: "limit",
               signalLabel:
                 direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
@@ -1285,6 +1232,7 @@ export function LiveChart({
 
             return normalized;
           });
+        // <<< FIX
 
         drawBoxes();
 
@@ -1432,7 +1380,6 @@ export function LiveChart({
       loading,
       error,
       candleCount,
-      feedFresh,
       selectedPair,
       timeframe,
       drawBoxes,
@@ -1611,10 +1558,7 @@ export function LiveChart({
 
       const controller = new AbortController();
 
-      const timeout = setTimeout(
-        () => controller.abort(),
-        7000,
-      );
+      const timeout = setTimeout(() => controller.abort(), 7000);
 
       try {
         const res = await fetch(
@@ -1734,14 +1678,10 @@ export function LiveChart({
 
             const bw = Math.max(
               1,
-              Number.parseFloat(style.borderTopWidth || "0") *
-                scaleX,
+              Number.parseFloat(style.borderTopWidth || "0") * scaleX,
             );
 
-            if (
-              style.borderTopStyle &&
-              style.borderTopStyle !== "none"
-            ) {
+            if (style.borderTopStyle && style.borderTopStyle !== "none") {
               ctx.strokeStyle =
                 style.borderTopColor || style.color || "#fff";
 
@@ -1762,8 +1702,7 @@ export function LiveChart({
 
             if (textContent) {
               const fontSize =
-                Number.parseFloat(style.fontSize || "9") *
-                scaleX;
+                Number.parseFloat(style.fontSize || "9") * scaleX;
 
               ctx.font = `${style.fontWeight || "600"} ${fontSize}px sans-serif`;
 
@@ -1793,10 +1732,7 @@ export function LiveChart({
       const canvas = captureCanvas();
 
       if (!canvas) {
-        setActionError(
-          "Could not capture the chart. Please try again.",
-        );
-
+        setActionError("Could not capture the chart. Please try again.");
         return;
       }
 
@@ -1819,21 +1755,15 @@ export function LiveChart({
 
       link.click();
     } catch {
-      setActionError(
-        "Could not save the screenshot. Please try again.",
-      );
+      setActionError("Could not save the screenshot. Please try again.");
     }
   };
 
   const change =
-    lastPrice != null && prevClose != null
-      ? lastPrice - prevClose
-      : null;
+    lastPrice != null && prevClose != null ? lastPrice - prevClose : null;
 
   const changePct =
-    change != null && prevClose
-      ? (change / prevClose) * 100
-      : null;
+    change != null && prevClose ? (change / prevClose) * 100 : null;
 
   const feedLabel =
     !online || !networkOnline
@@ -2007,11 +1937,7 @@ export function LiveChart({
         <button
           onClick={handleAnalyze}
           disabled={
-            !feedFresh ||
-            analyzing ||
-            loading ||
-            !!error ||
-            candleCount === 0
+            analyzing || loading || !!error || candleCount === 0
           }
           className="inline-flex items-center gap-2 rounded-lg bg-brand-gradient px-4 py-2 text-sm font-semibold text-white shadow-glow transition hover:opacity-95 disabled:opacity-60"
         >
@@ -2065,11 +1991,7 @@ export function LiveChart({
                 }`}
               />
 
-              {voiceEnabled
-                ? voiceSpeaking
-                  ? "Speaking…"
-                  : "AI ON"
-                : "AI OFF"}
+              {voiceEnabled ? (voiceSpeaking ? "Speaking…" : "AI ON") : "AI OFF"}
             </button>
 
             {voiceEnabled && (
@@ -2297,10 +2219,7 @@ export function LiveChart({
 
               return (
                 <div
-                  key={
-                    signal.setupId ||
-                    `${label}-${signal.entryPrice}`
-                  }
+                  key={signal.setupId || `${label}-${signal.entryPrice}`}
                   className="mb-3 rounded-xl border border-border bg-card p-3"
                 >
                   <div className="mb-2 flex items-center justify-between gap-2">
@@ -2349,23 +2268,17 @@ export function LiveChart({
 
                   {signal.notes && signal.notes.length > 0 && (
                     <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
-                      {signal.notes.map(
-                        (note: string, i: number) => (
-                          <li
-                            key={i}
-                            className="truncate"
-                            title={note}
-                          >
-                            · {note}
-                          </li>
-                        ),
-                      )}
+                      {signal.notes.map((note: string, i: number) => (
+                        <li key={i} className="truncate" title={note}>
+                          · {note}
+                        </li>
+                      ))}
                     </ul>
                   )}
 
                   <div className="mt-3 rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-[11px] text-muted-foreground">
-                    Simulation only. This proposal does not place or manage
-                    an order.
+                    Simulation only. This proposal does not place or manage an
+                    order.
                   </div>
                 </div>
               );

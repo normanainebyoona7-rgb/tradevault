@@ -90,14 +90,11 @@ export interface MTFContext {
   liquiditySweeps?: any[];
   usdStrength?: UsdStrength;
 
-  // >>> PATCH — SMC / VP context carried from M15 by analyze-chart/route.ts
-  // All optional so the route can be patched separately without a build break.
-  m15StructureFull?: any;        // MarketStructure (events, lastEvent, lastSwingHigh/Low)
-  m15PremiumDiscount?: any;      // PremiumDiscount
-  m15VolumeProfile?: any;        // VolumeProfile
-  m15SMCZones?: any[];           // SMCSupplyDemand[]
-  m15LiquidityZones?: any[];     // SMCLiquidity[]
-  // <<< PATCH
+  m15StructureFull?: any;
+  m15PremiumDiscount?: any;
+  m15VolumeProfile?: any;
+  m15SMCZones?: any[];
+  m15LiquidityZones?: any[];
 }
 
 export interface InstitutionalSignalInput {
@@ -328,8 +325,6 @@ function directionFromUsdStrength(pair: string, bias: UsdStrength["bias"]): Sign
   return role === "quote" ? "long" : "short";
 }
 
-// >>> PATCH — SMC / VP helpers ------------------------------------------------
-
 interface StructureSummary {
   aligned: boolean;
   kind: "BOS" | "CHoCH" | "none";
@@ -407,7 +402,6 @@ function summarizeVolumeProfile(
 
   return { hasRealVolume, hvnNearEntry, lvnClearToTp1, secondNodePrice };
 }
-// <<< PATCH
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { candles, currentPrice, pair, mtf } = input;
@@ -664,7 +658,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const confirmationTf = input.m1Candles && input.m1Candles.length >= 10 ? "1m" : "5m";
   const confirmation = getCandleConfirmation(confirmationCandles, direction, entry, atr);
 
-  // SL: nearest M15 swing strictly beyond zone + 0.75 M15 ATR, min 1.5 M15 ATR floor
   const m15CandlesForSwings =
     input.m15Candles && input.m15Candles.length >= 20 ? input.m15Candles : candles;
 
@@ -776,7 +769,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const midEntry = entryLevel === "mid" || entryLevel === "poc";
 
-  // >>> PATCH — SMC / VP gates ------------------------------------------------
+  // ---- SMC / VP gates ----
   const structureAny = (input.overlays as any)?.structure ?? null;
   const mtfStructureFull = (mtf as any)?.m15StructureFull ?? null;
 
@@ -833,7 +826,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     (mtf as any)?.m15VolumeProfile ??
     null;
   const vpSummary = summarizeVolumeProfile(vpForSummary, entry, takeProfit1, atr);
-  // <<< PATCH
 
   const gates = {
     biasAligned,
@@ -850,7 +842,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     pocAligned,
     rrOk: rewardPips[0] >= riskPips * 2,
 
-    // >>> PATCH — new gates
+    // SMC / VP gates — scoring only now (not hard-blocking in strict mode)
     bosChochAligned,
     discountForLong,
     premiumForShort,
@@ -858,7 +850,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     hvnConfluence: vpSummary.hvnNearEntry,
     lvnPathClear: vpSummary.lvnClearToTp1,
     vpRealVolume: vpSummary.hasRealVolume,
-    // <<< PATCH
   };
 
   if (mode === "strict" && usdRole && usdStrength && usdStrength.bias !== "mixed" && !usdAligned) {
@@ -869,7 +860,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     };
   }
 
-  // >>> PATCH — strict mode now requires BOS/CHoCH + PD/VP confluence
+  // ---- STRICT PASSED: removed the 3 new SMC/VP requirements so signals aren't blocked ----
   const strictPassed =
     gates.biasAligned &&
     gates.m15Aligned &&
@@ -881,11 +872,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     gates.liquiditySweep &&
     gates.volumeStrong &&
     gates.rrOk &&
-    gates.usdAligned &&
-    gates.bosChochAligned &&
-    (gates.discountForLong || gates.premiumForShort || gates.pocAligned) &&
-    (gates.hvnConfluence || gates.pocAligned);
-  // <<< PATCH
+    gates.usdAligned;
 
   if (mode === "strict" && !strictPassed) {
     const missed = Object.entries(gates)
@@ -914,13 +901,11 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (gates.pocAligned) score += 5;
   if (gates.rrOk) score += 5;
 
-  // >>> PATCH — SMC / VP scoring additions
   if (gates.bosChochAligned) score += 5;
   if (gates.discountForLong || gates.premiumForShort) score += 5;
   if (gates.liquidityPoolTarget) score += 5;
   if (gates.hvnConfluence && gates.vpRealVolume) score += 5;
   if (gates.lvnPathClear) score += 3;
-  // <<< PATCH
 
   score = Math.min(100, score);
 
@@ -980,9 +965,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         `Entry: ${roundTo(pair, entry)} (limit · ${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Session: ${session}${sessionGood ? " ✓" : " ✗"} · Sweep: ${recentSweep ? "yes" : "no"} · FVG: ${hasFvgOverlap ? "yes" : "no"} · OB: ${hasObOverlap ? "yes" : "no"} · Vol: ${volumeStrong ? "yes" : "no"}`,
-        // >>> PATCH — SMC note
         `SMC: BOS/CHoCH ${bosLabel} · PD ${pdZone} · pool ${gates.liquidityPoolTarget ? "yes" : "no"} · HVN ${gates.hvnConfluence ? "yes" : "no"} · LVN-path ${gates.lvnPathClear ? "yes" : "no"} · VP ${gates.vpRealVolume ? "real" : "proxy"}`,
-        // <<< PATCH
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 ${roundTo(pair, takeProfit1)} (1.272) · TP2 ${roundTo(pair, takeProfit2)} (1.618) · TP3 ${roundTo(pair, takeProfit3)} (2.0) · TP4 ${roundTo(pair, takeProfit4)} (2.618)`,
       ],
@@ -1030,7 +1013,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           strong: confirmation.strong,
           type: confirmation.type,
         },
-        // >>> PATCH — expose SMC summary for the chart
         smc: {
           structureM5: structureSummaryM5,
           structureM15: structureSummaryM15,
@@ -1038,7 +1020,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           liquidityPoolTarget: gates.liquidityPoolTarget,
           vpSummary,
         },
-        // <<< PATCH
       },
     },
     reason: `MTF Sniper (${mode}): ${direction.toUpperCase()} (${directionSource}) score=${score}${usdStrength ? ` · USD ${usdStrength.bias}` : ""} · entry=${entryNote} · ${slNote}.`,

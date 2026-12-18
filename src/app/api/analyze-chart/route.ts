@@ -30,6 +30,8 @@ const USD_MAJORS = [
   "USD/CAD",
 ];
 
+const LOCK_MAX_AGE_HOURS = 6;
+
 async function buildUsdStrength(): Promise<UsdStrength> {
   const results = await Promise.all(
     USD_MAJORS.map(async (m) => {
@@ -121,13 +123,24 @@ export async function POST(request: Request) {
     const currentPrice = m5Candles[m5Candles.length - 1].close;
 
     // ---- ACTIVE SETUP LOCK CHECK ----
-    const existing: any = await ActiveSetup.findOne({ pair, status: "active" }).sort({ createdAt: -1 }).lean();
+    const existing: any = await ActiveSetup.findOne({ pair, status: "active" })
+      .sort({ createdAt: -1 })
+      .lean();
     let lockedSetup: LockedSetup | null = null;
-    let closeReason: "tp1_hit" | "sl_hit" | "zone_invalidated" | null = null;
+    let closeReason: "tp1_hit" | "sl_hit" | "zone_invalidated" | "stale" | null = null;
 
     if (existing) {
-      const hitTp1 = existing.direction === "long" ? currentPrice >= existing.takeProfit1 : currentPrice <= existing.takeProfit1;
-      const hitSl = existing.direction === "long" ? currentPrice <= existing.stopLoss : currentPrice >= existing.stopLoss;
+      const ageHours =
+        (Date.now() - new Date(existing.createdAt).getTime()) / (1000 * 60 * 60);
+
+      const hitTp1 =
+        existing.direction === "long"
+          ? currentPrice >= existing.takeProfit1
+          : currentPrice <= existing.takeProfit1;
+      const hitSl =
+        existing.direction === "long"
+          ? currentPrice <= existing.stopLoss
+          : currentPrice >= existing.stopLoss;
       const zoneBroken =
         existing.direction === "long"
           ? currentPrice < existing.zoneBottom
@@ -136,13 +149,22 @@ export async function POST(request: Request) {
       if (hitTp1) closeReason = "tp1_hit";
       else if (hitSl) closeReason = "sl_hit";
       else if (zoneBroken) closeReason = "zone_invalidated";
+      else if (ageHours > LOCK_MAX_AGE_HOURS) closeReason = "stale";
 
       if (closeReason) {
         await ActiveSetup.updateOne(
           { _id: existing._id },
-          { $set: { status: "closed", closeReason, closedAt: new Date() } },
+          {
+            $set: {
+              status: "closed",
+              closeReason: closeReason === "stale" ? "zone_invalidated" : closeReason,
+              closedAt: new Date(),
+            },
+          },
         );
-        console.log(`[analyze-chart] Closed setup ${existing.setupId} (${pair}) — ${closeReason}`);
+        console.log(
+          `[analyze-chart] Closed setup ${existing.setupId} (${pair}) — ${closeReason} (age ${ageHours.toFixed(1)}h)`,
+        );
       } else {
         lockedSetup = {
           setupId: existing.setupId,
@@ -163,7 +185,9 @@ export async function POST(request: Request) {
           originalNotes: existing.originalNotes ?? [],
           originalInstitutional: existing.originalInstitutional ?? {},
         };
-        console.log(`[analyze-chart] LOCKED active setup ${existing.setupId} (${pair} ${existing.direction})`);
+        console.log(
+          `[analyze-chart] LOCKED active setup ${existing.setupId} (${pair} ${existing.direction}) age ${ageHours.toFixed(1)}h`,
+        );
       }
     }
 
@@ -176,9 +200,6 @@ export async function POST(request: Request) {
     const m15Overlays =
       m15Candles.length >= 20 ? computeOverlays(pair, m15Candles) : undefined;
 
-    // >>> PATCH — build mtf with M15 SMC/VP context + merged FVG/OB/sweeps
-    // Merge M5 + M15 arrays and dedup by (index + level) so the SMC gates in
-    // signal.ts can fire from either timeframe.
     const dedupByKey = <T extends Record<string, any>>(arr: T[], keyFn: (item: T) => string): T[] => {
       const seen = new Set<string>();
       const out: T[] = [];
@@ -224,16 +245,13 @@ export async function POST(request: Request) {
       liquiditySweeps: sweepsMerged,
       usdStrength,
 
-      // SMC / VP context from M15 (consumed by the new signal.ts gates)
       m15StructureFull: m15Structure,
       m15PremiumDiscount: (m15Overlays as any)?.premiumDiscount ?? null,
       m15VolumeProfile: (m15Overlays as any)?.volumeProfile ?? null,
       m15SMCZones: (m15Overlays as any)?.smcSupplyDemand ?? [],
       m15LiquidityZones: (m15Overlays as any)?.liquidityZones ?? [],
     };
-    // <<< PATCH
 
-    // >>> PATCH — richer console log so you can verify SMC data is flowing
     const m15Events = (m15Structure as any)?.events?.length ?? 0;
     const m5Events = (m5Overlays as any)?.structure?.events?.length ?? 0;
     const m15VpSource = (m15Overlays as any)?.volumeProfile?.source ?? "n/a";
@@ -242,7 +260,6 @@ export async function POST(request: Request) {
       `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · locked=${lockedSetup ? lockedSetup.setupId : "no"} · tier=${userTier} · ` +
         `smc= M5 ev${m5Events} VP:${m5VpSource} | M15 ev${m15Events} VP:${m15VpSource} | merged fvg=${fvgsMerged.length} ob=${obsMerged.length} sw=${sweepsMerged.length}`,
     );
-    // <<< PATCH
 
     const verifiedPrice = await getVerifiedPrice(pair, {
       price: currentPrice,
@@ -305,7 +322,9 @@ export async function POST(request: Request) {
           closeReason: "",
           closedAt: null,
         });
-        console.log(`[analyze-chart] Saved NEW active setup (${pair} ${primary.direction} @ ${primary.entry})`);
+        console.log(
+          `[analyze-chart] Saved NEW active setup (${pair} ${primary.direction} @ ${primary.entry})`,
+        );
       } catch (e) {
         console.error("[analyze-chart] Failed to save active setup:", e);
       }
