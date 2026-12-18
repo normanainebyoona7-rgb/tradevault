@@ -1,7 +1,10 @@
 // src/app/api/scanner/run/route.ts
 
 import { NextResponse } from "next/server";
-import { getCandlesWithSource } from "@/lib/data/candles";
+import {
+  getCandlesWithSource,
+  getClosedCandles,
+} from "@/lib/data/candles";
 import { computeOverlays } from "@/lib/overlays";
 import { detectMarketStructure } from "@/lib/market-structure";
 import {
@@ -70,11 +73,14 @@ export async function GET() {
             getCandlesWithSource(pair, timeframe, 300),
           ]);
 
-          const d1 = (d1Data.candles ?? []).slice(-200);
-          const h4 = (h4Data.candles ?? []).slice(-200);
-          const h1 = (h1Data.candles ?? []).slice(-200);
-          const m15 = (m15Data.candles ?? []).slice(-200);
-          const candles = (scanData.candles ?? []).slice(-300);
+          const d1 = getClosedCandles(d1Data.candles ?? [], "1D").slice(-200);
+          const h4 = getClosedCandles(h4Data.candles ?? [], "4H").slice(-200);
+          const h1 = getClosedCandles(h1Data.candles ?? [], "1H").slice(-200);
+          const m15 = getClosedCandles(m15Data.candles ?? [], "15m").slice(-200);
+          const candles = getClosedCandles(
+            scanData.candles ?? [],
+            timeframe,
+          ).slice(-300);
 
           if (candles.length < 20) {
             skipped++;
@@ -102,12 +108,25 @@ export async function GET() {
               : undefined;
 
           const overlays = computeOverlays(pair, candles);
+          const m15Overlays =
+            m15.length >= 20 ? computeOverlays(pair, m15) : undefined;
+          const h1Overlays =
+            h1.length >= 20 ? computeOverlays(pair, h1) : undefined;
 
           const mtf: MTFContext = {
             d1Structure,
             h4Structure,
             h1Structure,
             m15Structure,
+            h1Zones: h1Overlays?.sdZones ?? [],
+            h1OrderBlocks: h1Overlays?.orderBlocks ?? [],
+            h1Fvgs: h1Overlays?.fvgs ?? [],
+            m15Zones: m15Overlays?.sdZones ?? [],
+            m15OrderBlocks: m15Overlays?.orderBlocks ?? [],
+            m15Fvgs: m15Overlays?.fvgs ?? [],
+            fvgs: overlays.fvgs,
+            orderBlocks: overlays.orderBlocks,
+            liquiditySweeps: overlays.liquiditySweeps,
           };
 
           const currentPrice = candles[candles.length - 1].close;
@@ -123,6 +142,7 @@ export async function GET() {
             h4Candles: h4,
             h1Candles: h1,
             m15Candles: m15,
+            m15Overlays,
           });
 
           results.push({

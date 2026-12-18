@@ -738,13 +738,28 @@ export function LiveChart({
         }
       }
 
-      const tp1 = setup.takeProfit1Price;
-      const tp2 = setup.takeProfit2Price ?? tp1;
-      const tp3 = setup.takeProfit3Price ?? tp2;
+      const targetLevels = [
+        { price: setup.takeProfit1Price, label: "TP1", color: "#0d9488" },
+        { price: setup.takeProfit2Price, label: "TP2", color: "#0d9488" },
+        { price: setup.takeProfit3Price, label: "TP3", color: "#0284c7" },
+      ]
+        .filter(
+          (level) =>
+            typeof level.price === "number" && Number.isFinite(level.price),
+        )
+        .filter(
+          (level, index, levels) =>
+            levels.findIndex((candidate) => candidate.price === level.price) ===
+            index,
+        );
+      const furthestTarget = targetLevels[targetLevels.length - 1]?.price;
 
       const yEntryRaw = series.priceToCoordinate(setup.entryPrice);
       const ySLRaw = series.priceToCoordinate(setup.stopLossPrice);
-      const yTP3Raw = series.priceToCoordinate(tp3);
+      const yTargetRaw =
+        furthestTarget == null
+          ? null
+          : series.priceToCoordinate(furthestTarget);
 
       const yEntry =
         yEntryRaw == null ? null : (yEntryRaw as unknown as number);
@@ -752,23 +767,25 @@ export function LiveChart({
       const ySL =
         ySLRaw == null ? null : (ySLRaw as unknown as number);
 
-      const yTP3 =
-        yTP3Raw == null ? null : (yTP3Raw as unknown as number);
+      const yTarget =
+        yTargetRaw == null ? null : (yTargetRaw as unknown as number);
 
       if (yEntry != null && ySL != null) {
         const boxLeft = Math.max(0, right * 0.42);
         const boxWidth = Math.max(90, right * 0.42);
 
-        drawPositionBox(
-          yEntry,
-          yTP3,
-          boxLeft,
-          boxWidth,
-          isLong
-            ? "rgba(56,189,248,0.15)"
-            : "rgba(244,63,94,0.15)",
-          isLong ? "#0ea5e9" : "#e11d48",
-        );
+        if (yTarget != null) {
+          drawPositionBox(
+            yEntry,
+            yTarget,
+            boxLeft,
+            boxWidth,
+            isLong
+              ? "rgba(56,189,248,0.15)"
+              : "rgba(244,63,94,0.15)",
+            isLong ? "#0ea5e9" : "#e11d48",
+          );
+        }
 
         drawPositionBox(
           yEntry,
@@ -789,35 +806,17 @@ export function LiveChart({
           boxWidth,
         );
 
-        drawHorizontalLine(
-          tp1,
-          "TP1",
-          "#0d9488",
-          true,
-          1,
-          boxLeft,
-          boxWidth,
-        );
-
-        drawHorizontalLine(
-          tp2,
-          "TP2",
-          "#0d9488",
-          true,
-          1,
-          boxLeft,
-          boxWidth,
-        );
-
-        drawHorizontalLine(
-          tp3,
-          "TP3",
-          "#0284c7",
-          true,
-          1,
-          boxLeft,
-          boxWidth,
-        );
+        for (const target of targetLevels) {
+          drawHorizontalLine(
+            target.price,
+            target.label,
+            target.color,
+            true,
+            1,
+            boxLeft,
+            boxWidth,
+          );
+        }
 
         drawHorizontalLine(
           setup.stopLossPrice,
@@ -2078,7 +2077,7 @@ export function LiveChart({
                 ...(signal.takeProfit1Price != null
                   ? [
                       {
-                        label: "TP1 · structure",
+                        label: "TP1 · Fib 1.272",
                         value: signal.takeProfit1Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
                       },
@@ -2087,7 +2086,7 @@ export function LiveChart({
                 ...(signal.takeProfit2Price != null
                   ? [
                       {
-                        label: "TP2 · liquidity",
+                        label: "TP2 · Fib 1.618",
                         value: signal.takeProfit2Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
                       },
@@ -2096,7 +2095,7 @@ export function LiveChart({
                 ...(signal.takeProfit3Price != null
                   ? [
                       {
-                        label: "TP3 · extension",
+                        label: "TP3 · Fib 2.0",
                         value: signal.takeProfit3Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
                       },
