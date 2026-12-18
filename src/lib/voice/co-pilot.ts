@@ -179,7 +179,7 @@ function analyzeTradeManagement(params: {
         state.lastExitWarn = Date.now();
         return {
           type: "exit_warning", action: "CANCEL",
-          message: `TradeVault APA AI: zone invalidated. Price moved beyond the POI on ${pair}. Review and cancel the simulated pending ${activeSetup.signalLabel} at ${fmt(pair, entry)}.`,
+          message: `TradeVault APA AI: zone invalidated. Price moved beyond the POI on ${pair}. Review the proposed ${activeSetup.signalLabel} entry at ${fmt(pair, entry)}.`,
           priority: 92, cooldownMs: 60_000, timestamp: Date.now(),
         };
       }
@@ -193,7 +193,7 @@ function analyzeTradeManagement(params: {
       state.lastExitWarn = Date.now();
       return {
         type: "exit_warning", action: "EXIT",
-        message: `TradeVault APA AI: ${pair} has reversed ${(reversedBy / risk).toFixed(1)} times the setup risk against the ${isLong ? "long" : "short"} scenario. Review the simulated setup against its stop level at ${fmt(pair, sl)}.`,
+        message: `TradeVault APA AI: ${pair} has reversed ${(reversedBy / risk).toFixed(1)} times the setup risk against the ${isLong ? "long" : "short"} scenario. Review the analysis against its stop level at ${fmt(pair, sl)}.`,
         priority: 98, cooldownMs: 60_000, timestamp: Date.now(),
       };
     }
@@ -233,7 +233,7 @@ export function evaluateVoiceTriggers(params: {
         const isLong = activeSetup.direction === "long";
         return {
           type: "apa_sniper_found", action: "PLACE",
-          message: `TradeVault APA AI: valid APA ${pattern} ${isLong ? "buy" : "sell"} scenario on ${pair}. ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}. Simulated stop loss at ${fmt(pair, activeSetup.stopLoss)}. TP1 ${fmt(pair, activeSetup.takeProfit1)}. TP2 ${fmt(pair, activeSetup.takeProfit2)}. TP3 ${fmt(pair, activeSetup.takeProfit3)}. Risk/reward ratios: TP1 ${activeSetup.riskReward?.[0] ?? "1:1.5"}, TP2 ${activeSetup.riskReward?.[1] ?? "1:3"}, TP3 ${activeSetup.riskReward?.[2] ?? "1:6"}. Review this simulated limit-order proposal before using it.`,
+          message: `TradeVault APA AI: valid APA ${pattern} ${isLong ? "buy" : "sell"} scenario on ${pair}. ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}. Stop loss at ${fmt(pair, activeSetup.stopLoss)}. TP1 ${fmt(pair, activeSetup.takeProfit1)}. TP2 ${fmt(pair, activeSetup.takeProfit2)}. TP3 ${fmt(pair, activeSetup.takeProfit3)}. Risk/reward ratios: TP1 ${activeSetup.riskReward?.[0] ?? "1:1.5"}, TP2 ${activeSetup.riskReward?.[1] ?? "1:3"}, TP3 ${activeSetup.riskReward?.[2] ?? "1:6"}. Analysis only; no order has been placed.`,
           priority: 95, cooldownMs: 900_000, timestamp: Date.now(),
         };
       }
@@ -253,7 +253,7 @@ export function evaluateVoiceTriggers(params: {
         state.lastEntryHit = false;
         return {
           type: "sl_hit", action: "SL",
-          message: `TradeVault APA AI: simulated stop level reached at ${fmt(pair, activeSetup.stopLoss)}. Setup invalidated. Wait for a fresh APA sequence.`,
+          message: `TradeVault APA AI: price reached the stop level at ${fmt(pair, activeSetup.stopLoss)}. Analysis invalidated; wait for a fresh APA sequence.`,
           priority: 100, cooldownMs: 120_000, timestamp: Date.now(),
         };
       }
@@ -265,7 +265,7 @@ export function evaluateVoiceTriggers(params: {
         markSpoken(state, `tp3-${setupKey}`);
         return {
           type: "tp_hit", action: "MANAGE",
-          message: `TradeVault APA AI: simulated TP3 level reached at ${fmt(pair, activeSetup.takeProfit3)}. Full target level reached in this scenario.`,
+          message: `TradeVault APA AI: price reached TP3 at ${fmt(pair, activeSetup.takeProfit3)}. The furthest target level has been reached in this analysis.`,
           priority: 97, cooldownMs: 120_000, timestamp: Date.now(),
         };
       }
@@ -277,7 +277,7 @@ export function evaluateVoiceTriggers(params: {
         markSpoken(state, `tp2-${setupKey}`);
         return {
           type: "tp_hit", action: "MANAGE",
-          message: `TradeVault APA AI: simulated TP2 level reached at ${fmt(pair, activeSetup.takeProfit2)}. Review the remaining scenario toward TP3 at ${fmt(pair, activeSetup.takeProfit3)}.`,
+          message: `TradeVault APA AI: price reached TP2 at ${fmt(pair, activeSetup.takeProfit2)}. Review the remaining analysis toward TP3 at ${fmt(pair, activeSetup.takeProfit3)}.`,
           priority: 94, cooldownMs: 120_000, timestamp: Date.now(),
         };
       }
@@ -290,7 +290,7 @@ export function evaluateVoiceTriggers(params: {
         state.lastTPHit = Date.now();
         return {
           type: "tp_hit", action: "MANAGE",
-          message: `TradeVault APA AI: simulated TP1 level reached at ${fmt(pair, activeSetup.takeProfit1)}. Review the scenario and breakeven level at ${fmt(pair, activeSetup.entry)}.`,
+          message: `TradeVault APA AI: price reached TP1 at ${fmt(pair, activeSetup.takeProfit1)}. Review the analysis and breakeven level at ${fmt(pair, activeSetup.entry)}.`,
           priority: 96, cooldownMs: 120_000, timestamp: Date.now(),
         };
       }
@@ -301,7 +301,7 @@ export function evaluateVoiceTriggers(params: {
       markSpoken(state, `entry-${setupKey}`);
       return {
         type: "entry_hit", action: "HOLD",
-        message: `TradeVault APA AI: simulated ${activeSetup.signalLabel} entry level touched at ${fmt(pair, activeSetup.entry)}. Scenario stop at ${fmt(pair, activeSetup.stopLoss)}. TP1 ${fmt(pair, activeSetup.takeProfit1)}.`,
+        message: `TradeVault APA AI: price touched the proposed ${activeSetup.signalLabel} entry at ${fmt(pair, activeSetup.entry)}. Stop at ${fmt(pair, activeSetup.stopLoss)}. TP1 ${fmt(pair, activeSetup.takeProfit1)}.`,
         priority: 92, cooldownMs: 60_000, timestamp: Date.now(),
       };
     }

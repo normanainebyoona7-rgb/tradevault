@@ -695,6 +695,13 @@ export function LiveChart({
       if (!Number.isFinite(setup.entryPrice)) continue;
 
       const isLong = setup.direction === "long";
+      const entryColor = isLong
+        ? theme.dark
+          ? "#34d399"
+          : "#047857"
+        : theme.dark
+          ? "#fb7185"
+          : "#be123c";
 
       const levels = getApaLevels(setup);
 
@@ -834,7 +841,7 @@ export function LiveChart({
         drawHorizontalLine(
           setup.entryPrice,
           isLong ? "BUY LIMIT" : "SELL LIMIT",
-          "#111827",
+          entryColor,
           false,
           2,
           boxLeft,
@@ -1572,27 +1579,72 @@ export function LiveChart({
 
   const captureCanvas = useCallback((): HTMLCanvasElement | null => {
     const chart = chartRef.current;
+    const chartContainer = containerRef.current;
 
-    if (!chart) return null;
+    if (!chart || !chartContainer) return null;
 
-    const main = chart.takeScreenshot();
+    const chartRect = chartContainer.getBoundingClientRect();
+    if (chartRect.width <= 0 || chartRect.height <= 0) return null;
 
+    let main: HTMLCanvasElement;
+    try {
+      chart.resize(chartRect.width * 2, chartRect.height * 2, true);
+      main = chart.takeScreenshot();
+    } finally {
+      chart.resize(chartRect.width, chartRect.height, true);
+    }
+
+    const theme = palette();
+    const scale = main.width / chartRect.width;
+    const headerHeight = Math.round(68 * scale);
+    const footerHeight = Math.round(88 * scale);
     const canvas = document.createElement("canvas");
-
     canvas.width = main.width;
-    canvas.height = main.height;
+    canvas.height = main.height + headerHeight + footerHeight;
 
     const ctx = canvas.getContext("2d");
-
     if (!ctx) return null;
 
-    ctx.fillStyle = palette().bg;
+    ctx.fillStyle = theme.bg;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = theme.dark ? "#10231e" : "#f8fafc";
+    ctx.fillRect(0, 0, canvas.width, headerHeight);
 
-    ctx.drawImage(main, 0, 0);
+    const signal = analysis?.signals?.[0] ?? analysis?.signal ?? null;
+    const direction = signal?.direction === "short" ? "SELL LIMIT" : "BUY LIMIT";
+    const directionColor =
+      signal?.direction === "short"
+        ? theme.dark
+          ? "#fb7185"
+          : "#be123c"
+        : theme.dark
+          ? "#34d399"
+          : "#047857";
+
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.fillStyle = theme.dark ? "#e2efe9" : "#0f172a";
+    ctx.font = `700 ${18 * scale}px sans-serif`;
+    ctx.fillText("TRADEVAULT", 22 * scale, 24 * scale);
+    ctx.fillStyle = theme.text;
+    ctx.font = `600 ${11 * scale}px sans-serif`;
+    ctx.fillText(
+      `${selectedPair}  ·  ${timeframe}  ·  ${new Date().toLocaleString()}`,
+      22 * scale,
+      48 * scale,
+    );
+
+    if (signal) {
+      ctx.textAlign = "right";
+      ctx.fillStyle = directionColor;
+      ctx.font = `800 ${14 * scale}px sans-serif`;
+      ctx.fillText(direction, canvas.width - 22 * scale, 34 * scale);
+      ctx.textAlign = "left";
+    }
+
+    ctx.drawImage(main, 0, headerHeight);
 
     const overlayHost = overlayRef.current;
-
     if (overlayHost) {
       const hostRect = overlayHost.getBoundingClientRect();
 
@@ -1601,18 +1653,16 @@ export function LiveChart({
         const scaleY = main.height / hostRect.height;
 
         ctx.save();
-
         ctx.beginPath();
-        ctx.rect(0, 0, main.width, main.height);
+        ctx.rect(0, headerHeight, main.width, main.height);
         ctx.clip();
 
         for (const el of Array.from(overlayHost.children)) {
           const rect = el.getBoundingClientRect();
           const style = getComputedStyle(el);
-
           const x = (rect.left - hostRect.left) * scaleX;
-          const y = (rect.top - hostRect.top) * scaleY;
-
+          const y =
+            (rect.top - hostRect.top) * scaleY + headerHeight;
           const width = rect.width * scaleX;
           const height = rect.height * scaleY;
 
@@ -1625,10 +1675,9 @@ export function LiveChart({
               ctx.fillRect(x, y, width, height);
             }
 
-            const bw = Math.max(
+            const borderWidth = Math.max(
               1,
-              Number.parseFloat(style.borderTopWidth || "0") *
-                scaleX,
+              Number.parseFloat(style.borderTopWidth || "0") * scaleX,
             );
 
             if (
@@ -1637,32 +1686,23 @@ export function LiveChart({
             ) {
               ctx.strokeStyle =
                 style.borderTopColor || style.color || "#fff";
-
-              ctx.lineWidth = bw;
-
+              ctx.lineWidth = borderWidth;
               ctx.setLineDash(
                 style.borderTopStyle === "dashed"
                   ? [4 * scaleX, 4 * scaleX]
                   : [],
               );
-
               ctx.strokeRect(x, y, width, height);
-
               ctx.setLineDash([]);
             }
 
             const textContent = el.textContent || "";
-
             if (textContent) {
               const fontSize =
-                Number.parseFloat(style.fontSize || "9") *
-                scaleX;
-
+                Number.parseFloat(style.fontSize || "9") * scaleX;
               ctx.font = `${style.fontWeight || "600"} ${fontSize}px sans-serif`;
-
               ctx.fillStyle = style.color || "#fff";
               ctx.textBaseline = "top";
-
               ctx.fillText(
                 textContent,
                 x + 4 * scaleX,
@@ -1676,8 +1716,82 @@ export function LiveChart({
       }
     }
 
+    const footerTop = headerHeight + main.height;
+    ctx.fillStyle = theme.dark ? "#10231e" : "#f8fafc";
+    ctx.fillRect(0, footerTop, canvas.width, footerHeight);
+    ctx.strokeStyle = theme.border;
+    ctx.lineWidth = Math.max(1, scale);
+    ctx.beginPath();
+    ctx.moveTo(0, footerTop);
+    ctx.lineTo(canvas.width, footerTop);
+    ctx.stroke();
+
+    if (signal) {
+      const levels: Array<{
+        label: string;
+        value: unknown;
+        ratio?: string;
+        color: string;
+      }> = [
+        { label: "ENTRY", value: signal.entryPrice, color: theme.text },
+        { label: "STOP LOSS", value: signal.stopLossPrice, color: directionColor },
+        {
+          label: "TP1",
+          value: signal.takeProfit1Price,
+          ratio: signal.riskReward?.[0],
+          color: "#0d9488",
+        },
+        {
+          label: "TP2",
+          value: signal.takeProfit2Price,
+          ratio: signal.riskReward?.[1],
+          color: "#0d9488",
+        },
+        {
+          label: "TP3",
+          value: signal.takeProfit3Price,
+          ratio: signal.riskReward?.[2],
+          color: "#0284c7",
+        },
+      ];
+      const columnWidth = canvas.width / levels.length;
+
+      for (const [index, level] of levels.entries()) {
+        const x = (index + 0.5) * columnWidth;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = theme.text;
+        ctx.font = `700 ${10 * scale}px sans-serif`;
+        ctx.fillText(level.label, x, footerTop + 20 * scale);
+
+        ctx.fillStyle = level.color;
+        ctx.font = `700 ${14 * scale}px sans-serif`;
+        const price =
+          typeof level.value === "number"
+            ? formatPrice(selectedPair, level.value)
+            : "—";
+        ctx.fillText(price, x, footerTop + 43 * scale);
+
+        if (level.ratio) {
+          ctx.fillStyle = theme.text;
+          ctx.font = `600 ${9 * scale}px sans-serif`;
+          ctx.fillText(`R:R ${level.ratio}`, x, footerTop + 64 * scale);
+        }
+      }
+      ctx.textAlign = "left";
+    } else {
+      ctx.fillStyle = theme.text;
+      ctx.font = `600 ${11 * scale}px sans-serif`;
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        "Analysis only · No signal levels available",
+        22 * scale,
+        footerTop + 34 * scale,
+      );
+    }
+
     return canvas;
-  }, []);
+  }, [analysis, selectedPair, timeframe]);
 
   const handleScreenshot = async () => {
     setActionError(null);
@@ -1998,7 +2112,7 @@ export function LiveChart({
           className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm font-semibold text-foreground transition hover:bg-accent"
         >
           <Camera className="h-4 w-4" />
-          Screenshot
+          HD screenshot
         </button>
 
         {lastUpdate && (
@@ -2009,9 +2123,8 @@ export function LiveChart({
         )}
       </div>
 
-      <div className="border-t border-border bg-amber-500/5 px-4 py-2 text-[11px] text-muted-foreground">
-        APA analysis preview only. Entries, stop loss and targets are simulated
-        levels, not executed orders or guaranteed outcomes.
+      <div className="border-t border-border bg-muted/40 px-4 py-2 text-[11px] text-muted-foreground">
+        Analysis only · No orders are placed from this chart. Target levels are estimates, not guarantees.
       </div>
 
       {actionError && (
@@ -2101,12 +2214,12 @@ export function LiveChart({
                 riskReward?: string;
               }> = [
                 {
-                  label: "Simulated entry",
+                  label: "Entry",
                   value: signal.entryPrice,
                   tone: "text-foreground",
                 },
                 {
-                  label: "Simulated stop loss",
+                  label: "Stop loss",
                   value: signal.stopLossPrice,
                   tone: "text-rose-600 dark:text-rose-400",
                 },
@@ -2239,10 +2352,6 @@ export function LiveChart({
                     </ul>
                   )}
 
-                  <div className="mt-3 rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-[11px] text-muted-foreground">
-                    Simulation only. This proposal does not place or manage
-                    an order.
-                  </div>
                 </div>
               );
             })}
