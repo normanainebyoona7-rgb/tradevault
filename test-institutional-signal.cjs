@@ -33,7 +33,10 @@ require.extensions[".ts"] = (module, filename) => {
   module._compile(output, filename);
 };
 
-const { buildInstitutionalSignal } = require("./src/lib/signal.ts");
+const {
+  buildInstitutionalSignal,
+  buildTrendFibonacci,
+} = require("./src/lib/signal.ts");
 const { computeVolumeProfile } = require("./src/lib/overlays.ts");
 
 function makeCandles() {
@@ -51,6 +54,56 @@ function makeCandles() {
     };
   });
 }
+
+function makeSwingCandles(closes) {
+  return closes.map((close, index) => ({
+    time: 1_700_100_000 + index * 300,
+    open: close,
+    high: close + 0.1,
+    low: close - 0.1,
+    close,
+    volume: 100,
+    is_green: true,
+  }));
+}
+
+const swingCloses = [
+  100, 102, 104, 101, 98, 100, 103, 106, 109, 106, 104, 105, 107, 105, 103, 104,
+];
+const longFib = buildTrendFibonacci(
+  makeSwingCandles(swingCloses),
+  "long",
+  104.5,
+  103.5,
+);
+assert.equal(longFib.source, "confirmed-swing");
+assert.ok(longFib.swingStart < longFib.swingEnd);
+assert.equal(longFib.tp1, longFib.swingStart + longFib.range * 1.272);
+assert.ok(longFib.tp1 > 104.5, "long extensions must be above the entry");
+assert.ok(longFib.tp1 < longFib.tp2);
+assert.ok(longFib.tp2 < longFib.tp3);
+assert.ok(longFib.tp3 < longFib.tp4);
+
+const shortCandles = makeSwingCandles(
+  swingCloses.map((close) => 200 - close),
+);
+const shortFib = buildTrendFibonacci(shortCandles, "short", 95.5, 96.5);
+assert.equal(shortFib.source, "confirmed-swing");
+assert.ok(shortFib.swingStart > shortFib.swingEnd);
+assert.equal(shortFib.tp1, shortFib.swingStart - shortFib.range * 1.272);
+assert.ok(shortFib.tp1 < 95.5, "short extensions must be below the entry");
+assert.ok(shortFib.tp1 > shortFib.tp2);
+assert.ok(shortFib.tp2 > shortFib.tp3);
+assert.ok(shortFib.tp3 > shortFib.tp4);
+
+const rangeFallbackFib = buildTrendFibonacci(
+  makeSwingCandles(Array(20).fill(100)),
+  "long",
+  100,
+  99,
+);
+assert.equal(rangeFallbackFib.source, "range-fallback");
+assert.ok(rangeFallbackFib.tp1 > 100);
 
 const profileCandles = [
   ...Array.from({ length: 8 }, () => ({
@@ -137,6 +190,11 @@ assert.equal(result.setup.confidence, "LOW");
 assert.ok(result.setup.score <= 49);
 assert.ok(
   result.setup.notes.some((note) => note.includes("LOW-confidence fallback")),
+);
+assert.ok(result.setup.stopLoss < result.setup.entry, "long stops must remain below entry");
+assert.ok(
+  result.setup.takeProfit1 > result.setup.entry,
+  "long Fibonacci targets must remain above entry",
 );
 
 console.log("Signal model checks passed.");

@@ -25,8 +25,13 @@ import {
   X,
 } from "lucide-react";
 import { PAIR_GROUPS, formatPrice, pipSize } from "@/lib/pairs";
-import { computeOverlays, type Overlays } from "@/lib/overlays";
+import {
+  computeOverlays,
+  type Overlays,
+  type VolumeProfile,
+} from "@/lib/overlays";
 import type { Candle } from "@/lib/data/candles";
+import { detectSwingPoints } from "@/lib/market-structure";
 import { useSpeechSynthesis } from "@/hooks/useSpeechSynthesis";
 import {
   createVoiceState,
@@ -447,6 +452,238 @@ export function LiveChart({
 
       host.appendChild(box);
     };
+
+    const addChartLegend = () => {
+      const legend = document.createElement("div");
+      legend.textContent = "VOLUME PROFILE · ORDER BLOCKS · TRENDLINES";
+      legend.style.position = "absolute";
+      legend.style.left = "8px";
+      legend.style.top = "8px";
+      legend.style.padding = "3px 6px";
+      legend.style.borderRadius = "4px";
+      legend.style.background = theme.dark ? "#0b1512d9" : "#ffffffd9";
+      legend.style.color = theme.text;
+      legend.style.fontSize = "9px";
+      legend.style.fontWeight = "700";
+      legend.style.pointerEvents = "none";
+      legend.style.zIndex = "4";
+      host.appendChild(legend);
+    };
+
+    const drawVolumeProfile = (profile: VolumeProfile | null | undefined) => {
+      if (!profile || right <= 0 || !profile.bins.length) return;
+
+      const bins = [...profile.bins]
+        .filter((bin) => Number.isFinite(bin.price) && bin.volume > 0)
+        .sort((a, b) => a.price - b.price);
+      const maxVolume = Math.max(...bins.map((bin) => bin.volume));
+      if (!Number.isFinite(maxVolume) || maxVolume <= 0) return;
+
+      const profileWidth = Math.min(112, right * 0.22);
+      for (let index = 0; index < bins.length; index++) {
+        const bin = bins[index];
+        const neighbor = bins[index + 1] ?? bins[index - 1];
+        const priceStep = neighbor
+          ? Math.abs(neighbor.price - bin.price)
+          : Math.abs(bin.price) * 0.0001;
+        const centerRaw = series.priceToCoordinate(bin.price);
+        const upperRaw = series.priceToCoordinate(bin.price + priceStep / 2);
+        const lowerRaw = series.priceToCoordinate(bin.price - priceStep / 2);
+        if (centerRaw == null) continue;
+
+        const center = centerRaw as unknown as number;
+        const upper = upperRaw as unknown as number | null;
+        const lower = lowerRaw as unknown as number | null;
+        const height =
+          upper == null || lower == null
+            ? 3
+            : Math.max(2, Math.abs(lower - upper));
+        const width = Math.max(1, (bin.volume / maxVolume) * profileWidth);
+        const isPoc = Math.abs(bin.price - profile.poc) <= priceStep / 2;
+        const bar = document.createElement("div");
+
+        bar.style.position = "absolute";
+        bar.style.left = `${right - width}px`;
+        bar.style.top = `${center - height / 2}px`;
+        bar.style.width = `${width}px`;
+        bar.style.height = `${height}px`;
+        bar.style.background = isPoc
+          ? "rgba(245,158,11,0.72)"
+          : bin.buyVolume >= bin.sellVolume
+            ? "rgba(20,184,166,0.48)"
+            : "rgba(244,63,94,0.48)";
+        bar.style.pointerEvents = "none";
+        bar.style.zIndex = "1";
+        host.appendChild(bar);
+      }
+
+      drawHorizontalLine(
+        profile.poc,
+        `POC${profile.timeframe ? ` ${profile.timeframe}` : ""}`,
+        "#f59e0b",
+        false,
+        2,
+      );
+      drawHorizontalLine(profile.vah, "VAH", "#0ea5e9", true, 1);
+      drawHorizontalLine(profile.val, "VAL", "#0ea5e9", true, 1);
+    };
+
+    const drawOrderBlocks = () => {
+      const orderBlocks = overlaysRef.current?.orderBlocks ?? [];
+      const activeBlocks = orderBlocks
+        .filter((block) => {
+          if (
+            !Number.isInteger(block.index) ||
+            block.index < 0 ||
+            block.index >= candles.length ||
+            !Number.isFinite(block.top) ||
+            !Number.isFinite(block.bottom)
+          ) {
+            return false;
+          }
+
+          const laterCandles = candles.slice(block.index + 1);
+          return block.type === "bullish"
+            ? !laterCandles.some((candle) => candle.close < block.bottom)
+            : !laterCandles.some((candle) => candle.close > block.top);
+        })
+        .slice(-5);
+
+      for (const block of activeBlocks) {
+        const xRaw = timeScale.timeToCoordinate(
+          candles[block.index].time as UTCTimestamp,
+        );
+        const topRaw = series.priceToCoordinate(block.top);
+        const bottomRaw = series.priceToCoordinate(block.bottom);
+        if (topRaw == null || bottomRaw == null || xRaw == null) continue;
+
+        const left = Math.max(0, xRaw as unknown as number);
+        if (left >= right) continue;
+        const yTop = topRaw as unknown as number;
+        const yBottom = bottomRaw as unknown as number;
+        const bullish = block.type === "bullish";
+        const color = bullish ? "#10b981" : "#f43f5e";
+        const zone = document.createElement("div");
+
+        zone.style.position = "absolute";
+        zone.style.left = `${left}px`;
+        zone.style.top = `${Math.min(yTop, yBottom)}px`;
+        zone.style.width = `${right - left}px`;
+        zone.style.height = `${Math.max(2, Math.abs(yBottom - yTop))}px`;
+        zone.style.background = bullish
+          ? "rgba(16,185,129,0.10)"
+          : "rgba(244,63,94,0.10)";
+        zone.style.borderTop = `1px solid ${color}`;
+        zone.style.borderBottom = `1px solid ${color}`;
+        zone.style.pointerEvents = "none";
+        zone.style.zIndex = "1";
+        host.appendChild(zone);
+
+        const label = document.createElement("span");
+        label.textContent = bullish ? "BULLISH OB" : "BEARISH OB";
+        label.style.position = "absolute";
+        label.style.left = `${left + 4}px`;
+        label.style.top = `${Math.min(yTop, yBottom) + 2}px`;
+        label.style.color = color;
+        label.style.fontSize = "9px";
+        label.style.fontWeight = "800";
+        label.style.pointerEvents = "none";
+        label.style.zIndex = "2";
+        host.appendChild(label);
+      }
+    };
+
+    const drawTrendlines = () => {
+      const swings = detectSwingPoints(candles, 2);
+      const drawTrendline = (
+        kind: "high" | "low",
+        labelText: string,
+        color: string,
+        rising: boolean,
+      ) => {
+        const points = swings.filter((point) => point.kind === kind).slice(-2);
+        if (points.length < 2) return;
+
+        const [first, second] = points;
+        if (
+          (rising && second.price <= first.price) ||
+          (!rising && second.price >= first.price) ||
+          second.index <= first.index
+        ) {
+          return;
+        }
+
+        const lastIndex = candles.length - 1;
+        if (lastIndex <= second.index) return;
+        const slope =
+          (second.price - first.price) / (second.index - first.index);
+        const projectedPrice =
+          second.price + slope * (lastIndex - second.index);
+        const endXRaw = timeScale.timeToCoordinate(
+          candles[lastIndex].time as UTCTimestamp,
+        );
+        const endYRaw = series.priceToCoordinate(projectedPrice);
+        if (endYRaw == null) return;
+
+        let start = first;
+        let startXRaw = timeScale.timeToCoordinate(
+          first.time as UTCTimestamp,
+        );
+        let startYRaw = series.priceToCoordinate(first.price);
+        if (startXRaw == null || startYRaw == null) {
+          start = second;
+          startXRaw = timeScale.timeToCoordinate(
+            second.time as UTCTimestamp,
+          );
+          startYRaw = series.priceToCoordinate(second.price);
+        }
+        if (startXRaw == null || startYRaw == null) return;
+
+        const startX = startXRaw as unknown as number;
+        const startY = startYRaw as unknown as number;
+        const endX =
+          endXRaw == null ? right : (endXRaw as unknown as number);
+        const endY = endYRaw as unknown as number;
+        const line = document.createElement("div");
+        const length = Math.hypot(endX - startX, endY - startY);
+
+        line.style.position = "absolute";
+        line.style.left = `${startX}px`;
+        line.style.top = `${startY}px`;
+        line.style.width = `${length}px`;
+        line.style.height = "0";
+        line.style.borderTop = `2px dashed ${color}`;
+        line.style.transform = `rotate(${Math.atan2(
+          endY - startY,
+          endX - startX,
+        )}rad)`;
+        line.style.transformOrigin = "0 0";
+        line.style.pointerEvents = "none";
+        line.style.opacity = "0.85";
+        line.style.zIndex = "2";
+        host.appendChild(line);
+
+        const label = document.createElement("span");
+        label.textContent = labelText;
+        label.style.position = "absolute";
+        label.style.left = `${Math.min(right - 100, Math.max(0, endX - 92))}px`;
+        label.style.top = `${endY - 14}px`;
+        label.style.color = color;
+        label.style.fontSize = "9px";
+        label.style.fontWeight = "800";
+        label.style.pointerEvents = "none";
+        label.style.zIndex = "3";
+        host.appendChild(label);
+      };
+
+      drawTrendline("low", "RISING SUPPORT", "#8b5cf6", true);
+      drawTrendline("high", "FALLING RESISTANCE", "#f97316", false);
+    };
+
+    addChartLegend();
+    drawTrendlines();
+    drawOrderBlocks();
+    drawVolumeProfile(overlaysRef.current?.volumeProfile);
 
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
