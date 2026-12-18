@@ -1101,12 +1101,9 @@ export default function AdminPage() {
                       <p>Entry: <strong className="text-primary">{fmtPrice(signal.entryPrice)}</strong></p>
                       <p>SL: <strong className="text-rose-600 dark:text-rose-400">{fmtPrice(signal.stopLossPrice)}</strong></p>
                       <p>Risk: <strong>{signal.riskPips} pips</strong></p>
-                      <p>TP1 ┬╖ Fib 1.272: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit1Price)}</strong></p>
-                      <p>TP2 ┬╖ Fib 1.618: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit2Price)}</strong></p>
-                      <p>TP3 ┬╖ Fib 2.0: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit3Price)}</strong></p>
-                      <p className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1">
-                        TP4 ┬╖ Fib 2.618: <strong className="text-sky-600 dark:text-sky-400">{fmtPrice(signal.takeProfit4Price)}</strong>
-                      </p>
+                      <p>TP1: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit1Price)}</strong> <span className="text-muted-foreground">R:R {signal.riskReward?.[0] ?? "1:1"}</span></p>
+                      <p>TP2: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit2Price)}</strong> <span className="text-muted-foreground">R:R {signal.riskReward?.[1] ?? "1:2"}</span></p>
+                      <p>TP3: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit3Price)}</strong> <span className="text-muted-foreground">R:R {signal.riskReward?.[2] ?? "1:3"}</span></p>
                     </div>
                   </Section>
 
@@ -1870,10 +1867,9 @@ export default function AdminPage() {
                   value={brokerForm.tpLevel}
                   onChange={(e) => setBrokerForm({ ...brokerForm, tpLevel: e.target.value })}
                 >
-                  <option value="1">TP1 (1.272)</option>
-                  <option value="2">TP2 (1.618)</option>
-                  <option value="3">TP3 (2.0)</option>
-                  <option value="4">TP4 (2.618)</option>
+                  <option value="1">TP1</option>
+                  <option value="2">TP2</option>
+                  <option value="3">TP3</option>
                 </select>
               </div>
               <div>
