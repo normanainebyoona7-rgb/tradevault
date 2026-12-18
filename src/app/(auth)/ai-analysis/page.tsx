@@ -36,8 +36,13 @@ const ENGINE_CHECKS = [
   },
   {
     icon: Activity,
-    title: "APA pattern classification",
-    body: "Classifies historical price behaviour into accumulation, manipulation and distribution observations where evidence supports it.",
+    title: "Advanced price action",
+    body: "Combines confirmed swing structure, CHoCH/BOS, trendline context and candle confirmation instead of relying on one pattern.",
+  },
+  {
+    icon: BarChart3,
+    title: "Volume profile",
+    body: "Estimates POC, value area high and low from available 1-minute OHLCV bars; it is not trade-level footprint data.",
   },
   {
     icon: BarChart3,

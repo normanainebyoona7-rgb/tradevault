@@ -1892,12 +1892,30 @@ export function LiveChart({
                       {label}
                     </span>
 
-                    {signal.institutional?.pattern && (
-                      <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-muted-foreground">
-                        APA · {signal.institutional.pattern}
-                      </span>
-                    )}
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                        signal.confidence === "HIGH"
+                          ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                          : signal.confidence === "MEDIUM"
+                            ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                            : "bg-rose-500/10 text-rose-700 dark:text-rose-400"
+                      }`}
+                    >
+                      {signal.confidence || "LOW"} · {signal.confidenceScore ?? 0}/100
+                    </span>
                   </div>
+
+                  <p className="mb-2 text-[10px] text-muted-foreground">
+                    Heuristic confluence score, not a probability.
+                    {signal.confidence === "LOW" &&
+                      " Low-confluence fallback; review the evidence before acting."}
+                  </p>
+
+                  {signal.institutional?.pattern && (
+                    <span className="mb-2 inline-flex rounded-full bg-muted px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-muted-foreground">
+                      APA · {signal.institutional.pattern}
+                    </span>
+                  )}
 
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     {rows.map((item) => (
