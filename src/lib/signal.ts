@@ -292,9 +292,9 @@ export function buildRiskRewardTargets(
     roundTo(pair, roundedEntry + directionSign * risk * multiple);
 
   return [
-    targetAtRiskMultiple(1),
-    targetAtRiskMultiple(2),
+    targetAtRiskMultiple(1.5),
     targetAtRiskMultiple(3),
+    targetAtRiskMultiple(6),
   ];
 }
 
