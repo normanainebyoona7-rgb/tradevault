@@ -176,6 +176,42 @@ export async function POST(request: Request) {
     const m15Overlays =
       m15Candles.length >= 20 ? computeOverlays(pair, m15Candles) : undefined;
 
+    // >>> PATCH — build mtf with M15 SMC/VP context + merged FVG/OB/sweeps
+    // Merge M5 + M15 arrays and dedup by (index + level) so the SMC gates in
+    // signal.ts can fire from either timeframe.
+    const dedupByKey = <T extends Record<string, any>>(arr: T[], keyFn: (item: T) => string): T[] => {
+      const seen = new Set<string>();
+      const out: T[] = [];
+      for (const item of arr) {
+        const k = keyFn(item);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(item);
+      }
+      return out;
+    };
+
+    const fvgsM5: any[] = (m5Overlays as any).fvgs ?? [];
+    const fvgsM15: any[] = (m15Overlays as any)?.fvgs ?? [];
+    const fvgsMerged = dedupByKey(
+      [...fvgsM5, ...fvgsM15],
+      (f) => `${f.index ?? "?"}|${Math.round((f.top ?? 0) * 100000)}|${Math.round((f.bottom ?? 0) * 100000)}`,
+    );
+
+    const obsM5: any[] = (m5Overlays as any).orderBlocks ?? [];
+    const obsM15: any[] = (m15Overlays as any)?.orderBlocks ?? [];
+    const obsMerged = dedupByKey(
+      [...obsM5, ...obsM15],
+      (o) => `${o.index ?? "?"}|${Math.round((o.top ?? 0) * 100000)}|${Math.round((o.bottom ?? 0) * 100000)}`,
+    );
+
+    const sweepsM5: any[] = (m5Overlays as any).liquiditySweeps ?? [];
+    const sweepsM15: any[] = (m15Overlays as any)?.liquiditySweeps ?? [];
+    const sweepsMerged = dedupByKey(
+      [...sweepsM5, ...sweepsM15],
+      (s) => `${s.index ?? "?"}|${s.side ?? "?"}|${Math.round((s.level ?? 0) * 100000)}`,
+    );
+
     const mtf: MTFContext = {
       d1Structure,
       h4Structure,
@@ -183,15 +219,30 @@ export async function POST(request: Request) {
       h1Zones: (m5Overlays as any).sdZones ?? [],
       m15Structure,
       m15Zones: (m15Overlays as any)?.sdZones ?? [],
-      fvgs: (m5Overlays as any).fvgs ?? [],
-      orderBlocks: (m5Overlays as any).orderBlocks ?? [],
-      liquiditySweeps: (m5Overlays as any).liquiditySweeps ?? [],
+      fvgs: fvgsMerged,
+      orderBlocks: obsMerged,
+      liquiditySweeps: sweepsMerged,
       usdStrength,
-    };
 
+      // SMC / VP context from M15 (consumed by the new signal.ts gates)
+      m15StructureFull: m15Structure,
+      m15PremiumDiscount: (m15Overlays as any)?.premiumDiscount ?? null,
+      m15VolumeProfile: (m15Overlays as any)?.volumeProfile ?? null,
+      m15SMCZones: (m15Overlays as any)?.smcSupplyDemand ?? [],
+      m15LiquidityZones: (m15Overlays as any)?.liquidityZones ?? [],
+    };
+    // <<< PATCH
+
+    // >>> PATCH — richer console log so you can verify SMC data is flowing
+    const m15Events = (m15Structure as any)?.events?.length ?? 0;
+    const m5Events = (m5Overlays as any)?.structure?.events?.length ?? 0;
+    const m15VpSource = (m15Overlays as any)?.volumeProfile?.source ?? "n/a";
+    const m5VpSource = (m5Overlays as any)?.volumeProfile?.source ?? "n/a";
     console.log(
-      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · locked=${lockedSetup ? lockedSetup.setupId : "no"} · tier=${userTier}`,
+      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · locked=${lockedSetup ? lockedSetup.setupId : "no"} · tier=${userTier} · ` +
+        `smc= M5 ev${m5Events} VP:${m5VpSource} | M15 ev${m15Events} VP:${m15VpSource} | merged fvg=${fvgsMerged.length} ob=${obsMerged.length} sw=${sweepsMerged.length}`,
     );
+    // <<< PATCH
 
     const verifiedPrice = await getVerifiedPrice(pair, {
       price: currentPrice,

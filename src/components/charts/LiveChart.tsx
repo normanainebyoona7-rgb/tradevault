@@ -64,6 +64,7 @@ interface ChartSetup {
   takeProfit1Price: number;
   takeProfit2Price?: number | null;
   takeProfit3Price?: number | null;
+  takeProfit4Price?: number | null;
   fibonacci?: any;
   institutional?: any;
   notes?: string[];
@@ -80,6 +81,7 @@ interface AnalysisResult {
   analysis?: string;
   signal?: any;
   signals?: any[];
+  mtf?: any;
   pair: string;
   timeframe: string;
 }
@@ -113,15 +115,13 @@ function numericValue(value: unknown): number | null {
 // APA horizontal-level overlay
 //
 // Reads the fields that `buildInstitutionalSignal` in src/lib/signal.ts
-// actually emits:
-//   institutional.horizontalLevel / horizontalLevelType
-//   institutional.breakOfStructure { level, index } | null
-//   institutional.liquiditySweep  { level, extreme, index } | null
+// actually emits, including the new `institutional.smc` block:
+//   institutional.horizontalLevel / horizontalLevelType   (legacy)
+//   institutional.breakOfStructure { level }               (legacy)
+//   institutional.liquiditySweep { level, extreme }        (legacy)
+//   institutional.smc.structureM5  { kind, direction, level, aligned }
+//   institutional.smc.structureM15 { kind, direction, level, aligned }
 //   setup.zone.top / setup.zone.bottom
-//
-// The previous version read poiTop / poiBottom / breakLevel / m15PoolHigh /
-// m15PoolLow / hiddenStructureLevel — none of which exist on the signal —
-// so it returned [] and no structural lines were drawn.
 // ---------------------------------------------------------------------------
 function getApaLevels(setup: ChartSetup): Array<{
   price: number;
@@ -130,6 +130,7 @@ function getApaLevels(setup: ChartSetup): Array<{
   dashed: boolean;
 }> {
   const inst: any = setup.institutional ?? {};
+  const smc: any = inst.smc ?? {};
 
   const levels: Array<{
     price: number;
@@ -145,32 +146,39 @@ function getApaLevels(setup: ChartSetup): Array<{
     dashed = true,
   ) => {
     const price = numericValue(value);
-
     if (price == null) return;
-
-    if (levels.some((level) => Math.abs(level.price - price) < 0.00000001)) {
-      return;
-    }
-
+    if (levels.some((level) => Math.abs(level.price - price) < 0.00000001)) return;
     levels.push({ price, label, color, dashed });
   };
 
-  // APA horizontal reference level (the entry anchor)
+  // Legacy horizontal reference level (kept for backwards compat)
   const levelType =
     typeof inst.horizontalLevelType === "string"
       ? inst.horizontalLevelType.toUpperCase()
       : "LEVEL";
-
   add(inst.horizontalLevel, `APA ${levelType} LEVEL`, "#0d9488");
 
-  // Break of structure
+  // Legacy break of structure
   add(inst.breakOfStructure?.level, "BREAK LEVEL", "#d97706");
 
-  // Liquidity sweep — the level that was swept, and the extreme wick
+  // New SMC structure — M5
+  add(
+    smc.structureM5?.aligned ? smc.structureM5?.level : null,
+    `${smc.structureM5?.kind ?? "BOS"} ${smc.structureM5?.direction ?? ""}`.trim(),
+    "#d97706",
+  );
+  // New SMC structure — M15
+  add(
+    smc.structureM15?.aligned ? smc.structureM15?.level : null,
+    `${smc.structureM15?.kind ?? "BOS"} ${smc.structureM15?.direction ?? ""} (M15)`.trim(),
+    "#f59e0b",
+  );
+
+  // Legacy liquidity sweep
   add(inst.liquiditySweep?.level, "SWEEP LEVEL", "#8b5cf6");
   add(inst.liquiditySweep?.extreme, "SWEEP EXTREME", "#8b5cf6");
 
-  // POI zone edges (the box is also drawn separately)
+  // POI zone edges
   add(setup.zone?.top, "POI HIGH", "#14b8a6");
   add(setup.zone?.bottom, "POI LOW", "#14b8a6");
 
@@ -257,6 +265,24 @@ export function LiveChart({
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
+
+  // ---- Layer visibility toggles (all defaults except pivots/sessions/indicators)
+  const [layers, setLayers] = useState({
+    zones: true,
+    fvg: true,
+    orderBlocks: true,
+    sweeps: true,
+    smcZones: true,
+    liquidityPools: true,
+    structure: true,
+    volumeProfile: true,
+    premiumDiscount: true,
+    pivots: false,
+    sessions: false,
+    indicators: false,
+  });
+  const layersRef = useRef(layers);
+  layersRef.current = layers;
 
   const {
     supported: voiceSupported,
@@ -352,6 +378,8 @@ export function LiveChart({
     const chart = chartRef.current;
     const series = candleSeriesRef.current;
     const candles = candlesRef.current;
+    const ov = overlaysRef.current;
+    const L = layersRef.current;
 
     if (!host) return;
 
@@ -364,7 +392,9 @@ export function LiveChart({
     const timeScale = chart.timeScale();
     const right = timeScale.width();
     const theme = palette();
+    const pairForLabels = activeSetupRef.current[0]?.pair || selectedPair;
 
+    // ---- horizontal line helper (unchanged behaviour) --------------------
     const drawHorizontalLine = (
       price: number | null | undefined,
       label: string,
@@ -377,13 +407,11 @@ export function LiveChart({
       if (price == null || !Number.isFinite(price)) return;
 
       const yRaw = series.priceToCoordinate(price);
-
       if (yRaw == null) return;
 
       const y = yRaw as unknown as number;
 
       const line = document.createElement("div");
-
       line.style.position = "absolute";
       line.style.left = `${leftPx}px`;
       line.style.width = `${Math.max(0, widthPx)}px`;
@@ -394,18 +422,12 @@ export function LiveChart({
       } ${color}`;
       line.style.pointerEvents = "none";
       line.style.opacity = "0.9";
-
       host.appendChild(line);
 
       if (!label) return;
 
       const tag = document.createElement("span");
-
-      tag.textContent = `${label} ${formatPrice(
-        activeSetupRef.current[0]?.pair || selectedPair,
-        price,
-      )}`;
-
+      tag.textContent = `${label} ${formatPrice(pairForLabels, price)}`;
       tag.style.position = "absolute";
       tag.style.right = "6px";
       tag.style.top = `${y - 9}px`;
@@ -419,10 +441,101 @@ export function LiveChart({
       tag.style.whiteSpace = "nowrap";
       tag.style.pointerEvents = "none";
       tag.style.zIndex = "3";
-
       host.appendChild(tag);
     };
 
+    // ---- box helper ------------------------------------------------------
+    const drawBox = (
+      top: number,
+      bottom: number,
+      left: number,
+      width: number,
+      fill: string,
+      border: string,
+      opts?: { dashed?: boolean; label?: string; labelColor?: string },
+    ) => {
+      const yTopRaw = series.priceToCoordinate(top);
+      const yBotRaw = series.priceToCoordinate(bottom);
+      if (yTopRaw == null || yBotRaw == null) return;
+
+      const yTop = yTopRaw as unknown as number;
+      const yBot = yBotRaw as unknown as number;
+
+      const box = document.createElement("div");
+      box.style.position = "absolute";
+      box.style.left = `${left}px`;
+      box.style.top = `${Math.min(yTop, yBot)}px`;
+      box.style.width = `${width}px`;
+      box.style.height = `${Math.max(2, Math.abs(yBot - yTop))}px`;
+      box.style.background = fill;
+      box.style.border = `1px ${opts?.dashed ? "dashed" : "solid"} ${border}`;
+      box.style.borderRadius = "2px";
+      box.style.pointerEvents = "none";
+      host.appendChild(box);
+
+      if (opts?.label) {
+        const tag = document.createElement("span");
+        tag.textContent = opts.label;
+        tag.style.position = "absolute";
+        tag.style.left = `${left + 4}px`;
+        tag.style.top = `${Math.min(yTop, yBot) + 2}px`;
+        tag.style.padding = "0 4px";
+        tag.style.fontSize = "9px";
+        tag.style.fontWeight = "800";
+        tag.style.color = opts.labelColor ?? border;
+        tag.style.background = theme.dark ? "#0b1512cc" : "#ffffffcc";
+        tag.style.borderRadius = "3px";
+        tag.style.pointerEvents = "none";
+        tag.style.zIndex = "2";
+        host.appendChild(tag);
+      }
+    };
+
+    // ---- marker helper ---------------------------------------------------
+    const drawPriceMarker = (
+      price: number,
+      label: string,
+      color: string,
+      shape: "up" | "down" | "dot",
+      x: number,
+    ) => {
+      const yRaw = series.priceToCoordinate(price);
+      if (yRaw == null) return;
+
+      const y = yRaw as unknown as number;
+
+      const marker = document.createElement("span");
+      marker.style.position = "absolute";
+      marker.style.left = `${x}px`;
+      marker.style.top = `${y - 6}px`;
+      marker.style.color = color;
+      marker.style.fontSize = "11px";
+      marker.style.fontWeight = "900";
+      marker.style.pointerEvents = "none";
+      marker.style.textShadow = "0 0 2px rgba(0,0,0,0.6)";
+      marker.textContent =
+        shape === "up" ? "▲" : shape === "down" ? "▼" : "●";
+      host.appendChild(marker);
+
+      if (label) {
+        const tag = document.createElement("span");
+        tag.textContent = label;
+        tag.style.position = "absolute";
+        tag.style.left = `${x + 12}px`;
+        tag.style.top = `${y - 7}px`;
+        tag.style.fontSize = "9px";
+        tag.style.fontWeight = "800";
+        tag.style.color = color;
+        tag.style.background = theme.dark ? "#0b1512cc" : "#ffffffcc";
+        tag.style.border = `1px solid ${color}`;
+        tag.style.borderRadius = "3px";
+        tag.style.padding = "0 3px";
+        tag.style.pointerEvents = "none";
+        host.appendChild(tag);
+      }
+    };
+
+    // ---- legacy position box (kept for APA setup visuals) ----------------
     const drawPositionBox = (
       yA: number | null,
       yB: number | null,
@@ -434,7 +547,6 @@ export function LiveChart({
       if (yA == null || yB == null) return;
 
       const box = document.createElement("div");
-
       box.style.position = "absolute";
       box.style.left = `${left}px`;
       box.style.top = `${Math.min(yA, yB)}px`;
@@ -444,18 +556,301 @@ export function LiveChart({
       box.style.border = `1.5px solid ${border}`;
       box.style.borderRadius = "2px";
       box.style.pointerEvents = "none";
-
       host.appendChild(box);
     };
 
+    // ====================================================================
+    // 1. Volume Profile (background layer — draw first)
+    // ====================================================================
+    if (L.volumeProfile && ov?.volumeProfile) {
+      const vp = ov.volumeProfile;
+      const bins = Array.isArray(vp.bins) ? vp.bins : [];
+      const maxVol = bins.reduce((m, b) => Math.max(m, b.volume), 0);
+
+      if (maxVol > 0) {
+        const histWidth = Math.min(140, Math.max(60, right * 0.14));
+        const prices = bins.map((b) => b.price);
+        const yTopRaw = series.priceToCoordinate(Math.max(...prices));
+        const yBotRaw = series.priceToCoordinate(Math.min(...prices));
+        const yTop = yTopRaw != null ? (yTopRaw as unknown as number) : null;
+        const yBot = yBotRaw != null ? (yBotRaw as unknown as number) : null;
+
+        if (yTop != null && yBot != null) {
+          const span = Math.max(1, Math.abs(yBot - yTop));
+          const binH = span / bins.length;
+
+          for (const b of bins) {
+            const yRaw = series.priceToCoordinate(b.price);
+            if (yRaw == null) continue;
+            const y = yRaw as unknown as number;
+            const w = Math.max(1, (b.volume / maxVol) * histWidth);
+
+            const bar = document.createElement("div");
+            bar.style.position = "absolute";
+            bar.style.right = "4px";
+            bar.style.top = `${y - binH * 0.45}px`;
+            bar.style.width = `${w}px`;
+            bar.style.height = `${Math.max(1, binH * 0.9)}px`;
+            bar.style.background =
+              b.buyVolume >= b.sellVolume
+                ? "rgba(16,185,129,0.35)"
+                : "rgba(244,63,94,0.35)";
+            bar.style.pointerEvents = "none";
+            host.appendChild(bar);
+          }
+        }
+
+        drawHorizontalLine(
+          vp.poc,
+          `POC (${vp.source === "feed-volume" ? "real" : "proxy"})`,
+          "#eab308",
+          false,
+          2,
+        );
+        drawHorizontalLine(vp.vah, "VAH", "#eab308", true, 1);
+        drawHorizontalLine(vp.val, "VAL", "#eab308", true, 1);
+      }
+    }
+
+    // ====================================================================
+    // 2. S&D zones (M5 + M15)
+    // ====================================================================
+    if (L.zones && ov?.sdZones?.length) {
+      for (const z of ov.sdZones) {
+        drawBox(
+          z.top,
+          z.bottom,
+          0,
+          right,
+          z.type === "demand"
+            ? "rgba(16,185,129,0.08)"
+            : "rgba(244,63,94,0.08)",
+          z.type === "demand" ? "#059669" : "#e11d48",
+          { dashed: true, label: `S&D ${z.type.toUpperCase()} (M5)` },
+        );
+      }
+    }
+    const m15Zones = (analysis as any)?.mtf?.m15Zones;
+    if (L.zones && Array.isArray(m15Zones) && m15Zones.length) {
+      for (const z of m15Zones) {
+        drawBox(
+          z.top,
+          z.bottom,
+          0,
+          right,
+          z.type === "demand"
+            ? "rgba(16,185,129,0.05)"
+            : "rgba(244,63,94,0.05)",
+          z.type === "demand" ? "#047857" : "#be123c",
+          { dashed: true, label: `S&D ${z.type.toUpperCase()} (M15)` },
+        );
+      }
+    }
+
+    // ====================================================================
+    // 3. FVG
+    // ====================================================================
+    if (L.fvg && ov?.fvgs?.length) {
+      for (const f of ov.fvgs as any[]) {
+        const top = Math.max(f.top ?? f.high ?? 0, f.bottom ?? f.low ?? 0);
+        const bottom = Math.min(f.top ?? f.high ?? 0, f.bottom ?? f.low ?? 0);
+        if (!Number.isFinite(top) || !Number.isFinite(bottom) || top === bottom)
+          continue;
+        const bull = (f.direction ?? f.type ?? "bullish") === "bullish";
+        drawBox(
+          top,
+          bottom,
+          0,
+          right,
+          bull ? "rgba(34,197,94,0.10)" : "rgba(239,68,68,0.10)",
+          bull ? "#16a34a" : "#dc2626",
+          { dashed: false, label: `FVG ${bull ? "Bull" : "Bear"}` },
+        );
+      }
+    }
+
+    // ====================================================================
+    // 4. Order Blocks
+    // ====================================================================
+    if (L.orderBlocks && ov?.orderBlocks?.length) {
+      for (const o of ov.orderBlocks as any[]) {
+        const top = Math.max(o.top ?? o.high ?? 0, o.bottom ?? o.low ?? 0);
+        const bottom = Math.min(o.top ?? o.high ?? 0, o.bottom ?? o.low ?? 0);
+        if (!Number.isFinite(top) || !Number.isFinite(bottom) || top === bottom)
+          continue;
+        const bull = (o.direction ?? o.type ?? "bullish") === "bullish";
+        drawBox(
+          top,
+          bottom,
+          0,
+          right,
+          bull ? "rgba(59,130,246,0.10)" : "rgba(249,115,22,0.10)",
+          bull ? "#2563eb" : "#ea580c",
+          { dashed: false, label: `OB ${bull ? "Bull" : "Bear"}` },
+        );
+      }
+    }
+
+    // ====================================================================
+    // 5. SMC supply/demand (purple)
+    // ====================================================================
+    if (L.smcZones && ov?.smcSupplyDemand?.length) {
+      for (const z of ov.smcSupplyDemand as any[]) {
+        const top = Math.max(z.top ?? z.high ?? 0, z.bottom ?? z.low ?? 0);
+        const bottom = Math.min(z.top ?? z.high ?? 0, z.bottom ?? z.low ?? 0);
+        if (!Number.isFinite(top) || !Number.isFinite(bottom) || top === bottom)
+          continue;
+        const isSupply = (z.type ?? z.kind ?? "supply") === "supply";
+        drawBox(
+          top,
+          bottom,
+          0,
+          right,
+          "rgba(168,85,247,0.08)",
+          "#a855f7",
+          { dashed: true, label: `SMC ${isSupply ? "Supply" : "Demand"}` },
+        );
+      }
+    }
+
+    // ====================================================================
+    // 6. Liquidity sweeps (markers)
+    // ====================================================================
+    if (L.sweeps && ov?.liquiditySweeps?.length) {
+      for (const s of ov.liquiditySweeps as any[]) {
+        const level = Number(s.level ?? s.price ?? 0);
+        if (!Number.isFinite(level) || level <= 0) continue;
+        const side = s.side ?? s.kind ?? "";
+        const isBuySide = side === "buy_side" || side === "high";
+        drawPriceMarker(
+          level,
+          `${isBuySide ? "BSL" : "SSL"} sweep${s.reclaimed ? " ✓" : ""}`,
+          "#8b5cf6",
+          isBuySide ? "down" : "up",
+          Math.max(0, right - 200),
+        );
+      }
+    }
+
+    // ====================================================================
+    // 7. Liquidity pools (BSL/SSL horizontal)
+    // ====================================================================
+    if (L.liquidityPools && ov?.liquidityZones?.length) {
+      for (const z of ov.liquidityZones as any[]) {
+        const price =
+          typeof z.price === "number"
+            ? z.price
+            : typeof z.top === "number" && typeof z.bottom === "number"
+              ? (z.top + z.bottom) / 2
+              : typeof z.top === "number"
+                ? z.top
+                : typeof z.bottom === "number"
+                  ? z.bottom
+                  : null;
+        if (price == null || !Number.isFinite(price)) continue;
+        const kind = (z.side ?? z.kind ?? z.type ?? "")
+          .toString()
+          .toLowerCase();
+        const isBsl =
+          kind.includes("buy") ||
+          kind.includes("high") ||
+          kind === "bsl";
+        drawHorizontalLine(
+          price,
+          isBsl ? "BSL pool" : "SSL pool",
+          "#7c3aed",
+          true,
+          1,
+        );
+      }
+    }
+
+    // ====================================================================
+    // 8. BOS / CHoCH events
+    // ====================================================================
+    if (L.structure && ov?.structure?.events?.length) {
+      for (const ev of ov.structure.events) {
+        const level = Number(ev.level ?? 0);
+        if (!Number.isFinite(level) || level <= 0) continue;
+        const isBull = ev.direction === "bullish";
+        drawHorizontalLine(
+          level,
+          `${ev.type} ${isBull ? "Bull" : "Bear"}`,
+          isBull ? "#0ea5e9" : "#f97316",
+          true,
+          1,
+        );
+      }
+    }
+
+    // ====================================================================
+    // 9. Premium / Discount band
+    // ====================================================================
+    if (L.premiumDiscount && ov?.premiumDiscount) {
+      const pd = ov.premiumDiscount;
+      drawBox(
+        pd.rangeHigh,
+        pd.rangeLow,
+        0,
+        right,
+        "rgba(148,163,184,0.06)",
+        "rgba(148,163,184,0.40)",
+        { dashed: false },
+      );
+      drawHorizontalLine(pd.equilibrium, "EQ 50%", "#94a3b8", true, 1);
+      drawHorizontalLine(pd.oteHigh, "OTE high", "#22d3ee", true, 1);
+      drawHorizontalLine(pd.oteLow, "OTE low", "#22d3ee", true, 1);
+    }
+
+    // ====================================================================
+    // 10. Pivots (optional)
+    // ====================================================================
+    if (L.pivots && ov?.pivots) {
+      const p = ov.pivots;
+      const rows: Array<[string, number, string]> = [
+        ["PP", p.pp, "#f59e0b"],
+        ["R1", p.r1, "#dc2626"],
+        ["R2", p.r2, "#dc2626"],
+        ["R3", p.r3, "#dc2626"],
+        ["S1", p.s1, "#16a34a"],
+        ["S2", p.s2, "#16a34a"],
+        ["S3", p.s3, "#16a34a"],
+      ];
+      for (const [label, price, color] of rows) {
+        drawHorizontalLine(price, `Pivot ${label}`, color, true, 1);
+      }
+    }
+
+    // ====================================================================
+    // 11. Sessions (optional)
+    // ====================================================================
+    if (L.sessions && ov?.sessions?.length) {
+      for (const s of ov.sessions) {
+        drawBox(
+          s.high,
+          s.low,
+          0,
+          right,
+          s.name === "london"
+            ? "rgba(59,130,246,0.06)"
+            : s.name === "ny"
+              ? "rgba(251,146,60,0.06)"
+              : "rgba(148,163,184,0.05)",
+          "rgba(148,163,184,0.35)",
+          { dashed: true, label: `Session ${s.name.toUpperCase()}` },
+        );
+      }
+    }
+
+    // ====================================================================
+    // 12. Signal setup + Fib + Entry/SL/TPs
+    // ====================================================================
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
 
       const isLong = setup.direction === "long";
-
       const levels = getApaLevels(setup);
 
-      // Draw APA horizontal structure and liquidity levels.
       for (const level of levels) {
         drawHorizontalLine(
           level.price,
@@ -466,44 +861,46 @@ export function LiveChart({
         );
       }
 
-      // Draw the APA point-of-interest area.
       if (
         setup.zone &&
         Number.isFinite(setup.zone.top) &&
         Number.isFinite(setup.zone.bottom)
       ) {
-        const yTopRaw = series.priceToCoordinate(setup.zone.top);
-        const yBottomRaw = series.priceToCoordinate(setup.zone.bottom);
-
-        if (yTopRaw != null && yBottomRaw != null) {
-          const yTop = yTopRaw as unknown as number;
-          const yBottom = yBottomRaw as unknown as number;
-
-          const box = document.createElement("div");
-
-          box.style.position = "absolute";
-          box.style.left = "0";
-          box.style.width = `${right}px`;
-          box.style.top = `${Math.min(yTop, yBottom)}px`;
-          box.style.height = `${Math.max(
-            2,
-            Math.abs(yBottom - yTop),
-          )}px`;
-          box.style.background = isLong
+        drawBox(
+          setup.zone.top,
+          setup.zone.bottom,
+          0,
+          right,
+          isLong
             ? "rgba(16,185,129,0.12)"
-            : "rgba(244,63,94,0.12)";
-          box.style.border = `1px dashed ${
-            isLong ? "#059669" : "#e11d48"
-          }`;
-          box.style.pointerEvents = "none";
+            : "rgba(244,63,94,0.12)",
+          isLong ? "#059669" : "#e11d48",
+          { dashed: true, label: `POI ${isLong ? "Demand" : "Supply"}` },
+        );
+      }
 
-          host.appendChild(box);
+      // Fibonacci levels
+      const fib = setup.fibonacci;
+      if (fib) {
+        const fibRows: Array<[string, any, string]> = [
+          ["Fib 0.5", fib.ret_0_5, "#94a3b8"],
+          ["Fib 0.618", fib.ret_0_618, "#94a3b8"],
+          ["Fib 1.272", fib.ext_1_272, "#0d9488"],
+          ["Fib 1.618", fib.ext_1_618, "#0d9488"],
+          ["Fib 2.0", fib.ext_2_0, "#0284c7"],
+          ["Fib 2.618", fib.ext_2_618, "#0284c7"],
+        ];
+        for (const [label, price, color] of fibRows) {
+          if (typeof price === "number") {
+            drawHorizontalLine(price, label, color, true, 1);
+          }
         }
       }
 
       const tp1 = setup.takeProfit1Price;
       const tp2 = setup.takeProfit2Price ?? tp1;
       const tp3 = setup.takeProfit3Price ?? tp2;
+      const tp4 = setup.takeProfit4Price ?? tp3;
 
       const yEntryRaw = series.priceToCoordinate(setup.entryPrice);
       const ySLRaw = series.priceToCoordinate(setup.stopLossPrice);
@@ -511,27 +908,25 @@ export function LiveChart({
 
       const yEntry =
         yEntryRaw == null ? null : (yEntryRaw as unknown as number);
-
-      const ySL =
-        ySLRaw == null ? null : (ySLRaw as unknown as number);
-
-      const yTP3 =
-        yTP3Raw == null ? null : (yTP3Raw as unknown as number);
+      const ySL = ySLRaw == null ? null : (ySLRaw as unknown as number);
+      const yTP3 = yTP3Raw == null ? null : (yTP3Raw as unknown as number);
 
       if (yEntry != null && ySL != null) {
         const boxLeft = Math.max(0, right * 0.42);
         const boxWidth = Math.max(90, right * 0.42);
 
-        drawPositionBox(
-          yEntry,
-          yTP3,
-          boxLeft,
-          boxWidth,
-          isLong
-            ? "rgba(56,189,248,0.15)"
-            : "rgba(244,63,94,0.15)",
-          isLong ? "#0ea5e9" : "#e11d48",
-        );
+        if (yTP3 != null) {
+          drawPositionBox(
+            yEntry,
+            yTP3,
+            boxLeft,
+            boxWidth,
+            isLong
+              ? "rgba(56,189,248,0.15)"
+              : "rgba(244,63,94,0.15)",
+            isLong ? "#0ea5e9" : "#e11d48",
+          );
+        }
 
         drawPositionBox(
           yEntry,
@@ -552,36 +947,12 @@ export function LiveChart({
           boxWidth,
         );
 
-        drawHorizontalLine(
-          tp1,
-          "TP1",
-          "#0d9488",
-          true,
-          1,
-          boxLeft,
-          boxWidth,
-        );
-
-        drawHorizontalLine(
-          tp2,
-          "TP2",
-          "#0d9488",
-          true,
-          1,
-          boxLeft,
-          boxWidth,
-        );
-
-        drawHorizontalLine(
-          tp3,
-          "TP3",
-          "#0284c7",
-          true,
-          1,
-          boxLeft,
-          boxWidth,
-        );
-
+        drawHorizontalLine(tp1, "TP1", "#0d9488", true, 1, boxLeft, boxWidth);
+        drawHorizontalLine(tp2, "TP2", "#0d9488", true, 1, boxLeft, boxWidth);
+        drawHorizontalLine(tp3, "TP3", "#0284c7", true, 1, boxLeft, boxWidth);
+        if (tp4 !== tp3) {
+          drawHorizontalLine(tp4, "TP4", "#0284c7", true, 1, boxLeft, boxWidth);
+        }
         drawHorizontalLine(
           setup.stopLossPrice,
           "SIM SL",
@@ -593,7 +964,7 @@ export function LiveChart({
         );
       }
     }
-  }, [selectedPair]);
+  }, [selectedPair, analysis]);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -703,6 +1074,11 @@ export function LiveChart({
       priceLinesRef.current = [];
     };
   }, [drawBoxes]);
+
+  // Redraw whenever a layer toggle changes
+  useEffect(() => {
+    drawBoxes();
+  }, [layers, drawBoxes]);
 
   useEffect(() => {
     let cancelled = false;
@@ -919,6 +1295,7 @@ export function LiveChart({
             analysis: data.analysis,
             signal: data.signal,
             signals: returnedSignals,
+            mtf: data.mtf,
             pair,
             timeframe: tf,
           });
@@ -998,6 +1375,7 @@ export function LiveChart({
               analysis: data.analysis,
               signal: null,
               signals: [],
+              mtf: data.mtf,
               pair,
               timeframe: tf,
             });
@@ -1722,6 +2100,41 @@ export function LiveChart({
           </>
         )}
 
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background px-2 py-1.5 text-[11px] font-semibold text-foreground">
+          {(
+            [
+              ["zones", "Zones"],
+              ["fvg", "FVG"],
+              ["orderBlocks", "OB"],
+              ["sweeps", "Sweeps"],
+              ["smcZones", "SMC"],
+              ["liquidityPools", "Pools"],
+              ["structure", "BOS/CHoCH"],
+              ["volumeProfile", "VP"],
+              ["premiumDiscount", "P/D"],
+              ["pivots", "Pivots"],
+              ["sessions", "Sessions"],
+              ["indicators", "Indicators"],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() =>
+                setLayers((prev) => ({ ...prev, [key]: !prev[key] }))
+              }
+              className={`rounded px-1.5 py-0.5 transition ${
+                layers[key]
+                  ? "bg-primary text-primary-foreground"
+                  : "bg-muted text-muted-foreground hover:text-foreground"
+              }`}
+              title={`Toggle ${label} on chart`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         <button
           onClick={handleScreenshot}
           className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm font-semibold text-foreground transition hover:bg-accent"
@@ -1861,6 +2274,15 @@ export function LiveChart({
                       {
                         label: "TP3 · extension",
                         value: signal.takeProfit3Price,
+                        tone: "text-emerald-600 dark:text-emerald-400",
+                      },
+                    ]
+                  : []),
+                ...(signal.takeProfit4Price != null
+                  ? [
+                      {
+                        label: "TP4 · extension",
+                        value: signal.takeProfit4Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
                       },
                     ]

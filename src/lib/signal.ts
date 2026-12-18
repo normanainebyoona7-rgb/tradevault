@@ -89,6 +89,15 @@ export interface MTFContext {
   orderBlocks?: any[];
   liquiditySweeps?: any[];
   usdStrength?: UsdStrength;
+
+  // >>> PATCH — SMC / VP context carried from M15 by analyze-chart/route.ts
+  // All optional so the route can be patched separately without a build break.
+  m15StructureFull?: any;        // MarketStructure (events, lastEvent, lastSwingHigh/Low)
+  m15PremiumDiscount?: any;      // PremiumDiscount
+  m15VolumeProfile?: any;        // VolumeProfile
+  m15SMCZones?: any[];           // SMCSupplyDemand[]
+  m15LiquidityZones?: any[];     // SMCLiquidity[]
+  // <<< PATCH
 }
 
 export interface InstitutionalSignalInput {
@@ -318,6 +327,87 @@ function directionFromUsdStrength(pair: string, bias: UsdStrength["bias"]): Sign
   }
   return role === "quote" ? "long" : "short";
 }
+
+// >>> PATCH — SMC / VP helpers ------------------------------------------------
+
+interface StructureSummary {
+  aligned: boolean;
+  kind: "BOS" | "CHoCH" | "none";
+  direction: "bullish" | "bearish" | "none";
+  level: number | null;
+  ageCandles: number | null;
+}
+
+function summarizeStructure(
+  structure: any,
+  direction: SignalDirection,
+  candleCount: number,
+  maxAgeCandles = 30,
+): StructureSummary {
+  if (!structure || !Array.isArray(structure.events) || structure.events.length === 0) {
+    return { aligned: false, kind: "none", direction: "none", level: null, ageCandles: null };
+  }
+  const sorted = [...structure.events].sort(
+    (a: any, b: any) => (b.index ?? 0) - (a.index ?? 0),
+  );
+  const recent = sorted.find(
+    (e: any) => typeof e.index === "number" && candleCount - e.index <= maxAgeCandles,
+  );
+  if (!recent) {
+    return { aligned: false, kind: "none", direction: "none", level: null, ageCandles: null };
+  }
+  const eventDir = recent.direction === "bullish" ? "long" : "short";
+  return {
+    aligned: eventDir === direction,
+    kind: recent.type ?? "BOS",
+    direction: recent.direction ?? "none",
+    level: typeof recent.level === "number" ? recent.level : null,
+    ageCandles: typeof recent.index === "number" ? candleCount - recent.index : null,
+  };
+}
+
+interface VpSummary {
+  hasRealVolume: boolean;
+  hvnNearEntry: boolean;
+  lvnClearToTp1: boolean;
+  secondNodePrice: number | null;
+}
+
+function summarizeVolumeProfile(
+  vp: any,
+  entry: number,
+  tp1: number,
+  atr: number,
+): VpSummary {
+  if (!vp || !Array.isArray(vp.bins) || vp.bins.length === 0) {
+    return { hasRealVolume: false, hvnNearEntry: false, lvnClearToTp1: false, secondNodePrice: null };
+  }
+  const hasRealVolume = vp.source === "feed-volume";
+  const bins: { price: number; volume: number }[] = vp.bins;
+  const maxVol = Math.max(...bins.map((b) => b.volume));
+  if (!Number.isFinite(maxVol) || maxVol <= 0) {
+    return { hasRealVolume, hvnNearEntry: false, lvnClearToTp1: false, secondNodePrice: null };
+  }
+
+  const pocPrice = typeof vp.poc === "number" ? vp.poc : 0;
+  const withoutPoc = bins.filter(
+    (b) => Math.abs(b.price - pocPrice) > (atr * 0.05 || 1e-9),
+  );
+  const sortedByVol = [...withoutPoc].sort((a, b) => b.volume - a.volume);
+  const second = sortedByVol[0] ?? null;
+  const secondNodePrice = second?.price ?? null;
+
+  const nearEntry = (price: number) => Math.abs(price - entry) <= atr * 0.75;
+  const hvnNearEntry = nearEntry(pocPrice) || (secondNodePrice != null && nearEntry(secondNodePrice));
+
+  const lo = Math.min(entry, tp1);
+  const hi = Math.max(entry, tp1);
+  const between = bins.filter((b) => b.price >= lo && b.price <= hi);
+  const lvnClearToTp1 = between.every((b) => b.volume < maxVol * 0.5);
+
+  return { hasRealVolume, hvnNearEntry, lvnClearToTp1, secondNodePrice };
+}
+// <<< PATCH
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { candles, currentPrice, pair, mtf } = input;
@@ -686,6 +776,65 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
 
   const midEntry = entryLevel === "mid" || entryLevel === "poc";
 
+  // >>> PATCH — SMC / VP gates ------------------------------------------------
+  const structureAny = (input.overlays as any)?.structure ?? null;
+  const mtfStructureFull = (mtf as any)?.m15StructureFull ?? null;
+
+  const structureSummaryM5 = summarizeStructure(
+    structureAny,
+    direction,
+    candles.length,
+    30,
+  );
+  const structureSummaryM15 = summarizeStructure(
+    mtfStructureFull,
+    direction,
+    Array.isArray(input.m15Candles) ? input.m15Candles.length : 0,
+    30,
+  );
+  const bosChochAligned = structureSummaryM5.aligned || structureSummaryM15.aligned;
+
+  const pdAny =
+    (input.overlays as any)?.premiumDiscount ??
+    (mtf as any)?.m15PremiumDiscount ??
+    null;
+  const pdZone: "premium" | "discount" | "equilibrium" | "none" =
+    pdAny?.zone ?? "none";
+  const discountForLong = direction === "long" && pdZone === "discount";
+  const premiumForShort = direction === "short" && pdZone === "premium";
+
+  const liquidityPools: any[] =
+    (input.overlays as any)?.liquidityZones ??
+    (mtf as any)?.m15LiquidityZones ??
+    [];
+  const liquidityPoolTarget = liquidityPools.some((z: any) => {
+    const top = z?.top ?? z?.price ?? null;
+    const bottom = z?.bottom ?? z?.price ?? null;
+    const fallback = z?.price ?? null;
+    const price =
+      typeof fallback === "number"
+        ? fallback
+        : typeof top === "number" && typeof bottom === "number"
+          ? (top + bottom) / 2
+          : typeof top === "number"
+            ? top
+            : typeof bottom === "number"
+              ? bottom
+              : null;
+    if (price == null || !Number.isFinite(price)) return false;
+    if (direction === "long") {
+      return price > entry && price <= entry + atr * 2;
+    }
+    return price < entry && price >= entry - atr * 2;
+  });
+
+  const vpForSummary =
+    (input.overlays as any)?.volumeProfile ??
+    (mtf as any)?.m15VolumeProfile ??
+    null;
+  const vpSummary = summarizeVolumeProfile(vpForSummary, entry, takeProfit1, atr);
+  // <<< PATCH
+
   const gates = {
     biasAligned,
     m15Aligned,
@@ -700,6 +849,16 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     volumeStrong,
     pocAligned,
     rrOk: rewardPips[0] >= riskPips * 2,
+
+    // >>> PATCH — new gates
+    bosChochAligned,
+    discountForLong,
+    premiumForShort,
+    liquidityPoolTarget,
+    hvnConfluence: vpSummary.hvnNearEntry,
+    lvnPathClear: vpSummary.lvnClearToTp1,
+    vpRealVolume: vpSummary.hasRealVolume,
+    // <<< PATCH
   };
 
   if (mode === "strict" && usdRole && usdStrength && usdStrength.bias !== "mixed" && !usdAligned) {
@@ -710,6 +869,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     };
   }
 
+  // >>> PATCH — strict mode now requires BOS/CHoCH + PD/VP confluence
   const strictPassed =
     gates.biasAligned &&
     gates.m15Aligned &&
@@ -721,7 +881,11 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     gates.liquiditySweep &&
     gates.volumeStrong &&
     gates.rrOk &&
-    gates.usdAligned;
+    gates.usdAligned &&
+    gates.bosChochAligned &&
+    (gates.discountForLong || gates.premiumForShort || gates.pocAligned) &&
+    (gates.hvnConfluence || gates.pocAligned);
+  // <<< PATCH
 
   if (mode === "strict" && !strictPassed) {
     const missed = Object.entries(gates)
@@ -749,6 +913,15 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   if (gates.volumeStrong) score += 5;
   if (gates.pocAligned) score += 5;
   if (gates.rrOk) score += 5;
+
+  // >>> PATCH — SMC / VP scoring additions
+  if (gates.bosChochAligned) score += 5;
+  if (gates.discountForLong || gates.premiumForShort) score += 5;
+  if (gates.liquidityPoolTarget) score += 5;
+  if (gates.hvnConfluence && gates.vpRealVolume) score += 5;
+  if (gates.lvnPathClear) score += 3;
+  // <<< PATCH
+
   score = Math.min(100, score);
 
   const highProfile = gates.midEntry && gates.confirmation && gates.sessionGood;
@@ -771,6 +944,10 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const usdNote = usdStrength
     ? `USD strength: score ${usdStrength.score} (${usdStrength.bias})${usdRole ? ` · pair ${usdAligned ? "aligned" : "conflicts"}` : ""}`
     : "USD strength: n/a";
+
+  const bosLabel = gates.bosChochAligned
+    ? `${structureSummaryM5.aligned ? structureSummaryM5.kind : structureSummaryM15.kind} ${structureSummaryM5.aligned ? structureSummaryM5.direction : structureSummaryM15.direction}`
+    : "—";
 
   return {
     setup: {
@@ -803,6 +980,9 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         `Entry: ${roundTo(pair, entry)} (limit · ${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Session: ${session}${sessionGood ? " ✓" : " ✗"} · Sweep: ${recentSweep ? "yes" : "no"} · FVG: ${hasFvgOverlap ? "yes" : "no"} · OB: ${hasObOverlap ? "yes" : "no"} · Vol: ${volumeStrong ? "yes" : "no"}`,
+        // >>> PATCH — SMC note
+        `SMC: BOS/CHoCH ${bosLabel} · PD ${pdZone} · pool ${gates.liquidityPoolTarget ? "yes" : "no"} · HVN ${gates.hvnConfluence ? "yes" : "no"} · LVN-path ${gates.lvnPathClear ? "yes" : "no"} · VP ${gates.vpRealVolume ? "real" : "proxy"}`,
+        // <<< PATCH
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 ${roundTo(pair, takeProfit1)} (1.272) · TP2 ${roundTo(pair, takeProfit2)} (1.618) · TP3 ${roundTo(pair, takeProfit3)} (2.0) · TP4 ${roundTo(pair, takeProfit4)} (2.618)`,
       ],
@@ -850,6 +1030,15 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
           strong: confirmation.strong,
           type: confirmation.type,
         },
+        // >>> PATCH — expose SMC summary for the chart
+        smc: {
+          structureM5: structureSummaryM5,
+          structureM15: structureSummaryM15,
+          premiumDiscount: pdAny,
+          liquidityPoolTarget: gates.liquidityPoolTarget,
+          vpSummary,
+        },
+        // <<< PATCH
       },
     },
     reason: `MTF Sniper (${mode}): ${direction.toUpperCase()} (${directionSource}) score=${score}${usdStrength ? ` · USD ${usdStrength.bias}` : ""} · entry=${entryNote} · ${slNote}.`,
