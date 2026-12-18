@@ -75,6 +75,7 @@ const longFib = buildTrendFibonacci(
   "long",
   104.5,
   103.5,
+  "EUR/USD",
 );
 assert.equal(longFib.source, "confirmed-swing");
 assert.ok(longFib.swingStart < longFib.swingEnd);
@@ -87,7 +88,13 @@ assert.ok(longFib.tp3 < longFib.tp4);
 const shortCandles = makeSwingCandles(
   swingCloses.map((close) => 200 - close),
 );
-const shortFib = buildTrendFibonacci(shortCandles, "short", 95.5, 96.5);
+const shortFib = buildTrendFibonacci(
+  shortCandles,
+  "short",
+  95.5,
+  96.5,
+  "EUR/USD",
+);
 assert.equal(shortFib.source, "confirmed-swing");
 assert.ok(shortFib.swingStart > shortFib.swingEnd);
 assert.equal(shortFib.tp1, shortFib.swingStart - shortFib.range * 1.272);
@@ -101,9 +108,38 @@ const rangeFallbackFib = buildTrendFibonacci(
   "long",
   100,
   99,
+  "EUR/USD",
 );
 assert.equal(rangeFallbackFib.source, "range-fallback");
 assert.ok(rangeFallbackFib.tp1 > 100);
+
+const narrowGoldCandles = makeSwingCandles(
+  [3749.99, 3750, 3750.01, 3750, 3749.99, 3750, 3750.01, 3750.02, 3750.01, 3750, 3750.01, 3750.02, 3750.01, 3750, 3749.99, 3750],
+).map((candle) => ({
+  ...candle,
+  high: candle.close + 0.002,
+  low: candle.close - 0.002,
+}));
+const narrowGoldFib = buildTrendFibonacci(
+  narrowGoldCandles,
+  "long",
+  3750,
+  3749.99,
+  "XAU/USD",
+);
+const roundedGoldTargets = [
+  narrowGoldFib.tp1,
+  narrowGoldFib.tp2,
+  narrowGoldFib.tp3,
+  narrowGoldFib.tp4,
+].map((target) => Number(target.toFixed(2)));
+assert.equal(narrowGoldFib.source, "range-fallback");
+assert.ok(
+  roundedGoldTargets[0] < roundedGoldTargets[1] &&
+    roundedGoldTargets[1] < roundedGoldTargets[2] &&
+    roundedGoldTargets[2] < roundedGoldTargets[3],
+  "rounded gold Fibonacci targets must remain distinct and ordered",
+);
 
 const profileCandles = [
   ...Array.from({ length: 8 }, () => ({

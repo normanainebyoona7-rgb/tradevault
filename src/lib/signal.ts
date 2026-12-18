@@ -182,8 +182,11 @@ export function buildTrendFibonacci(
   direction: SignalDirection,
   entry: number,
   stopLoss: number,
+  pair: string,
 ): FibonacciData {
   const swings = detectSwingPoints(candles, 2);
+  const minimumTargetGap = 2 * 10 ** -priceDecimals(pair);
+  const minimumSwingRange = minimumTargetGap / (1.618 - 1.272);
   let swingStart: number | undefined;
   let swingEnd: number | undefined;
 
@@ -199,7 +202,7 @@ export function buildTrendFibonacci(
             swing.kind === "low" &&
             swing.index < high.index &&
             swing.price <= entry &&
-            swing.price < high.price,
+            high.price - swing.price >= minimumSwingRange,
         )
         .sort((a, b) => b.index - a.index)[0];
 
@@ -221,7 +224,7 @@ export function buildTrendFibonacci(
             swing.kind === "high" &&
             swing.index < low.index &&
             swing.price >= entry &&
-            swing.price > low.price,
+            swing.price - low.price >= minimumSwingRange,
         )
         .sort((a, b) => b.index - a.index)[0];
 
@@ -238,7 +241,11 @@ export function buildTrendFibonacci(
     const recent = candles.slice(-40);
     const recentHigh = Math.max(...recent.map((candle) => candle.high));
     const recentLow = Math.min(...recent.map((candle) => candle.low));
-    const range = Math.max(recentHigh - recentLow, Math.abs(entry - stopLoss));
+    const range = Math.max(
+      recentHigh - recentLow,
+      Math.abs(entry - stopLoss),
+      minimumSwingRange,
+    );
 
     source = "range-fallback";
     if (direction === "long") {
@@ -596,7 +603,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       : zoneSource === "15m" && input.m15Candles && input.m15Candles.length >= 20
         ? input.m15Candles
         : candles;
-  const fib = buildTrendFibonacci(fibSourceCandles, direction, entry, stopLoss);
+  const fib = buildTrendFibonacci(
+    fibSourceCandles,
+    direction,
+    entry,
+    stopLoss,
+    pair,
+  );
 
   const takeProfit1 = fib.tp1;
   const takeProfit2 = fib.tp2;
@@ -930,7 +943,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 ${roundTo(pair, takeProfit1)} (1.272) · TP2 ${roundTo(pair, takeProfit2)} (1.618) · TP3 ${roundTo(pair, takeProfit3)} (2.0) · TP4 ${roundTo(pair, takeProfit4)} (2.618)`,
         ...(fib.source === "range-fallback"
-          ? ["Fibonacci levels use the recent range because no confirmed directional swing pair was available."]
+          ? ["Fibonacci levels use a precision-safe recent-range fallback because no sufficiently wide confirmed directional swing pair was available."]
           : []),
         ...(strictFallbackNote ? [strictFallbackNote] : []),
       ],
