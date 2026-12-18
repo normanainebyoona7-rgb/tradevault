@@ -233,7 +233,7 @@ export function evaluateVoiceTriggers(params: {
         const isLong = activeSetup.direction === "long";
         return {
           type: "apa_sniper_found", action: "PLACE",
-          message: `TradeVault APA AI: valid APA ${pattern} ${isLong ? "buy" : "sell"} scenario on ${pair}. ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}. Simulated stop loss at ${fmt(pair, activeSetup.stopLoss)}. TP1 ${fmt(pair, activeSetup.takeProfit1)}. TP2 ${fmt(pair, activeSetup.takeProfit2)}. TP3 ${fmt(pair, activeSetup.takeProfit3)}. R:R ${activeSetup.riskReward?.[0] ?? "1:3"}. Review this simulated limit-order proposal before using it.`,
+          message: `TradeVault APA AI: valid APA ${pattern} ${isLong ? "buy" : "sell"} scenario on ${pair}. ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}. Simulated stop loss at ${fmt(pair, activeSetup.stopLoss)}. TP1 ${fmt(pair, activeSetup.takeProfit1)}. TP2 ${fmt(pair, activeSetup.takeProfit2)}. TP3 ${fmt(pair, activeSetup.takeProfit3)}. Risk/reward ratios: TP1 ${activeSetup.riskReward?.[0] ?? "1:1.5"}, TP2 ${activeSetup.riskReward?.[1] ?? "1:3"}, TP3 ${activeSetup.riskReward?.[2] ?? "1:6"}. Review this simulated limit-order proposal before using it.`,
           priority: 95, cooldownMs: 900_000, timestamp: Date.now(),
         };
       }

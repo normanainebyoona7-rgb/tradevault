@@ -114,17 +114,17 @@ const longRiskTargets = buildRiskRewardTargets(
   "long",
   "EUR/USD",
 );
-assert.deepEqual(longRiskTargets, [1.101, 1.102, 1.103]);
+assert.deepEqual(longRiskTargets, [1.1015, 1.103, 1.106]);
 const shortRiskTargets = buildRiskRewardTargets(
   1.1,
   1.101,
   "short",
   "EUR/USD",
 );
-assert.deepEqual(shortRiskTargets, [1.099, 1.098, 1.097]);
+assert.deepEqual(shortRiskTargets, [1.0985, 1.097, 1.094]);
 assert.deepEqual(
   buildRiskRewardTargets(3750, 3749.9, "long", "XAU/USD"),
-  [3750.1, 3750.2, 3750.3],
+  [3750.15, 3750.3, 3750.6],
 );
 
 const rangeFallbackFib = buildTrendFibonacci(
@@ -258,7 +258,7 @@ assert.ok(
     result.setup.takeProfit2 < result.setup.takeProfit3,
   "long risk/reward targets must increase in price toward TP3",
 );
-assert.deepEqual(result.setup.riskReward, ["1:1.0", "1:2.0", "1:3.0"]);
+assert.deepEqual(result.setup.riskReward, ["1:1.5", "1:3.0", "1:6.0"]);
 assert.equal(result.setup.rewardPips.length, 3);
 
 console.log("Signal model checks passed.");

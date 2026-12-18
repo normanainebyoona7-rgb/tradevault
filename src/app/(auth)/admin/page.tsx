@@ -1101,9 +1101,9 @@ export default function AdminPage() {
                       <p>Entry: <strong className="text-primary">{fmtPrice(signal.entryPrice)}</strong></p>
                       <p>SL: <strong className="text-rose-600 dark:text-rose-400">{fmtPrice(signal.stopLossPrice)}</strong></p>
                       <p>Risk: <strong>{signal.riskPips} pips</strong></p>
-                      <p>TP1: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit1Price)}</strong> <span className="text-muted-foreground">R:R {signal.riskReward?.[0] ?? "1:1"}</span></p>
-                      <p>TP2: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit2Price)}</strong> <span className="text-muted-foreground">R:R {signal.riskReward?.[1] ?? "1:2"}</span></p>
-                      <p>TP3: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit3Price)}</strong> <span className="text-muted-foreground">R:R {signal.riskReward?.[2] ?? "1:3"}</span></p>
+                      <p>TP1: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit1Price)}</strong> <span className="text-muted-foreground">R:R {signal.riskReward?.[0] ?? "1:1.5"}</span></p>
+                      <p>TP2: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit2Price)}</strong> <span className="text-muted-foreground">R:R {signal.riskReward?.[1] ?? "1:3"}</span></p>
+                      <p>TP3: <strong className="text-emerald-600 dark:text-emerald-400">{fmtPrice(signal.takeProfit3Price)}</strong> <span className="text-muted-foreground">R:R {signal.riskReward?.[2] ?? "1:6"}</span></p>
                     </div>
                   </Section>
 
