@@ -416,7 +416,7 @@ assert.ok(
 );
 assert.match(result.setup.institutional.slSource, /m15-.*atr-buffer/);
 assert.ok(
-  result.setup.notes.some((note) => /5-candle swing lookback/.test(note)),
+  result.setup.notes.some((note) => /Swing lookback: 5 candles/.test(note)),
 );
 assert.ok(
   Number(result.setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R,
@@ -488,8 +488,8 @@ for (const { pair, pairCandles, result: pairResult } of allPairSignals) {
     `${pair}: entry, stop, and TP must be correctly ordered`,
   );
   assert.ok(
-    Math.abs(setup.entry - setup.stopLoss) / calculateAtr(pairCandles) >= 1.49,
-    `${pair}: stop should respect the 1.5 M15 ATR minimum distance`,
+    Math.abs(setup.entry - setup.stopLoss) / calculateAtr(pairCandles) >= 0.74,
+    `${pair}: stop should respect the 0.75 M15 ATR minimum distance`,
   );
   assert.match(
     setup.institutional.slSource,
@@ -533,7 +533,7 @@ const zoneEdgeStop = selectRecentSwingAtrStop(
     low: 1.0999,
     close: 1.1,
   })),
-  0.0002,
+  0.001,
   "EUR/USD",
 );
 assert.equal(zoneEdgeStop?.basis, "min-atr-floor");
@@ -566,7 +566,12 @@ assert.match(
 );
 assert.ok(
   liquidityBackedProvisionalResult.setup.notes.some((note) =>
-    /0\.75 M15 ATR/.test(note),
+    /0\.25 M15 ATR\(14\) buffer/.test(note),
+  ),
+);
+assert.ok(
+  liquidityBackedProvisionalResult.setup.notes.some((note) =>
+    /0\.75 ATR minimum distance/.test(note),
   ),
 );
 const missingM15Result = buildInstitutionalSignal({
@@ -867,7 +872,7 @@ assert.ok(
 );
 
 const singleTargetAtr = calculateAtr(singleTargetCandles);
-const singleTargetStopBuffer = Math.max(singleTargetAtr * 0.75, 0.0002);
+const singleTargetStopBuffer = Math.max(singleTargetAtr * 0.25, 0.0002);
 const singleTargetStopPoolPrice =
   singleTargetResult.setup.stopLoss -
   0.0003 +

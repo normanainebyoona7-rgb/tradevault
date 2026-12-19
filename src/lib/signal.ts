@@ -120,8 +120,8 @@ export interface LiquidityTargetCandidate {
 
 export const MIN_LIQUIDITY_TARGET_R = 1.5;
 const STOP_LOSS_ATR_PERIOD = 14;
-const STOP_LOSS_ATR_BUFFER_MULTIPLE = 0.75;
-const STOP_LOSS_MIN_ATR_MULTIPLE = 1.5;
+const STOP_LOSS_ATR_BUFFER_MULTIPLE = 0.25;
+const STOP_LOSS_MIN_ATR_MULTIPLE = 0.75;
 const STOP_LOSS_SWING_LOOKBACK = 5;
 
 export function selectLiquidityTarget(
@@ -1399,7 +1399,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         `Entry: ${roundTo(pair, entry)} (limit Â· ${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Confluence: HTF ${macroAligned ? "yes" : "no"} Â· M15 ${m15Aligned ? "yes" : "no"} Â· sweep ${recentSweep ? "yes" : "no"} Â· FVG ${hasFvgOverlap ? "yes" : "no"} Â· OB ${hasObOverlap ? "yes" : "no"} Â· volume ${volumeStrong ? "yes" : "no"} Â· POC-in-zone ${pocAligned ? "yes" : "no"}`,
-        `Stop reference: nearest recent ${stopTimeframe} swing beyond the POI using a ${STOP_LOSS_SWING_LOOKBACK}-candle swing lookback plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR; when unavailable, the POI boundary is used. A ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance is enforced.`,
+        `Professional stop model: confirmed ${stopTimeframe} swing beyond the POI plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR(14) buffer; ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance and a 2-pip floor. Swing lookback: ${STOP_LOSS_SWING_LOOKBACK} candles. The stop is never pulled inside invalidation.`,
         `Session: ${session}${sessionGood ? " âœ“" : " âœ—"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 (single exit): ${roundTo(pair, takeProfit1)} (${riskReward[0]}) at ${liquidityTarget.source}; minimum reward-to-risk is 1:${MIN_LIQUIDITY_TARGET_R.toFixed(1)}.`,
@@ -1840,7 +1840,7 @@ function buildProvisionalDirectionalSignal(
         `Entry: ${entry} limit order using ${entryModel}; the order may not fill.`,
         `Stop loss: ${stopLoss}, ${stopSelection.basis === "swing" ? `nearest ${stopTimeframe} swing beyond the zone + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer` : stopSelection.basis === "zone-edge" ? `zone edge + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer` : `${STOP_LOSS_MIN_ATR_MULTIPLE} ${stopAtrTimeframe} ATR minimum-distance floor`}; minimum distance is two pair-specific pips.`,
         `Single TP: ${takeProfit1} (${riskReward}) using ${targetSource}. The 1.5R fallback is a reference level, not a forecast.`,
-        `Stop reference: nearest recent ${stopTimeframe} swing beyond the zone using a ${STOP_LOSS_SWING_LOOKBACK}-candle swing lookback plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR; the zone edge is used when no qualifying swing exists, with a ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance.`,
+        `Professional stop model: confirmed ${stopTimeframe} swing beyond the zone plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR(14) buffer; ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance and a 2-pip floor. Swing lookback: ${STOP_LOSS_SWING_LOOKBACK} candles. The stop is never pulled inside invalidation.`,
         "Target selection uses the nearest unmitigated opposing swing or liquidity pool across D1, H4, H1, M15, and M5 that meets the minimum reward-to-risk.",
         `Confluence score ${confidenceScore}/100 is heuristic, not a probability or profitability estimate.`,
         "Analysis only: no order is placed. Liquidity and volume-profile levels are OHLCV estimates, not actual order-book or institutional order data.",
