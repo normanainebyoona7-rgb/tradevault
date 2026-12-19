@@ -38,7 +38,7 @@ const {
   buildRiskRewardTargets,
   buildTrendFibonacci,
   MIN_LIQUIDITY_TARGET_R,
-  selectLiquidityBackedStop,
+  selectAtrBackedStop,
   selectLiquidityTarget,
   validatePendingLimitSetup,
 } = require("./src/lib/signal.ts");
@@ -410,6 +410,11 @@ assert.equal(result.setup.takeProfit2, 0);
 assert.equal(result.setup.takeProfit3, 0);
 assert.match(result.setup.institutional.tpSources[0], /liquidity/);
 assert.ok(
+  Math.abs(result.setup.entry - result.setup.stopLoss) >=
+    calculateAtr(candles) * 2.5 - 0.00001,
+);
+assert.match(result.setup.institutional.slSource, /m5-atr/);
+assert.ok(
   Number(result.setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R,
 );
 assert.match(result.reason, /Provisional LONG candidate/);
@@ -449,6 +454,7 @@ const allPairSignals = PAIRS.map((pair) => {
   };
   return {
     pair,
+    pairCandles,
     result: buildInstitutionalSignal({
       ...signalInput,
       pair,
@@ -465,7 +471,7 @@ const allPairSignals = PAIRS.map((pair) => {
   };
 });
 
-for (const { pair, result: pairResult } of allPairSignals) {
+for (const { pair, pairCandles, result: pairResult } of allPairSignals) {
   assert.ok(pairResult.setup, `${pair}: ${pairResult.reason}`);
   const setup = pairResult.setup;
   assert.ok(Number.isFinite(setup.entry), `${pair}: entry must be finite`);
@@ -478,15 +484,21 @@ for (const { pair, result: pairResult } of allPairSignals) {
     `${pair}: entry, stop, and TP must be correctly ordered`,
   );
   assert.ok(
+    Math.abs(setup.entry - setup.stopLoss) / calculateAtr(pairCandles) >= 2.49,
+    `${pair}: stop should be at least 2.5 M5 ATR from entry`,
+  );
+  assert.ok(
     Number(setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R - 0.01,
     `${pair}: target should meet the minimum reward-to-risk`,
   );
 }
 
-const provisionalAtr = calculateAtr(candles);
-const provisionalStopBuffer = Math.max(provisionalAtr * 0.25, 0.0002);
-const provisionalStopPoolPrice =
-  result.setup.stopLoss - 0.001 + provisionalStopBuffer;
+assert.equal(selectAtrBackedStop("long", 100, 99, 2, "EUR/USD"), 95);
+assert.equal(selectAtrBackedStop("long", 100, 94, 2, "EUR/USD"), 94);
+assert.equal(selectAtrBackedStop("short", 100, 101, 2, "EUR/USD"), 105);
+assert.equal(selectAtrBackedStop("long", 1.1, 1.09999, 0.00001, "EUR/USD"), 1.0998);
+assert.equal(selectAtrBackedStop("long", 100, 101, 2, "EUR/USD"), null);
+
 const liquidityBackedProvisionalResult = buildInstitutionalSignal({
   ...signalInput,
   mtf: {
@@ -495,7 +507,7 @@ const liquidityBackedProvisionalResult = buildInstitutionalSignal({
       ...signalInput.mtf.h1LiquidityZones,
       {
         type: "sell_side",
-        price: provisionalStopPoolPrice,
+        price: 99,
         touches: 2,
         index: candles.length - 2,
       },
@@ -503,104 +515,23 @@ const liquidityBackedProvisionalResult = buildInstitutionalSignal({
   },
 });
 assert.ok(liquidityBackedProvisionalResult.setup);
-assert.ok(
-  liquidityBackedProvisionalResult.setup.stopLoss <= result.setup.stopLoss,
-  "adding an opposing liquidity pool must not tighten the selected stop",
+assert.equal(
+  liquidityBackedProvisionalResult.setup.stopLoss,
+  result.setup.stopLoss,
+  "liquidity pools should not move an ATR-based stop",
 );
-assert.match(
-  liquidityBackedProvisionalResult.setup.institutional.slSource,
-  /liquidity|swing/,
-);
+assert.match(liquidityBackedProvisionalResult.setup.institutional.slSource, /m5-atr/);
 assert.ok(
   liquidityBackedProvisionalResult.setup.notes.some((note) =>
-    /liquidity|swing/.test(note),
+    /at least 2.5x the 14-period M5 ATR/.test(note),
   ),
 );
-
-const longLiquidityStop = selectLiquidityBackedStop(
-  "long",
-  100,
-  99,
-  2,
-  "EUR/USD",
-  [
-    { price: 98.4, source: "near sell-side pool" },
-    { price: 97, source: "too-far sell-side pool" },
-    { price: 100.2, source: "wrong-side pool" },
-  ],
-);
-assert.equal(longLiquidityStop?.source, "near sell-side pool");
-assert.equal(longLiquidityStop?.stopLoss, 97.9);
-const timeframeBufferedLiquidityStop = selectLiquidityBackedStop(
-  "long",
-  100,
-  99,
-  2,
-  "EUR/USD",
-  [{
-    price: 98.4,
-    source: "H4 unmitigated swing low liquidity",
-    buffer: 0.2,
-    bufferTimeframe: "H4",
-  }],
-);
-assert.equal(timeframeBufferedLiquidityStop?.stopLoss, 98.2);
-assert.equal(timeframeBufferedLiquidityStop?.bufferTimeframe, "H4");
-const preferredTimeframeStop = selectLiquidityBackedStop(
-  "long",
-  100,
-  99,
-  2,
-  "EUR/USD",
-  [
-    {
-      price: 98.4,
-      source: "H1 swing low",
-      buffer: 0.2,
-      bufferTimeframe: "H1",
-    },
-    {
-      price: 98.8,
-      source: "M5 swing low",
-      buffer: 0.1,
-      bufferTimeframe: "M5",
-    },
-  ],
-);
-assert.equal(preferredTimeframeStop?.source, "H1 swing low");
 assert.equal(
   selectLiquidityTarget("long", 100, 98, [
     { price: 104, source: "H4 target" },
     { price: 103, source: "M5 target" },
   ])?.source,
   "M5 target",
-);
-const distantLongLiquidityStop = selectLiquidityBackedStop(
-  "long",
-  100,
-  99,
-  2,
-  "EUR/USD",
-  [{ price: 97, source: "distant sell-side pool" }],
-);
-assert.equal(distantLongLiquidityStop?.stopLoss, 96.5);
-const shortLiquidityStop = selectLiquidityBackedStop(
-  "short",
-  100,
-  101,
-  2,
-  "EUR/USD",
-  [
-    { price: 101.6, source: "near buy-side pool" },
-    { price: 103, source: "too-far buy-side pool" },
-    { price: 99.8, source: "wrong-side pool" },
-  ],
-);
-assert.equal(shortLiquidityStop?.source, "near buy-side pool");
-assert.equal(shortLiquidityStop?.stopLoss, 102.1);
-assert.equal(
-  selectLiquidityBackedStop("long", 100, 99, 2, "EUR/USD", []),
-  null,
 );
 
 const noFallbackResult = buildInstitutionalSignal({
@@ -857,7 +788,7 @@ const singleTargetInput = {
       },
     ],
     h1LiquidityZones: [
-      { type: "buy_side", price: 1.1017, touches: 2, index: 20 },
+      { type: "buy_side", price: 1.103, touches: 2, index: 20 },
     ],
     usdStrength: { score: -10, bias: "usd-weak", details: [] },
   },
@@ -915,15 +846,12 @@ const liquidityBackedConfirmedResult = buildInstitutionalSignal({
 });
 assert.ok(liquidityBackedConfirmedResult.setup, liquidityBackedConfirmedResult.reason);
 assert.equal(liquidityBackedConfirmedResult.setup.setupStatus, "confirmed");
-assert.ok(
-  liquidityBackedConfirmedResult.setup.stopLoss <=
-    singleTargetResult.setup.stopLoss,
-  "adding an opposing liquidity pool must not tighten the selected stop",
+assert.equal(
+  liquidityBackedConfirmedResult.setup.stopLoss,
+  singleTargetResult.setup.stopLoss,
+  "liquidity pools should not move an ATR-based stop",
 );
-assert.match(
-  liquidityBackedConfirmedResult.setup.institutional.slSource,
-  /liquidity|swing/,
-);
+assert.match(liquidityBackedConfirmedResult.setup.institutional.slSource, /m5-atr/);
 
 const multiTimeframeLiquidityResult = buildInstitutionalSignal({
   ...singleTargetInput,
@@ -941,10 +869,7 @@ assert.ok(
   multiTimeframeLiquidityResult.setup,
   multiTimeframeLiquidityResult.reason,
 );
-assert.match(
-  multiTimeframeLiquidityResult.setup.institutional.slSource,
-  /(?:D1|H4|H1|M15|M5) unmitigated swing low liquidity/,
-);
+assert.match(multiTimeframeLiquidityResult.setup.institutional.slSource, /m5-atr/);
 assert.match(
   multiTimeframeLiquidityResult.setup.institutional.tpSources[0],
   /H4 unmitigated swing high liquidity/,
