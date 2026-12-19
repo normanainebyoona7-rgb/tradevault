@@ -326,6 +326,10 @@ const signalInput = {
     h4Structure: { trend: "bullish" },
     h1Structure: { trend: "bullish" },
     m15Structure: { trend: "bearish" },
+    h1LiquidityZones: [
+      { type: "buy_side", price: 1.102, touches: 2, index: 20 },
+      { type: "buy_side", price: 1.103, touches: 2, index: 30 },
+    ],
     usdStrength: { score: 10, bias: "usd-strong", details: [] },
   },
   d1Candles: candles,
@@ -342,10 +346,14 @@ assert.ok(result.setup.stopLoss < result.setup.entry);
 assert.ok(result.setup.takeProfit1 > result.setup.entry);
 assert.equal(result.setup.takeProfit2, 0);
 assert.equal(result.setup.takeProfit3, 0);
+assert.match(result.setup.institutional.tpSources[0], /liquidity/);
 assert.ok(
   Number(result.setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R,
 );
 assert.match(result.reason, /Provisional LONG candidate/);
+assert.ok(result.setup.institutional.apaFramework);
+assert.ok(result.setup.notes.some((note) => /Walk-forward sweep\/break\/retest replay/.test(note)));
+assert.ok(result.setup.notes.some((note) => /Invalidation X:/.test(note)));
 
 const noFallbackResult = buildInstitutionalSignal({
   ...signalInput,
@@ -478,6 +486,7 @@ const singleTargetInput = {
 };
 const singleTargetResult = buildInstitutionalSignal(singleTargetInput);
 assert.ok(singleTargetResult.setup, singleTargetResult.reason);
+assert.equal(singleTargetResult.setup.setupStatus, "confirmed");
 assert.equal(singleTargetResult.setup.direction, "long");
 assert.ok(
   singleTargetResult.setup.stopLoss < singleTargetCandles[sweepIndex].low,
