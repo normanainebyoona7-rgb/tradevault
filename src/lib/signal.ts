@@ -119,9 +119,9 @@ export interface LiquidityTargetCandidate {
 }
 
 export const MIN_LIQUIDITY_TARGET_R = 1.5;
-const STRUCTURAL_STOP_ATR_BUFFER_MULTIPLE = 0.25;
 const STOP_LOSS_ATR_PERIOD = 14;
-const STOP_LOSS_ATR_MULTIPLE = 2.5;
+const STOP_LOSS_ATR_BUFFER_MULTIPLE = 0.75;
+const STOP_LOSS_MIN_ATR_MULTIPLE = 1.5;
 
 export function selectLiquidityTarget(
   direction: SignalDirection,
@@ -197,42 +197,76 @@ function isRecentLiquidity(
   return !candles || level.index >= candles.length - recentBars;
 }
 
-function structuralStopBuffer(atr: number, pair: string): number {
-  return Math.max(atr * STRUCTURAL_STOP_ATR_BUFFER_MULTIPLE, pipSize(pair) * 2);
+export interface SwingAtrStopSelection {
+  stopLoss: number;
+  basis: "swing" | "zone-edge" | "min-atr-floor";
 }
 
-export function selectAtrBackedStop(
+export function selectRecentSwingAtrStop(
   direction: SignalDirection,
   entry: number,
-  structuralStop: number,
+  zoneBoundary: number,
+  candles: Candle[],
   atr: number,
   pair: string,
-): number | null {
+): SwingAtrStopSelection | null {
   if (
     !Number.isFinite(entry) ||
     entry <= 0 ||
-    !Number.isFinite(structuralStop) ||
+    !Number.isFinite(zoneBoundary) ||
     !Number.isFinite(atr) ||
     atr <= 0 ||
-    (direction === "long" ? structuralStop >= entry : structuralStop <= entry)
+    (direction === "long" ? zoneBoundary > entry : zoneBoundary < entry)
   ) {
     return null;
   }
 
-  const minimumRisk = Math.max(
-    atr * STOP_LOSS_ATR_MULTIPLE,
+  const swingKind = direction === "long" ? "low" : "high";
+  const recentSwing = detectSwingPoints(candles, 2)
+    .filter(
+      (swing) =>
+        swing.kind === swingKind &&
+        (direction === "long"
+          ? swing.price < zoneBoundary
+          : swing.price > zoneBoundary),
+    )
+    .sort((a, b) => b.index - a.index)[0];
+  const basis: SwingAtrStopSelection["basis"] = recentSwing
+    ? "swing"
+    : "zone-edge";
+  const referencePrice = recentSwing?.price ?? zoneBoundary;
+  const buffer = Math.max(
+    atr * STOP_LOSS_ATR_BUFFER_MULTIPLE,
     pipSize(pair) * 2,
   );
-  const structuralRisk = Math.abs(entry - structuralStop);
-  const risk = Math.max(minimumRisk, structuralRisk);
-  const stopLoss = roundTo(
-    pair,
-    direction === "long" ? entry - risk : entry + risk,
+  let stopLoss =
+    direction === "long"
+      ? referencePrice - buffer
+      : referencePrice + buffer;
+  const minimumDistance = Math.max(
+    atr * STOP_LOSS_MIN_ATR_MULTIPLE,
+    pipSize(pair) * 2,
   );
-  return Number.isFinite(stopLoss) &&
-    (direction === "long" ? stopLoss < entry : stopLoss > entry)
-    ? stopLoss
-    : null;
+  let selectedBasis: SwingAtrStopSelection["basis"] = basis;
+  if (Math.abs(entry - stopLoss) < minimumDistance) {
+    stopLoss =
+      direction === "long"
+        ? entry - minimumDistance
+        : entry + minimumDistance;
+    selectedBasis = "min-atr-floor";
+  }
+  stopLoss = roundTo(pair, stopLoss);
+  if (
+    !Number.isFinite(stopLoss) ||
+    (direction === "long" ? stopLoss >= entry : stopLoss <= entry)
+  ) {
+    return null;
+  }
+
+  return {
+    stopLoss,
+    basis: selectedBasis,
+  };
 }
 
 function calcATR(candles: Candle[], period = 14): number {
@@ -868,27 +902,33 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     confirmationAtr,
   );
 
-  const sweepCandle = candles[latestSweep.index];
-  const slBuffer = structuralStopBuffer(atr, pair);
-  const structuralStopLoss =
-    direction === "long"
-      ? Math.min(sweepCandle.low, chosenZone.bottom) - slBuffer
-      : Math.max(sweepCandle.high, chosenZone.top) + slBuffer;
-  const stopLoss = selectAtrBackedStop(
+  const stopCandles =
+    input.m15Candles && input.m15Candles.length >= 20
+      ? input.m15Candles
+      : candles;
+  const stopTimeframe = stopCandles === input.m15Candles ? "M15" : "M5";
+  const stopAtrValue = calcATR(stopCandles, STOP_LOSS_ATR_PERIOD);
+  const stopAtr = stopAtrValue > 0 ? stopAtrValue : atr;
+  const stopAtrTimeframe = stopAtrValue > 0 ? stopTimeframe : atrSource;
+  const zoneBoundary =
+    direction === "long" ? chosenZone.bottom : chosenZone.top;
+  const stopSelection = selectRecentSwingAtrStop(
     direction,
     entry,
-    structuralStopLoss,
-    atr,
+    zoneBoundary,
+    stopCandles,
+    stopAtr,
     pair,
   );
-  if (stopLoss == null) {
+  if (!stopSelection) {
     return {
       setup: null,
-      reason: "Could not derive a valid ATR stop beyond the sweep invalidation.",
+      reason: "Could not derive a valid swing-based stop beyond the POI.",
       notes: [],
     };
   }
-  const slBasis = `minimum ${STOP_LOSS_ATR_MULTIPLE}x ${STOP_LOSS_ATR_PERIOD}-period ${atrSource} ATR with sweep/POI invalidation`;
+  const stopLoss = stopSelection.stopLoss;
+  const slBasis = `${stopSelection.basis} + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer`;
 
   const fibSourceCandles =
     zoneSource === "1H" && input.h1Candles && input.h1Candles.length >= 20
@@ -1290,7 +1330,12 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         ? "MEDIUM"
         : "LOW";
 
-  const slNote = `at least ${STOP_LOSS_ATR_MULTIPLE}x the ${STOP_LOSS_ATR_PERIOD}-period ${atrSource} ATR from entry, widened as needed to remain beyond the sweep/POI invalidation`;
+  const slNote =
+    stopSelection.basis === "swing"
+      ? `nearest ${stopTimeframe} swing beyond POI + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer`
+      : stopSelection.basis === "zone-edge"
+        ? `POI boundary + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer`
+        : `${STOP_LOSS_MIN_ATR_MULTIPLE} ${stopAtrTimeframe} ATR minimum-distance floor`;
 
   const entryNote =
     entryLevel === "poc"
@@ -1343,7 +1388,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         `Entry: ${roundTo(pair, entry)} (limit Â· ${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Confluence: HTF ${macroAligned ? "yes" : "no"} Â· M15 ${m15Aligned ? "yes" : "no"} Â· sweep ${recentSweep ? "yes" : "no"} Â· FVG ${hasFvgOverlap ? "yes" : "no"} Â· OB ${hasObOverlap ? "yes" : "no"} Â· volume ${volumeStrong ? "yes" : "no"} Â· POC-in-zone ${pocAligned ? "yes" : "no"}`,
-        `Stop reference: at least ${STOP_LOSS_ATR_MULTIPLE}x the ${STOP_LOSS_ATR_PERIOD}-period ${atrSource} ATR from entry, or farther if needed to clear the sweep/POI invalidation; prices are rounded to pair precision.`,
+        `Stop reference: nearest recent ${stopTimeframe} swing beyond the POI plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR; when unavailable, the POI boundary is used. A ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance is enforced.`,
         `Session: ${session}${sessionGood ? " âœ“" : " âœ—"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 (single exit): ${roundTo(pair, takeProfit1)} (${riskReward[0]}) at ${liquidityTarget.source}; minimum reward-to-risk is 1:${MIN_LIQUIDITY_TARGET_R.toFixed(1)}.`,
@@ -1370,7 +1415,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         analysisTimeframe: "1H",
         setupTimeframe: zoneSource,
         entryTimeframe: "5m",
-        slSource: `${atrSource.toLowerCase()}-atr${STOP_LOSS_ATR_PERIOD}-2.5x-with-sweep-invalidation`,
+        slSource: `${stopTimeframe.toLowerCase()}-${stopSelection.basis}-atr-buffer`,
         slBasis,
         entryLevel,
         tpSources: [liquidityTarget.source],
@@ -1440,7 +1485,7 @@ function buildProvisionalDirectionalSignal(
   if (!atrSource) {
     return { setup: null, reason: rejectionReason, notes: [] };
   }
-  const { timeframe: stopTimeframe, value: atr } = atrSource;
+  const { timeframe: atrTimeframe, value: atr } = atrSource;
 
   const trend = (value: unknown): string =>
     typeof value === "string" ? value.toLowerCase() : "neutral";
@@ -1569,30 +1614,34 @@ function buildProvisionalDirectionalSignal(
     entry = roundTo(pair, currentPrice + minOffset);
   }
 
-  const recentCandles = candles.slice(-20);
-  const recentLow = Math.min(...recentCandles.map((candle) => candle.low));
-  const recentHigh = Math.max(...recentCandles.map((candle) => candle.high));
-  const slBuffer = structuralStopBuffer(atr, pair);
-  const structuralStopLoss = roundTo(
-    pair,
+  const stopCandles =
+    input.m15Candles && input.m15Candles.length >= 20
+      ? input.m15Candles
+      : candles;
+  const stopTimeframe = stopCandles === input.m15Candles ? "M15" : "M5";
+  const stopAtrValue = calcATR(stopCandles, STOP_LOSS_ATR_PERIOD);
+  const stopAtr = stopAtrValue > 0 ? stopAtrValue : atr;
+  const stopAtrTimeframe = stopAtrValue > 0 ? stopTimeframe : atrTimeframe;
+  const zoneBoundary =
     direction === "long"
-      ? Math.min(recentLow, entry) - slBuffer
-      : Math.max(recentHigh, entry) + slBuffer,
-  );
-  const stopLoss = selectAtrBackedStop(
+      ? entryZone?.zone.bottom ?? entry
+      : entryZone?.zone.top ?? entry;
+  const stopSelection = selectRecentSwingAtrStop(
     direction,
     entry,
-    structuralStopLoss,
-    atr,
+    zoneBoundary,
+    stopCandles,
+    stopAtr,
     pair,
   );
-  if (stopLoss == null) {
+  if (!stopSelection) {
     return {
       setup: null,
-      reason: "Could not derive a valid ATR stop beyond the recent swing.",
+      reason: "Could not derive a valid swing-based stop beyond the entry zone.",
       notes: [],
     };
   }
+  const stopLoss = stopSelection.stopLoss;
   const risk = Math.abs(entry - stopLoss);
 
   if (
@@ -1768,9 +1817,9 @@ function buildProvisionalDirectionalSignal(
         ...(cryptoNote ? [cryptoNote] : []),
         ...apaFrameworkNotes(pair, apaFramework),
         `Entry: ${entry} limit order using ${entryModel}; the order may not fill.`,
-        `Stop loss: ${stopLoss}, at least ${STOP_LOSS_ATR_MULTIPLE}x the ${STOP_LOSS_ATR_PERIOD}-period ${stopTimeframe} ATR from entry or farther to clear the recent 20-candle swing; minimum distance is two pair-specific pips.`,
+        `Stop loss: ${stopLoss}, ${stopSelection.basis === "swing" ? `nearest ${stopTimeframe} swing beyond the zone + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer` : stopSelection.basis === "zone-edge" ? `zone edge + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer` : `${STOP_LOSS_MIN_ATR_MULTIPLE} ${stopAtrTimeframe} ATR minimum-distance floor`}; minimum distance is two pair-specific pips.`,
         `Single TP: ${takeProfit1} (${riskReward}) using ${targetSource}. The 1.5R fallback is a reference level, not a forecast.`,
-        `Stop reference: at least ${STOP_LOSS_ATR_MULTIPLE}x the ${STOP_LOSS_ATR_PERIOD}-period ${stopTimeframe} ATR from entry, widened as needed to remain beyond the recent swing.`,
+        `Stop reference: nearest recent ${stopTimeframe} swing beyond the zone plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR; the zone edge is used when no qualifying swing exists, with a ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance.`,
         "Target selection uses the nearest unmitigated opposing swing or liquidity pool across D1, H4, H1, M15, and M5 that meets the minimum reward-to-risk.",
         `Confluence score ${confidenceScore}/100 is heuristic, not a probability or profitability estimate.`,
         "Analysis only: no order is placed. Liquidity and volume-profile levels are OHLCV estimates, not actual order-book or institutional order data.",
@@ -1781,7 +1830,7 @@ function buildProvisionalDirectionalSignal(
         analysisTimeframe: "1H",
         setupTimeframe: "provisional",
         entryTimeframe: "5m",
-        slSource: `${stopTimeframe.toLowerCase()}-atr${STOP_LOSS_ATR_PERIOD}-2.5x-with-recent-swing-invalidation`,
+        slSource: `${stopTimeframe.toLowerCase()}-${stopSelection.basis}-atr-buffer`,
         tpSources: [targetSource],
         targetRewardRisk: riskReward,
         targetMinimumR: MIN_LIQUIDITY_TARGET_R,

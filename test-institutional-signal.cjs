@@ -38,7 +38,7 @@ const {
   buildRiskRewardTargets,
   buildTrendFibonacci,
   MIN_LIQUIDITY_TARGET_R,
-  selectAtrBackedStop,
+  selectRecentSwingAtrStop,
   selectLiquidityTarget,
   validatePendingLimitSetup,
 } = require("./src/lib/signal.ts");
@@ -411,9 +411,9 @@ assert.equal(result.setup.takeProfit3, 0);
 assert.match(result.setup.institutional.tpSources[0], /liquidity/);
 assert.ok(
   Math.abs(result.setup.entry - result.setup.stopLoss) >=
-    calculateAtr(candles) * 2.5 - 0.00001,
+    calculateAtr(candles) * 1.5 - 0.00001,
 );
-assert.match(result.setup.institutional.slSource, /m5-atr/);
+assert.match(result.setup.institutional.slSource, /m5-.*atr-buffer/);
 assert.ok(
   Number(result.setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R,
 );
@@ -484,8 +484,8 @@ for (const { pair, pairCandles, result: pairResult } of allPairSignals) {
     `${pair}: entry, stop, and TP must be correctly ordered`,
   );
   assert.ok(
-    Math.abs(setup.entry - setup.stopLoss) / calculateAtr(pairCandles) >= 2.49,
-    `${pair}: stop should be at least 2.5 M5 ATR from entry`,
+    Math.abs(setup.entry - setup.stopLoss) / calculateAtr(pairCandles) >= 1.49,
+    `${pair}: stop should respect the 1.5 M15 ATR minimum distance`,
   );
   assert.ok(
     Number(setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R - 0.01,
@@ -493,11 +493,42 @@ for (const { pair, pairCandles, result: pairResult } of allPairSignals) {
   );
 }
 
-assert.equal(selectAtrBackedStop("long", 100, 99, 2, "EUR/USD"), 95);
-assert.equal(selectAtrBackedStop("long", 100, 94, 2, "EUR/USD"), 94);
-assert.equal(selectAtrBackedStop("short", 100, 101, 2, "EUR/USD"), 105);
-assert.equal(selectAtrBackedStop("long", 1.1, 1.09999, 0.00001, "EUR/USD"), 1.0998);
-assert.equal(selectAtrBackedStop("long", 100, 101, 2, "EUR/USD"), null);
+const recentLongSwingStop = selectRecentSwingAtrStop(
+  "long",
+  1.11,
+  1.105,
+  candles,
+  calculateAtr(candles),
+  "EUR/USD",
+);
+assert.equal(recentLongSwingStop?.basis, "swing");
+assert.ok(recentLongSwingStop?.stopLoss < 1.105);
+const recentShortSwingStop = selectRecentSwingAtrStop(
+  "short",
+  1.09,
+  1.095,
+  candles,
+  calculateAtr(candles),
+  "EUR/USD",
+);
+assert.equal(recentShortSwingStop?.basis, "swing");
+assert.ok(recentShortSwingStop?.stopLoss > 1.095);
+const zoneEdgeStop = selectRecentSwingAtrStop(
+  "long",
+  1.101,
+  1.1009,
+  candles.map((candle) => ({
+    ...candle,
+    open: 1.1,
+    high: 1.1001,
+    low: 1.0999,
+    close: 1.1,
+  })),
+  0.0002,
+  "EUR/USD",
+);
+assert.equal(zoneEdgeStop?.basis, "min-atr-floor");
+assert.ok(zoneEdgeStop?.stopLoss < 1.1009);
 
 const liquidityBackedProvisionalResult = buildInstitutionalSignal({
   ...signalInput,
@@ -520,10 +551,13 @@ assert.equal(
   result.setup.stopLoss,
   "liquidity pools should not move an ATR-based stop",
 );
-assert.match(liquidityBackedProvisionalResult.setup.institutional.slSource, /m5-atr/);
+assert.match(
+  liquidityBackedProvisionalResult.setup.institutional.slSource,
+  /m5-.*atr-buffer/,
+);
 assert.ok(
   liquidityBackedProvisionalResult.setup.notes.some((note) =>
-    /at least 2.5x the 14-period M5 ATR/.test(note),
+    /0\.75 M5 ATR/.test(note),
   ),
 );
 assert.equal(
@@ -818,7 +852,7 @@ assert.ok(
 );
 
 const singleTargetAtr = calculateAtr(singleTargetCandles);
-const singleTargetStopBuffer = Math.max(singleTargetAtr * 0.25, 0.0002);
+const singleTargetStopBuffer = Math.max(singleTargetAtr * 0.75, 0.0002);
 const singleTargetStopPoolPrice =
   singleTargetResult.setup.stopLoss -
   0.0003 +
@@ -851,7 +885,10 @@ assert.equal(
   singleTargetResult.setup.stopLoss,
   "liquidity pools should not move an ATR-based stop",
 );
-assert.match(liquidityBackedConfirmedResult.setup.institutional.slSource, /m5-atr/);
+assert.match(
+  liquidityBackedConfirmedResult.setup.institutional.slSource,
+  /m15-.*atr-buffer/,
+);
 
 const multiTimeframeLiquidityResult = buildInstitutionalSignal({
   ...singleTargetInput,
@@ -869,7 +906,10 @@ assert.ok(
   multiTimeframeLiquidityResult.setup,
   multiTimeframeLiquidityResult.reason,
 );
-assert.match(multiTimeframeLiquidityResult.setup.institutional.slSource, /m5-atr/);
+assert.match(
+  multiTimeframeLiquidityResult.setup.institutional.slSource,
+  /m5-.*atr-buffer/,
+);
 assert.match(
   multiTimeframeLiquidityResult.setup.institutional.tpSources[0],
   /H4 unmitigated swing high liquidity/,
