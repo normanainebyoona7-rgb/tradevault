@@ -81,6 +81,21 @@ function fmt(pair: string, price: number): string {
   return price.toFixed(decimals);
 }
 
+function formatSetupTargets(signal: TradingSignal): string {
+  const targets = [
+    { price: signal.takeProfit1, ratio: signal.riskReward?.[0] },
+    { price: signal.takeProfit2, ratio: signal.riskReward?.[1] },
+    { price: signal.takeProfit3, ratio: signal.riskReward?.[2] },
+  ].filter((target) => Number.isFinite(target.price) && target.price > 0);
+
+  return targets
+    .map(
+      (target, index) =>
+        `${index === 0 ? "TP" : `TP${index + 1}`} ${fmt(signal.pair, target.price)}${target.ratio ? ` (${target.ratio})` : ""}`,
+    )
+    .join(". ");
+}
+
 interface StructureShift {
   kind: "bos" | "choch";
   direction: "bullish" | "bearish";
@@ -233,7 +248,7 @@ export function evaluateVoiceTriggers(params: {
         const isLong = activeSetup.direction === "long";
         return {
           type: "apa_sniper_found", action: "PLACE",
-          message: `TradeVault APA AI: valid APA ${pattern} ${isLong ? "buy" : "sell"} scenario on ${pair}. ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}. Stop loss at ${fmt(pair, activeSetup.stopLoss)}. TP1 ${fmt(pair, activeSetup.takeProfit1)}. TP2 ${fmt(pair, activeSetup.takeProfit2)}. TP3 ${fmt(pair, activeSetup.takeProfit3)}. Risk/reward ratios: TP1 ${activeSetup.riskReward?.[0] ?? "1:1.5"}, TP2 ${activeSetup.riskReward?.[1] ?? "1:3"}, TP3 ${activeSetup.riskReward?.[2] ?? "1:6"}. Analysis only; no order has been placed.`,
+          message: `TradeVault APA AI: valid APA ${pattern} ${isLong ? "buy" : "sell"} scenario on ${pair}. ${activeSetup.signalLabel} at ${fmt(pair, activeSetup.entry)}. Stop loss at ${fmt(pair, activeSetup.stopLoss)}. ${formatSetupTargets(activeSetup)}. Analysis only; no order has been placed.`,
           priority: 95, cooldownMs: 900_000, timestamp: Date.now(),
         };
       }
@@ -259,7 +274,7 @@ export function evaluateVoiceTriggers(params: {
       }
     }
 
-    if (canSpeak(state, `tp3-${setupKey}`, 120_000)) {
+    if (activeSetup.takeProfit3 > 0 && canSpeak(state, `tp3-${setupKey}`, 120_000)) {
       const hitTp3 = isLong ? price >= activeSetup.takeProfit3 : price <= activeSetup.takeProfit3;
       if (hitTp3) {
         markSpoken(state, `tp3-${setupKey}`);
@@ -271,7 +286,7 @@ export function evaluateVoiceTriggers(params: {
       }
     }
 
-    if (canSpeak(state, `tp2-${setupKey}`, 120_000)) {
+    if (activeSetup.takeProfit2 > 0 && canSpeak(state, `tp2-${setupKey}`, 120_000)) {
       const hitTp2 = isLong ? price >= activeSetup.takeProfit2 : price <= activeSetup.takeProfit2;
       if (hitTp2) {
         markSpoken(state, `tp2-${setupKey}`);
@@ -290,7 +305,7 @@ export function evaluateVoiceTriggers(params: {
         state.lastTPHit = Date.now();
         return {
           type: "tp_hit", action: "MANAGE",
-          message: `TradeVault APA AI: price reached TP1 at ${fmt(pair, activeSetup.takeProfit1)}. Review the analysis and breakeven level at ${fmt(pair, activeSetup.entry)}.`,
+          message: `TradeVault APA AI: price reached TP at ${fmt(pair, activeSetup.takeProfit1)}. Review the analysis and breakeven level at ${fmt(pair, activeSetup.entry)}.`,
           priority: 96, cooldownMs: 120_000, timestamp: Date.now(),
         };
       }
@@ -301,7 +316,7 @@ export function evaluateVoiceTriggers(params: {
       markSpoken(state, `entry-${setupKey}`);
       return {
         type: "entry_hit", action: "HOLD",
-        message: `TradeVault APA AI: price touched the proposed ${activeSetup.signalLabel} entry at ${fmt(pair, activeSetup.entry)}. Stop at ${fmt(pair, activeSetup.stopLoss)}. TP1 ${fmt(pair, activeSetup.takeProfit1)}.`,
+        message: `TradeVault APA AI: price touched the proposed ${activeSetup.signalLabel} entry at ${fmt(pair, activeSetup.entry)}. Stop at ${fmt(pair, activeSetup.stopLoss)}. ${formatSetupTargets(activeSetup)}.`,
         priority: 92, cooldownMs: 60_000, timestamp: Date.now(),
       };
     }
@@ -435,7 +450,7 @@ export function generateAnalysisNarration(
   return {
     type: "new_setup",
     action,
-    message: `TradeVault APA AI: ${dir} ${order} ${pattern} scenario on ${signal.pair}, ${conf}. ${actionWord} Stop loss at ${signal.stopLoss}. TP1 ${signal.takeProfit1}. TP2 ${signal.takeProfit2}. TP3 ${signal.takeProfit3}. ${strictSuffix}`,
+    message: `TradeVault APA AI: ${dir} ${order} ${pattern} scenario on ${signal.pair}, ${conf}. ${actionWord} Stop loss at ${signal.stopLoss}. ${formatSetupTargets(signal)}. ${strictSuffix}`,
     priority: 90,
     cooldownMs: 15_000,
     timestamp: Date.now(),

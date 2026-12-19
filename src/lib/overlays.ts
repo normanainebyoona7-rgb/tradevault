@@ -534,6 +534,7 @@ export function computeOverlays(pair: string, candles: Candle[]): Overlays {
     low: c.low,
     close: c.close,
     is_green: c.is_green,
+    time: c.time,
   }));
 
   const smcCandles: SMCCandle[] = zoneCandles;
