@@ -38,6 +38,7 @@ const {
   buildRiskRewardTargets,
   buildTrendFibonacci,
   MIN_LIQUIDITY_TARGET_R,
+  selectLiquidityBackedStop,
   selectLiquidityTarget,
   validatePendingLimitSetup,
 } = require("./src/lib/signal.ts");
@@ -58,6 +59,19 @@ function makeCandles() {
       is_green: close >= open,
     };
   });
+}
+
+function calculateAtr(candles, period = 14) {
+  const sample = candles.slice(-(period + 1));
+  let total = 0;
+  for (let index = 1; index < sample.length; index++) {
+    total += Math.max(
+      sample[index].high - sample[index].low,
+      Math.abs(sample[index].high - sample[index - 1].close),
+      Math.abs(sample[index].low - sample[index - 1].close),
+    );
+  }
+  return total / period;
 }
 
 function makeSwingCandles(closes) {
@@ -355,6 +369,73 @@ assert.ok(result.setup.institutional.apaFramework);
 assert.ok(result.setup.notes.some((note) => /Walk-forward sweep\/break\/retest replay/.test(note)));
 assert.ok(result.setup.notes.some((note) => /Invalidation X:/.test(note)));
 
+const provisionalAtr = calculateAtr(candles);
+const provisionalStopBuffer = Math.max(provisionalAtr * 0.1, 0.0002);
+const provisionalStopPoolPrice =
+  result.setup.stopLoss - provisionalAtr * 0.25 + provisionalStopBuffer;
+const liquidityBackedProvisionalResult = buildInstitutionalSignal({
+  ...signalInput,
+  mtf: {
+    ...signalInput.mtf,
+    h1LiquidityZones: [
+      ...signalInput.mtf.h1LiquidityZones,
+      {
+        type: "sell_side",
+        price: provisionalStopPoolPrice,
+        touches: 2,
+        index: candles.length - 2,
+      },
+    ],
+  },
+});
+assert.ok(liquidityBackedProvisionalResult.setup);
+assert.ok(
+  liquidityBackedProvisionalResult.setup.stopLoss < result.setup.stopLoss,
+  "provisional stop should move just beyond a nearby unswept opposing liquidity pool",
+);
+assert.match(
+  liquidityBackedProvisionalResult.setup.institutional.slSource,
+  /H1 sell-side liquidity pool/,
+);
+assert.ok(
+  liquidityBackedProvisionalResult.setup.notes.some((note) =>
+    /H1 sell-side liquidity pool/.test(note),
+  ),
+);
+
+const longLiquidityStop = selectLiquidityBackedStop(
+  "long",
+  100,
+  99,
+  2,
+  "EUR/USD",
+  [
+    { price: 98.4, source: "near sell-side pool" },
+    { price: 97, source: "too-far sell-side pool" },
+    { price: 100.2, source: "wrong-side pool" },
+  ],
+);
+assert.equal(longLiquidityStop?.source, "near sell-side pool");
+assert.equal(longLiquidityStop?.stopLoss, 98.2);
+const shortLiquidityStop = selectLiquidityBackedStop(
+  "short",
+  100,
+  101,
+  2,
+  "EUR/USD",
+  [
+    { price: 101.6, source: "near buy-side pool" },
+    { price: 103, source: "too-far buy-side pool" },
+    { price: 99.8, source: "wrong-side pool" },
+  ],
+);
+assert.equal(shortLiquidityStop?.source, "near buy-side pool");
+assert.equal(shortLiquidityStop?.stopLoss, 101.8);
+assert.equal(
+  selectLiquidityBackedStop("long", 100, 99, 2, "EUR/USD", []),
+  null,
+);
+
 const noFallbackResult = buildInstitutionalSignal({
   ...signalInput,
   allowProvisionalSignal: false,
@@ -504,6 +585,45 @@ assert.ok(
 );
 assert.ok(
   singleTargetResult.setup.institutional.tpSources[0].includes("liquidity"),
+);
+
+const singleTargetAtr = calculateAtr(singleTargetCandles);
+const singleTargetStopBuffer = Math.max(singleTargetAtr * 0.1, 0.0002);
+const singleTargetStopPoolPrice =
+  singleTargetResult.setup.stopLoss -
+  singleTargetAtr * 0.25 +
+  singleTargetStopBuffer;
+const liquidityBackedConfirmedResult = buildInstitutionalSignal({
+  ...singleTargetInput,
+  mtf: {
+    ...singleTargetInput.mtf,
+    h1LiquidityZones: [
+      ...singleTargetInput.mtf.h1LiquidityZones,
+      {
+        type: "buy_side",
+        price: 1.103,
+        touches: 2,
+        index: singleTargetCandles.length - 2,
+      },
+      {
+        type: "sell_side",
+        price: singleTargetStopPoolPrice,
+        touches: 2,
+        index: singleTargetCandles.length - 2,
+      },
+    ],
+  },
+});
+assert.ok(liquidityBackedConfirmedResult.setup, liquidityBackedConfirmedResult.reason);
+assert.equal(liquidityBackedConfirmedResult.setup.setupStatus, "confirmed");
+assert.ok(
+  liquidityBackedConfirmedResult.setup.stopLoss <
+    singleTargetResult.setup.stopLoss,
+  "confirmed stop should move just beyond a nearby unswept opposing liquidity pool",
+);
+assert.match(
+  liquidityBackedConfirmedResult.setup.institutional.slSource,
+  /H1 sell-side liquidity pool/,
 );
 
 const flatCandles = candles.map((candle) => ({
