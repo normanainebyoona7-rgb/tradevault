@@ -10,6 +10,11 @@ import {
 import type { SupplyDemandZone } from "@/lib/zone-strategy";
 import type { SMCLiquidity } from "@/lib/smc-analysis";
 import {
+  MIN_CRYPTO_CORRELATION,
+  MIN_CRYPTO_RETURN_SAMPLES,
+  type CryptoCorrelationContext,
+} from "@/lib/crypto-correlation";
+import {
   analyzeApaFramework,
   type ApaFrameworkAnalysis,
 } from "@/lib/apa-framework";
@@ -81,6 +86,7 @@ export interface MTFContext {
   orderBlocks?: any[];
   liquiditySweeps?: LiquiditySweep[];
   usdStrength?: UsdStrength;
+  cryptoCorrelation?: CryptoCorrelationContext;
 }
 
 export interface InstitutionalSignalInput {
@@ -556,6 +562,55 @@ function pairHasUsd(pair: string): "base" | "quote" | null {
   return null;
 }
 
+function correlatedCryptoBias(
+  pair: string,
+  mtf: MTFContext | undefined,
+): CryptoCorrelationContext | null {
+  const peerPair =
+    pair === "BTC/USD"
+      ? "ETH/USD"
+      : pair === "ETH/USD"
+        ? "BTC/USD"
+        : null;
+  const context = mtf?.cryptoCorrelation;
+
+  if (
+    !peerPair ||
+    context?.peerPair !== peerPair ||
+    context.direction == null ||
+    context.correlation == null ||
+    Math.abs(context.correlation) < MIN_CRYPTO_CORRELATION ||
+    context.sampleCount < MIN_CRYPTO_RETURN_SAMPLES
+  ) {
+    return null;
+  }
+
+  return context;
+}
+
+function cryptoCorrelationNote(
+  pair: string,
+  mtf: MTFContext | undefined,
+): string | null {
+  const context = mtf?.cryptoCorrelation;
+  const expectedPeer =
+    pair === "BTC/USD"
+      ? "ETH/USD"
+      : pair === "ETH/USD"
+        ? "BTC/USD"
+        : null;
+  if (!expectedPeer || context?.peerPair !== expectedPeer) return null;
+
+  const correlation =
+    context.correlation == null ? "unavailable" : context.correlation.toFixed(2);
+  const applied =
+    context.direction == null
+      ? "no shared directional bias applied"
+      : `shared ${context.direction.toUpperCase()} bias applied`;
+
+  return `BTC/ETH H1 co-movement with ${expectedPeer}: correlation ${correlation} across ${context.sampleCount} hourly returns; ${applied}.`;
+}
+
 function directionFromUsdStrength(pair: string, bias: UsdStrength["bias"]): SignalDirection | null {
   if (bias === "mixed") return null;
   const role = pairHasUsd(pair);
@@ -678,7 +733,12 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
   const usdDirection = usdStrength ? directionFromUsdStrength(pair, usdStrength.bias) : null;
 
   let direction: SignalDirection;
-  let directionSource: "HTF-consensus" | "M15" | "usd-strength" | "momentum";
+  let directionSource:
+    | "HTF-consensus"
+    | "M15"
+    | "usd-strength"
+    | "momentum"
+    | "crypto-co-movement";
   const macroVote =
     (d1Trend === "bullish" ? 3 : d1Trend === "bearish" ? -3 : 0) +
     (h4Trend === "bullish" ? 2 : h4Trend === "bearish" ? -2 : 0) +
@@ -697,6 +757,12 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     direction = lastCandle.close >= lastCandle.open ? "long" : "short";
     directionSource = "momentum";
   }
+  const cryptoBias = correlatedCryptoBias(pair, mtf);
+  if (cryptoBias?.direction) {
+    direction = cryptoBias.direction;
+    directionSource = "crypto-co-movement";
+  }
+  const cryptoNote = cryptoCorrelationNote(pair, mtf);
 
   const apaFramework = analyzeApaFramework({
     candles,
@@ -1310,6 +1376,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         `Confluence: ${score}/100 Â· ${confidence} Â· heuristic score, not a win probability`,
         `Direction source: ${directionSource}`,
         usdNote,
+        ...(cryptoNote ? [cryptoNote] : []),
         `D1: ${d1Trend.toUpperCase()} Â· H4: ${h4Trend.toUpperCase()} Â· H1: ${h1Trend.toUpperCase()} Â· M15: ${m15Trend.toUpperCase()}`,
         `Structure: M5 ${m5Structure.trend.toUpperCase()} Â· post-sweep ${structureEvent.type} ${structureEvent.direction}`,
         ...apaFrameworkNotes(pair, apaFramework),
@@ -1366,6 +1433,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         usdRole,
         usdStrength,
         usdAligned,
+        cryptoCorrelation: mtf?.cryptoCorrelation ?? null,
         biasOverride,
         pocAligned,
         volumeProfile: vp,
@@ -1484,6 +1552,12 @@ function buildProvisionalDirectionalSignal(
       directionSource = "M5 close-location tie-break";
     }
   }
+  const cryptoBias = correlatedCryptoBias(pair, mtf);
+  if (cryptoBias?.direction) {
+    direction = cryptoBias.direction;
+    directionSource = "BTC/ETH H1 co-movement";
+  }
+  const cryptoNote = cryptoCorrelationNote(pair, mtf);
 
   const lastCandle = candles[candles.length - 1];
   const directionSign = direction === "long" ? 1 : -1;
@@ -1727,6 +1801,7 @@ function buildProvisionalDirectionalSignal(
       notes: [
         `PROVISIONAL candidate only: confirmed setup filters were not met (${rejectionReason}). This is not a confirmed entry.`,
         `Directional bias: ${direction.toUpperCase()} from ${directionSource}; weighted HTF/M15/M5 trend vote ${weightedVote}.`,
+        ...(cryptoNote ? [cryptoNote] : []),
         ...apaFrameworkNotes(pair, apaFramework),
         `Entry: ${entry} limit order using ${entryModel}; the order may not fill.`,
         liquidityStop
@@ -1759,6 +1834,7 @@ function buildProvisionalDirectionalSignal(
         sniperMode: input.sniperMode ?? "scoring",
         confirmationStatus: "provisional",
         rejectionReason,
+        cryptoCorrelation: mtf?.cryptoCorrelation ?? null,
         apaFramework,
         volumeProfile: input.overlays?.volumeProfile ?? null,
       },

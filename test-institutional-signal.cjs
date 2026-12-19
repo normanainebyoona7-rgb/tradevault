@@ -44,6 +44,8 @@ const {
 } = require("./src/lib/signal.ts");
 const { computeOverlays, computeVolumeProfile } = require("./src/lib/overlays.ts");
 const { detectLiquidity } = require("./src/lib/smc-analysis.ts");
+const { analyzeCryptoCorrelation } = require("./src/lib/crypto-correlation.ts");
+const { PAIRS } = require("./src/lib/pairs.ts");
 
 function makeCandles() {
   return Array.from({ length: 60 }, (_, index) => {
@@ -59,6 +61,34 @@ function makeCandles() {
       is_green: close >= open,
     };
   });
+}
+
+function makeCryptoCandles(base, logReturns) {
+  let close = base;
+  const candles = [{
+    time: 1_700_000_000,
+    open: close,
+    high: close * 1.001,
+    low: close * 0.999,
+    close,
+    volume: 100,
+    is_green: true,
+  }];
+
+  for (let index = 0; index < logReturns.length; index++) {
+    const open = close;
+    close *= Math.exp(logReturns[index]);
+    candles.push({
+      time: 1_700_000_000 + (index + 1) * 3600,
+      open,
+      high: Math.max(open, close) * 1.001,
+      low: Math.min(open, close) * 0.999,
+      close,
+      volume: 100,
+      is_green: close >= open,
+    });
+  }
+  return candles;
 }
 
 function calculateAtr(candles, period = 14) {
@@ -369,6 +399,72 @@ assert.ok(result.setup.institutional.apaFramework);
 assert.ok(result.setup.notes.some((note) => /Walk-forward sweep\/break\/retest replay/.test(note)));
 assert.ok(result.setup.notes.some((note) => /Invalidation X:/.test(note)));
 
+const basePricesByPair = {
+  "USD/CHF": 0.9,
+  "USD/CAD": 1.35,
+  "XAU/USD": 2400,
+  "XAG/USD": 30,
+  "BTC/USD": 60_000,
+  "ETH/USD": 3_000,
+};
+const allPairSignals = PAIRS.map((pair) => {
+  const basePrice =
+    basePricesByPair[pair] ?? (pair.includes("JPY") ? 150 : 1.1);
+  const pairCandles = candles.map((candle) => {
+    const scale = basePrice / 1.1;
+    return {
+      ...candle,
+      open: candle.open * scale,
+      high: candle.high * scale,
+      low: candle.low * scale,
+      close: candle.close * scale,
+    };
+  });
+  const pairOverlays = computeOverlays(pair, pairCandles);
+  const pairMtf = {
+    ...signalInput.mtf,
+    h1Zones: pairOverlays.sdZones,
+    m15Zones: pairOverlays.sdZones,
+    h1LiquidityZones: pairOverlays.liquidityZones,
+    m15LiquidityZones: pairOverlays.liquidityZones,
+    usdStrength: { score: 0, bias: "mixed", details: [] },
+  };
+  return {
+    pair,
+    result: buildInstitutionalSignal({
+      ...signalInput,
+      pair,
+      candles: pairCandles,
+      currentPrice: pairCandles[pairCandles.length - 1].close,
+      overlays: pairOverlays,
+      mtf: pairMtf,
+      d1Candles: pairCandles,
+      h4Candles: pairCandles,
+      h1Candles: pairCandles,
+      m15Candles: pairCandles,
+      m15Overlays: pairOverlays,
+    }),
+  };
+});
+
+for (const { pair, result: pairResult } of allPairSignals) {
+  assert.ok(pairResult.setup, `${pair}: ${pairResult.reason}`);
+  const setup = pairResult.setup;
+  assert.ok(Number.isFinite(setup.entry), `${pair}: entry must be finite`);
+  assert.ok(Number.isFinite(setup.stopLoss), `${pair}: stop must be finite`);
+  assert.ok(Number.isFinite(setup.takeProfit1), `${pair}: TP must be finite`);
+  assert.ok(
+    setup.direction === "long"
+      ? setup.stopLoss < setup.entry && setup.takeProfit1 > setup.entry
+      : setup.stopLoss > setup.entry && setup.takeProfit1 < setup.entry,
+    `${pair}: entry, stop, and TP must be correctly ordered`,
+  );
+  assert.ok(
+    Number(setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R - 0.01,
+    `${pair}: target should meet the minimum reward-to-risk`,
+  );
+}
+
 const provisionalAtr = calculateAtr(candles);
 const provisionalStopBuffer = Math.max(provisionalAtr * 0.25, 0.0002);
 const provisionalStopPoolPrice =
@@ -481,6 +577,138 @@ assert.ok(btcResult.setup?.takeProfit1 > btcResult.setup?.entry);
 assert.ok(
   Number(btcResult.setup?.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R,
 );
+
+const cryptoLogReturns = Array.from(
+  { length: 72 },
+  (_, index) => [0.004, -0.002, 0.006, -0.001, 0.003][index % 5],
+);
+const btcH1Candles = makeCryptoCandles(60_000, cryptoLogReturns);
+const ethH1Candles = makeCryptoCandles(
+  3_000,
+  cryptoLogReturns.map((value) => value * 0.8),
+);
+const btcCoMovement = analyzeCryptoCorrelation(
+  "BTC/USD",
+  btcH1Candles,
+  "ETH/USD",
+  ethH1Candles,
+  "bearish",
+  "bullish",
+);
+const ethCoMovement = analyzeCryptoCorrelation(
+  "ETH/USD",
+  ethH1Candles,
+  "BTC/USD",
+  btcH1Candles,
+  "bullish",
+  "bearish",
+);
+assert.ok((btcCoMovement.correlation ?? 0) >= 0.65);
+assert.equal(btcCoMovement.sampleCount, 72);
+assert.equal(btcCoMovement.direction, "long");
+assert.equal(ethCoMovement.direction, btcCoMovement.direction);
+const insufficientCryptoData = analyzeCryptoCorrelation(
+  "BTC/USD",
+  btcH1Candles.slice(0, 20),
+  "ETH/USD",
+  ethH1Candles.slice(0, 20),
+  "bullish",
+  "bullish",
+);
+assert.equal(insufficientCryptoData.correlation, null);
+assert.equal(insufficientCryptoData.direction, null);
+
+const inverseEthH1Candles = makeCryptoCandles(
+  3_000,
+  cryptoLogReturns.map((value) => -value * 0.8),
+);
+const inverseBtcCoMovement = analyzeCryptoCorrelation(
+  "BTC/USD",
+  btcH1Candles,
+  "ETH/USD",
+  inverseEthH1Candles,
+  "bullish",
+  "bearish",
+);
+const inverseEthCoMovement = analyzeCryptoCorrelation(
+  "ETH/USD",
+  inverseEthH1Candles,
+  "BTC/USD",
+  btcH1Candles,
+  "bearish",
+  "bullish",
+);
+assert.ok((inverseBtcCoMovement.correlation ?? 0) <= -0.65);
+assert.equal(inverseBtcCoMovement.direction, "long");
+assert.equal(inverseEthCoMovement.direction, "short");
+
+const shortCryptoLogReturns = cryptoLogReturns.map((value) => -value);
+const fallingBtcH1Candles = makeCryptoCandles(60_000, shortCryptoLogReturns);
+const fallingEthH1Candles = makeCryptoCandles(
+  3_000,
+  shortCryptoLogReturns.map((value) => value * 0.8),
+);
+const fallingCryptoContext = analyzeCryptoCorrelation(
+  "BTC/USD",
+  fallingBtcH1Candles,
+  "ETH/USD",
+  fallingEthH1Candles,
+  "bullish",
+  "bearish",
+);
+assert.equal(fallingCryptoContext.direction, "short");
+const fallingEthCryptoContext = analyzeCryptoCorrelation(
+  "ETH/USD",
+  fallingEthH1Candles,
+  "BTC/USD",
+  fallingBtcH1Candles,
+  "bearish",
+  "bullish",
+);
+assert.equal(fallingEthCryptoContext.direction, "short");
+const coMovementSignal = buildInstitutionalSignal({
+  ...signalInput,
+  pair: "BTC/USD",
+  candles: btcCandles,
+  currentPrice: btcCandles[btcCandles.length - 1].close,
+  d1Candles: btcCandles,
+  h4Candles: btcCandles,
+  h1Candles: btcCandles,
+  mtf: {
+    ...signalInput.mtf,
+    cryptoCorrelation: fallingCryptoContext,
+  },
+});
+assert.equal(coMovementSignal.setup?.direction, "short");
+assert.ok(
+  coMovementSignal.setup?.notes.some((note) =>
+    /shared SHORT bias applied/.test(note),
+  ),
+);
+const ethSignalCandles = candles.map((candle) => {
+  const scale = 3_000 / 1.1;
+  return {
+    ...candle,
+    open: candle.open * scale,
+    high: candle.high * scale,
+    low: candle.low * scale,
+    close: candle.close * scale,
+  };
+});
+const ethCoMovementSignal = buildInstitutionalSignal({
+  ...signalInput,
+  pair: "ETH/USD",
+  candles: ethSignalCandles,
+  currentPrice: ethSignalCandles[ethSignalCandles.length - 1].close,
+  d1Candles: ethSignalCandles,
+  h4Candles: ethSignalCandles,
+  h1Candles: ethSignalCandles,
+  mtf: {
+    ...signalInput.mtf,
+    cryptoCorrelation: fallingEthCryptoContext,
+  },
+});
+assert.equal(ethCoMovementSignal.setup?.direction, "short");
 
 const singleTargetCandles = makeCandles().map((candle) => ({ ...candle }));
 singleTargetCandles[58] = {
