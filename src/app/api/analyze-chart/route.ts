@@ -185,6 +185,7 @@ export async function POST(request: Request) {
       m15Overlays,
       m1Candles,
       sniperMode: cfg.sniperMode,
+      allowProvisionalSignal: true,
     });
 
     if (!result.setup) {
@@ -215,6 +216,7 @@ export async function POST(request: Request) {
       riskReward: s.riskReward,
       confidence: s.confidence,
       confidenceScore: s.score,
+      setupStatus: s.setupStatus ?? "confirmed",
       notes: s.notes,
       institutional: s.institutional,
       fibonacci: s.fibonacci,
@@ -224,7 +226,10 @@ export async function POST(request: Request) {
 
     const payload = {
       status: "signal",
-      analysis: `🎯 ${primary.signalLabel}\nSingle-target liquidity setup`,
+      analysis:
+        primary.setupStatus === "provisional"
+          ? `⚠️ PROVISIONAL ${primary.signalLabel}\nBest-available candidate; not a confirmed setup`
+          : `🎯 ${primary.signalLabel}\nSingle-target liquidity setup`,
       mtf,
       signal: mapSignal(primary),
       signals: [mapSignal(primary)],

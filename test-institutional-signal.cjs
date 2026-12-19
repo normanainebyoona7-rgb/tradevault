@@ -320,6 +320,7 @@ const signalInput = {
   },
   currentPrice: candles[candles.length - 1].close,
   sniperMode: "scoring",
+  allowProvisionalSignal: true,
   mtf: {
     d1Structure: { trend: "bullish" },
     h4Structure: { trend: "bullish" },
@@ -333,15 +334,55 @@ const signalInput = {
 };
 const result = buildInstitutionalSignal(signalInput);
 
-assert.equal(result.setup, null);
-assert.match(result.reason, /No recent reclaimed sell-side liquidity sweep/);
+assert.ok(result.setup, result.reason);
+assert.equal(result.setup.setupStatus, "provisional");
+assert.equal(result.setup.confidence, "LOW");
+assert.equal(result.setup.direction, "long");
+assert.ok(result.setup.stopLoss < result.setup.entry);
+assert.ok(result.setup.takeProfit1 > result.setup.entry);
+assert.equal(result.setup.takeProfit2, 0);
+assert.equal(result.setup.takeProfit3, 0);
+assert.ok(
+  Number(result.setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R,
+);
+assert.match(result.reason, /Provisional LONG candidate/);
+
+const noFallbackResult = buildInstitutionalSignal({
+  ...signalInput,
+  allowProvisionalSignal: false,
+});
+assert.equal(noFallbackResult.setup, null);
 
 const strictResult = buildInstitutionalSignal({
   ...signalInput,
   sniperMode: "strict",
 });
-assert.equal(strictResult.setup, null);
-assert.match(strictResult.reason, /No recent reclaimed sell-side liquidity sweep/);
+assert.equal(strictResult.setup?.setupStatus, "provisional");
+assert.match(strictResult.reason, /not confirmed/i);
+
+const btcCandles = candles.map((candle) => ({
+  ...candle,
+  open: 50_000 + (candle.open - 1.1) * 100_000,
+  high: 50_000 + (candle.high - 1.1) * 100_000,
+  low: 50_000 + (candle.low - 1.1) * 100_000,
+  close: 50_000 + (candle.close - 1.1) * 100_000,
+}));
+const btcResult = buildInstitutionalSignal({
+  ...signalInput,
+  pair: "BTC/USD",
+  candles: btcCandles,
+  currentPrice: btcCandles[btcCandles.length - 1].close,
+  d1Candles: btcCandles,
+  h4Candles: btcCandles,
+  h1Candles: btcCandles,
+});
+assert.equal(btcResult.setup?.setupStatus, "provisional");
+assert.equal(btcResult.setup?.direction, "long");
+assert.ok(btcResult.setup?.stopLoss < btcResult.setup?.entry);
+assert.ok(btcResult.setup?.takeProfit1 > btcResult.setup?.entry);
+assert.ok(
+  Number(btcResult.setup?.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R,
+);
 
 const singleTargetCandles = makeCandles().map((candle) => ({ ...candle }));
 singleTargetCandles[58] = {
@@ -469,11 +510,9 @@ const higherTimeframeAtrResult = buildInstitutionalSignal({
   currentPrice: 1.1,
   m15Candles: candles,
 });
-assert.equal(higherTimeframeAtrResult.setup, null);
-assert.match(
-  higherTimeframeAtrResult.reason,
-  /No recent reclaimed sell-side liquidity sweep/,
-);
+assert.equal(higherTimeframeAtrResult.setup?.setupStatus, "provisional");
+assert.ok(higherTimeframeAtrResult.setup?.stopLoss < 1.1);
+assert.ok(higherTimeframeAtrResult.setup?.takeProfit1 > 1.1);
 
 const noAtrResult = buildInstitutionalSignal({
   ...signalInput,

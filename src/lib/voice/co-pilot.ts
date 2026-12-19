@@ -440,17 +440,24 @@ export function generateAnalysisNarration(
   const action: VoiceAction = "PLACE";
   const actionWord = `Review the proposed ${signal.signalLabel.toLowerCase()} level at ${signal.entry}. Do not chase price.`;
 
-  const conf = signal.confidence === "HIGH" ? "high confidence" : "medium confidence";
+  const conf =
+    signal.confidence === "HIGH"
+      ? "high confidence"
+      : signal.confidence === "MEDIUM"
+        ? "medium confidence"
+        : "low confidence";
 
   const strictSuffix =
-    apaStrict && m1Confirm
+    signal.setupStatus === "provisional"
+      ? "This is a provisional, unconfirmed candidate because the full setup filters were not met. Review the chart evidence and risk; no order has been placed."
+      : apaStrict && m1Confirm
       ? "Full APA sequence indicated: Invalidation X, BOS, POI retest, and M1 confirmation."
       : "Structure-based APA scenario. Review the supporting chart evidence and uncertainty.";
 
   return {
     type: "new_setup",
     action,
-    message: `TradeVault APA AI: ${dir} ${order} ${pattern} scenario on ${signal.pair}, ${conf}. ${actionWord} Stop loss at ${signal.stopLoss}. ${formatSetupTargets(signal)}. ${strictSuffix}`,
+    message: `TradeVault APA AI: ${signal.setupStatus === "provisional" ? "provisional " : ""}${dir} ${order} ${pattern} scenario on ${signal.pair}, ${conf}. ${actionWord} Stop loss at ${signal.stopLoss}. ${formatSetupTargets(signal)}. ${strictSuffix}`,
     priority: 90,
     cooldownMs: 15_000,
     timestamp: Date.now(),

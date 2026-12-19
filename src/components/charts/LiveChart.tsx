@@ -82,6 +82,7 @@ interface ChartSetup {
   signalLabel?: string;
   confidence?: string;
   confidenceScore?: number;
+  setupStatus?: "confirmed" | "provisional";
   simulatedOnly?: boolean;
 }
 
@@ -840,7 +841,9 @@ export function LiveChart({
 
         drawHorizontalLine(
           setup.entryPrice,
-          isLong ? "BUY LIMIT" : "SELL LIMIT",
+          `${isLong ? "BUY LIMIT" : "SELL LIMIT"}${
+            setup.setupStatus === "provisional" ? " · PROVISIONAL" : ""
+          }`,
           entryColor,
           false,
           2,
@@ -2286,21 +2289,29 @@ export function LiveChart({
 
                     <span
                       className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
-                        signal.confidence === "HIGH"
+                        signal.setupStatus === "provisional"
+                          ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                          : signal.confidence === "HIGH"
                           ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
                           : signal.confidence === "MEDIUM"
                             ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
                             : "bg-rose-500/10 text-rose-700 dark:text-rose-400"
                       }`}
                     >
-                      {signal.confidence || "LOW"} · {signal.confidenceScore ?? 0}/100
+                      {signal.setupStatus === "provisional"
+                        ? "PROVISIONAL · NOT CONFIRMED"
+                        : `${signal.confidence || "LOW"} · ${signal.confidenceScore ?? 0}/100`}
                     </span>
                   </div>
 
                   <p className="mb-2 text-[10px] text-muted-foreground">
-                    Heuristic confluence score, not a probability.
-                    {signal.confidence === "LOW" &&
-                      " Low-confluence fallback; review the evidence before acting."}
+                    {signal.setupStatus === "provisional"
+                      ? "Best-available candidate because no confirmed setup passed. Review levels and risk; this is not a probability or a guaranteed trade."
+                      : `Heuristic confluence score, not a probability.${
+                          signal.confidence === "LOW"
+                            ? " Low-confluence fallback; review the evidence before acting."
+                            : ""
+                        }`}
                   </p>
 
                   {signal.institutional?.pattern && (
