@@ -37,6 +37,7 @@ const {
   buildInstitutionalSignal,
   buildRiskRewardTargets,
   buildTrendFibonacci,
+  validatePendingLimitSetup,
 } = require("./src/lib/signal.ts");
 const { computeVolumeProfile } = require("./src/lib/overlays.ts");
 
@@ -126,6 +127,20 @@ assert.deepEqual(
   buildRiskRewardTargets(3750, 3749.9, "long", "XAU/USD"),
   [3750.15, 3750.3, 3750.6],
 );
+assert.equal(validatePendingLimitSetup("long", 1.1, 1.09, 1.11), null);
+assert.equal(validatePendingLimitSetup("short", 1.1, 1.11, 1.09), null);
+assert.match(
+  validatePendingLimitSetup("long", 1.12, 1.09, 1.11),
+  /TP1 has already been reached/,
+);
+assert.match(
+  validatePendingLimitSetup("short", 1.08, 1.11, 1.09),
+  /TP1 has already been reached/,
+);
+assert.match(
+  validatePendingLimitSetup("long", 1.1, 1.11, 1.12),
+  /BUY LIMIT entry is not below current price/,
+);
 
 const rangeFallbackFib = buildTrendFibonacci(
   makeSwingCandles(Array(20).fill(100)),
@@ -200,7 +215,7 @@ const neutralStructure = {
   lastSwingHigh: null,
   lastSwingLow: null,
 };
-const result = buildInstitutionalSignal({
+const signalInput = {
   pair: "EUR/USD",
   timeframe: "5m",
   candles,
@@ -227,7 +242,7 @@ const result = buildInstitutionalSignal({
     liquiditySweeps: [],
   },
   currentPrice: candles[candles.length - 1].close,
-  sniperMode: "strict",
+  sniperMode: "scoring",
   mtf: {
     d1Structure: { trend: "bullish" },
     h4Structure: { trend: "bullish" },
@@ -238,9 +253,10 @@ const result = buildInstitutionalSignal({
   d1Candles: candles,
   h4Candles: candles,
   h1Candles: candles,
-});
+};
+const result = buildInstitutionalSignal(signalInput);
 
-assert.ok(result.setup, "strict-mode analysis should return a fallback candidate");
+assert.ok(result.setup, "scoring mode should return a reviewable candidate");
 assert.equal(
   result.setup.direction,
   "long",
@@ -249,7 +265,9 @@ assert.equal(
 assert.equal(result.setup.confidence, "LOW");
 assert.ok(result.setup.score <= 49);
 assert.ok(
-  result.setup.notes.some((note) => note.includes("LOW-confidence fallback")),
+  result.setup.notes.some((note) =>
+    note.includes("Risk volatility source: M5 ATR"),
+  ),
 );
 assert.ok(result.setup.stopLoss < result.setup.entry, "long stops must remain below entry");
 assert.ok(
@@ -260,5 +278,46 @@ assert.ok(
 );
 assert.deepEqual(result.setup.riskReward, ["1:1.5", "1:3.0", "1:6.0"]);
 assert.equal(result.setup.rewardPips.length, 3);
+
+const strictResult = buildInstitutionalSignal({
+  ...signalInput,
+  sniperMode: "strict",
+});
+assert.equal(strictResult.setup, null);
+assert.match(strictResult.reason, /Strict sniper filters not met/);
+assert.match(strictResult.reason, /recent liquidity sweep/);
+
+const flatCandles = candles.map((candle) => ({
+  ...candle,
+  open: 1.1,
+  high: 1.1,
+  low: 1.1,
+  close: 1.1,
+}));
+const higherTimeframeAtrResult = buildInstitutionalSignal({
+  ...signalInput,
+  candles: flatCandles,
+  currentPrice: 1.1,
+  m15Candles: candles,
+});
+assert.ok(
+  higherTimeframeAtrResult.setup,
+  "M15 ATR should provide a risk fallback when M5 candles are flat",
+);
+assert.ok(
+  higherTimeframeAtrResult.setup.notes.some((note) =>
+    note.includes("Risk volatility source: M15 ATR fallback"),
+  ),
+);
+
+const noAtrResult = buildInstitutionalSignal({
+  ...signalInput,
+  candles: flatCandles,
+  currentPrice: 1.1,
+  m15Candles: flatCandles,
+  h1Candles: flatCandles,
+});
+assert.equal(noAtrResult.setup, null);
+assert.match(noAtrResult.reason, /no measurable range/);
 
 console.log("Signal model checks passed.");
