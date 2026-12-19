@@ -9,6 +9,10 @@ import {
 } from "@/lib/market-structure";
 import type { SupplyDemandZone } from "@/lib/zone-strategy";
 import type { SMCLiquidity } from "@/lib/smc-analysis";
+import {
+  analyzeApaFramework,
+  type ApaFrameworkAnalysis,
+} from "@/lib/apa-framework";
 
 export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
@@ -147,9 +151,12 @@ function swingLiquidityCandidates(
 
   const tolerance = Math.max(calcATR(candles, 14) * 0.1, pipSize(pair) * 2);
   const kind = direction === "long" ? "high" : "low";
+  const recentBars =
+    timeframe === "H1" ? 72 : timeframe === "M15" ? 96 : 120;
 
   return detectSwingPoints(candles, 2)
     .filter((swing) => swing.kind === kind)
+    .filter((swing) => swing.index >= candles.length - recentBars)
     .filter((swing) =>
       direction === "long" ? swing.price > entry : swing.price < entry,
     )
@@ -165,6 +172,14 @@ function swingLiquidityCandidates(
       price: swing.price,
       source: `${timeframe} unmitigated swing liquidity`,
     }));
+}
+
+function isRecentLiquidity(
+  level: SMCLiquidity,
+  candles: Candle[] | undefined,
+  recentBars: number,
+): boolean {
+  return !candles || level.index >= candles.length - recentBars;
 }
 
 function calcATR(candles: Candle[], period = 14): number {
@@ -456,6 +471,36 @@ function directionFromUsdStrength(pair: string, bias: UsdStrength["bias"]): Sign
   return role === "quote" ? "long" : "short";
 }
 
+function apaBacktestNote(analysis: ApaFrameworkAnalysis): string {
+  const { backtest } = analysis;
+  if (backtest.sampleStatus === "insufficient-sample") {
+    return `Walk-forward sweep/break/retest replay: ${backtest.trades} trades; insufficient sample to infer an edge.`;
+  }
+  return `Walk-forward sweep/break/retest replay: ${backtest.trades} trades, ${Math.round(
+    (backtest.winRate ?? 0) * 100,
+  )}% wins, ${backtest.expectancyR?.toFixed(2)}R expectancy, ${backtest.maxDrawdownR?.toFixed(
+    2,
+  )}R max drawdown; OHLCV-only and excludes spread, fees, and slippage.`;
+}
+
+function apaFrameworkNotes(
+  pair: string,
+  analysis: ApaFrameworkAnalysis,
+): string[] {
+  const price = (value: number | null) =>
+    value == null ? "n/a" : roundTo(pair, value);
+  const state = (invalidated: boolean) =>
+    invalidated ? "breached" : "intact";
+
+  return [
+    `APA framework: regime ${analysis.regime}; D1 candle ${analysis.dailyCandleDirection} (${analysis.dailyConfirmation ? "confirmed" : "not confirmed"}); structure retest ${analysis.structureRetest} (${analysis.structureRetestCount} distinct touches).`,
+    `Invalidation X: standard ${price(analysis.standardInvalidationLevel)} (${state(analysis.standardInvalidated)}) · extended ${price(analysis.extendedInvalidationLevel)} (${state(analysis.extendedInvalidated)}).`,
+    `New invalidation: minor ${price(analysis.minorInvalidationLevel)} (${state(analysis.minorInvalidated)}) · major ${price(analysis.majorInvalidationLevel)} (${state(analysis.majorInvalidated)}) · complete ${price(analysis.completeInvalidationLevel)} (${state(analysis.completeInvalidated)}).`,
+    `Hidden structure: ${analysis.hiddenStructure} · hidden invalidation: ${analysis.hiddenInvalidation ? "detected" : "not detected"} · re-entry candidate: ${analysis.reentryCandidate ? "yes" : "no"}.`,
+    apaBacktestNote(analysis),
+  ];
+}
+
 function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { candles, currentPrice, pair, mtf } = input;
   const mode: SniperMode = input.sniperMode ?? "scoring";
@@ -557,6 +602,25 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     direction = lastCandle.close >= lastCandle.open ? "long" : "short";
     directionSource = "momentum";
   }
+
+  const apaFramework = analyzeApaFramework({
+    candles,
+    direction,
+    d1Candles: input.d1Candles,
+    h4Candles: input.h4Candles,
+    h1Candles: input.h1Candles,
+    m15Candles: input.m15Candles,
+  });
+  const expectedApaBias = direction === "long" ? "bullish" : "bearish";
+  const apaRegimeAligned =
+    apaFramework.regime === "consolidation" ||
+    (direction === "long" && apaFramework.regime === "uptrend") ||
+    (direction === "short" && apaFramework.regime === "downtrend") ||
+    (apaFramework.regime === "transition" &&
+      apaFramework.topDownBias === expectedApaBias &&
+      apaFramework.structureRetestConfirmed);
+  const apaInvalidationClear =
+    !apaFramework.standardInvalidated && !apaFramework.extendedInvalidated;
 
   const vp = input.overlays?.volumeProfile ?? null;
   const poc = vp?.poc ?? null;
@@ -716,21 +780,33 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
   const targetLiquiditySide = direction === "long" ? "buy_side" : "sell_side";
   const liquidityCandidates: LiquidityTargetCandidate[] = [
     ...(mtf?.h1LiquidityZones ?? [])
-      .filter((level) => level.type === targetLiquiditySide)
+      .filter(
+        (level) =>
+          level.type === targetLiquiditySide &&
+          isRecentLiquidity(level, input.h1Candles, 72),
+      )
       .map((level) => ({
         price: level.price,
         source: `H1 ${targetLiquiditySide.replace("_", "-")} liquidity pool`,
       })),
     ...swingLiquidityCandidates(input.h1Candles, "H1", direction, entry, pair),
     ...(mtf?.m15LiquidityZones ?? input.m15Overlays?.liquidityZones ?? [])
-      .filter((level) => level.type === targetLiquiditySide)
+      .filter(
+        (level) =>
+          level.type === targetLiquiditySide &&
+          isRecentLiquidity(level, input.m15Candles, 96),
+      )
       .map((level) => ({
         price: level.price,
         source: `M15 ${targetLiquiditySide.replace("_", "-")} liquidity pool`,
       })),
     ...swingLiquidityCandidates(input.m15Candles, "M15", direction, entry, pair),
     ...(input.overlays?.liquidityZones ?? [])
-      .filter((level) => level.type === targetLiquiditySide)
+      .filter(
+        (level) =>
+          level.type === targetLiquiditySide &&
+          isRecentLiquidity(level, candles, 120),
+      )
       .map((level) => ({
         price: level.price,
         source: `M5 ${targetLiquiditySide.replace("_", "-")} liquidity pool`,
@@ -949,6 +1025,13 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     volumeStrong,
     pocAligned,
     premiumDiscountAligned,
+    dailyCandleConfirmation: apaFramework.dailyConfirmation,
+    structureBreakRetest: apaFramework.structureRetestConfirmed,
+    invalidationClear: apaInvalidationClear,
+    regimeAligned: apaRegimeAligned,
+    hiddenStructureAligned:
+      apaFramework.hiddenStructure === "neutral" ||
+      apaFramework.hiddenStructure === expectedApaBias,
   };
 
   const requiredGates = [
@@ -962,6 +1045,8 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     ["strong rejection candle", gates.strongConfirmation],
     ["order-block/FVG confluence", gates.fvgOverlap || gates.obOverlap],
     ["opposing liquidity target at or above 1.5R", gates.liquidityTarget],
+    ["standard/extended invalidation clear", gates.invalidationClear],
+    ["trend or consolidation regime aligned", gates.regimeAligned],
   ];
   const failedRequiredGates = requiredGates
     .filter(([, passed]) => !passed)
@@ -985,7 +1070,11 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     (gates.fvgOverlap || gates.obOverlap) &&
     gates.liquiditySweep &&
     gates.volumeStrong &&
-    gates.usdAligned;
+    gates.usdAligned &&
+    gates.dailyCandleConfirmation &&
+    gates.structureBreakRetest &&
+    gates.invalidationClear &&
+    gates.regimeAligned;
   const failedStrictGates = [
     ["aligned directional bias", gates.biasAligned],
     ["M15 trend alignment", gates.m15Aligned],
@@ -1000,6 +1089,10 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     ["opposing liquidity target at or above 1.5R", gates.liquidityTarget],
     ["supporting volume", gates.volumeStrong],
     ["USD alignment", gates.usdAligned],
+    ["daily candlestick confirmation", gates.dailyCandleConfirmation],
+    ["main/major structure retest", gates.structureBreakRetest],
+    ["standard and extended invalidation", gates.invalidationClear],
+    ["market regime alignment", gates.regimeAligned],
   ]
     .filter(([, passed]) => !passed)
     .map(([name]) => name);
@@ -1023,6 +1116,11 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     [gates.srClear, 4],
     [gates.sessionGood, 2],
     [gates.usdAligned, 2],
+    [gates.dailyCandleConfirmation, 5],
+    [gates.structureBreakRetest, 5],
+    [gates.invalidationClear, 6],
+    [gates.regimeAligned, 4],
+    [gates.hiddenStructureAligned, 3],
   ] as const;
   const maximumScore = weightedEvidence.reduce(
     (sum, [, weight]) => sum + weight,
@@ -1053,6 +1151,9 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     gates.biasAligned &&
     gates.m15Aligned &&
     gates.zoneFound &&
+    gates.dailyCandleConfirmation &&
+    gates.structureBreakRetest &&
+    gates.invalidationClear &&
     (gates.liquiditySweep || gates.structureEventAligned);
   const confidence: "HIGH" | "MEDIUM" | "LOW" = highProfile
       ? "HIGH"
@@ -1104,6 +1205,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         usdNote,
         `D1: ${d1Trend.toUpperCase()} Â· H4: ${h4Trend.toUpperCase()} Â· H1: ${h1Trend.toUpperCase()} Â· M15: ${m15Trend.toUpperCase()}`,
         `Structure: M5 ${m5Structure.trend.toUpperCase()} Â· post-sweep ${structureEvent.type} ${structureEvent.direction}`,
+        ...apaFrameworkNotes(pair, apaFramework),
         `Liquidity sweep: ${expectedSweepSide.replace("_", "-")} at ${roundTo(pair, latestSweep.level)} Â· reclaimed before the structure shift`,
         `Zone (${zoneSource.toUpperCase()}): ${targetZoneType.toUpperCase()} ${roundTo(pair, chosenZone.bottom)} â€“ ${roundTo(pair, chosenZone.top)} Â· formed after sweep`,
         volumeProfileNote,
@@ -1167,6 +1269,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
           strong: confirmation.strong,
           type: confirmation.type,
         },
+        apaFramework,
       },
     },
     reason: `${confidence}-confidence MTF liquidity setup: ${direction.toUpperCase()} (${directionSource}), confluence=${score}/100${usdStrength ? `, USD ${usdStrength.bias}` : ""}; entry=${entryNote}; single TP at ${liquidityTarget.source} (${riskReward[0]}).`,
@@ -1275,6 +1378,14 @@ function buildProvisionalDirectionalSignal(
 
   const lastCandle = candles[candles.length - 1];
   const directionSign = direction === "long" ? 1 : -1;
+  const apaFramework = analyzeApaFramework({
+    candles,
+    direction,
+    d1Candles: input.d1Candles,
+    h4Candles: input.h4Candles,
+    h1Candles: input.h1Candles,
+    m15Candles: input.m15Candles,
+  });
   const minOffset = pipSize(pair) * 2;
   const entryOffset = Math.max(atr * 0.15, minOffset);
   const volumeProfile = input.overlays?.volumeProfile ?? null;
@@ -1354,38 +1465,52 @@ function buildProvisionalDirectionalSignal(
     pair,
   );
   const targetLiquiditySide = direction === "long" ? "buy_side" : "sell_side";
-  const targetCandidates: LiquidityTargetCandidate[] = [
+  const liquidityCandidates: LiquidityTargetCandidate[] = [
     ...(mtf?.h1LiquidityZones ?? [])
-      .filter((level) => level.type === targetLiquiditySide)
+      .filter(
+        (level) =>
+          level.type === targetLiquiditySide &&
+          isRecentLiquidity(level, input.h1Candles, 72),
+      )
       .map((level) => ({
         price: level.price,
         source: `H1 ${targetLiquiditySide.replace("_", "-")} liquidity`,
       })),
     ...swingLiquidityCandidates(input.h1Candles, "H1", direction, entry, pair),
     ...(mtf?.m15LiquidityZones ?? [])
-      .filter((level) => level.type === targetLiquiditySide)
+      .filter(
+        (level) =>
+          level.type === targetLiquiditySide &&
+          isRecentLiquidity(level, input.m15Candles, 96),
+      )
       .map((level) => ({
         price: level.price,
         source: `M15 ${targetLiquiditySide.replace("_", "-")} liquidity`,
       })),
     ...swingLiquidityCandidates(input.m15Candles, "M15", direction, entry, pair),
-    ...(volumeProfile
-      ? [
-          ...(direction === "long" && volumeProfile.vah > entry
-            ? [{ price: volumeProfile.vah, source: "volume profile VAH estimate" }]
-            : []),
-          ...(direction === "short" && volumeProfile.val < entry
-            ? [{ price: volumeProfile.val, source: "volume profile VAL estimate" }]
-            : []),
-        ]
-      : []),
     ...(input.overlays?.liquidityZones ?? [])
-      .filter((level) => level.type === targetLiquiditySide)
+      .filter(
+        (level) =>
+          level.type === targetLiquiditySide &&
+          isRecentLiquidity(level, candles, 120),
+      )
       .map((level) => ({
         price: level.price,
         source: `M5 ${targetLiquiditySide.replace("_", "-")} liquidity`,
       })),
     ...swingLiquidityCandidates(candles, "M5", direction, entry, pair),
+  ];
+  const secondaryTargetCandidates: LiquidityTargetCandidate[] = [
+      ...(volumeProfile
+        ? [
+            ...(direction === "long" && volumeProfile.vah > entry
+              ? [{ price: volumeProfile.vah, source: "volume profile VAH estimate" }]
+              : []),
+            ...(direction === "short" && volumeProfile.val < entry
+              ? [{ price: volumeProfile.val, source: "volume profile VAL estimate" }]
+              : []),
+          ]
+        : []),
     ...[
       ["1.272", fib.ext_1_272],
       ["1.618", fib.ext_1_618],
@@ -1396,15 +1521,27 @@ function buildProvisionalDirectionalSignal(
       source: `trend Fibonacci ${extension} extension`,
     })),
   ];
-  const liquidityTarget = selectLiquidityTarget(
+  const roundedEntry = roundTo(pair, entry);
+  const roundedStopLoss = roundTo(pair, stopLoss);
+  const nearestLiquidityTarget = selectLiquidityTarget(
     direction,
-    entry,
-    stopLoss,
-    targetCandidates.map((candidate) => ({
+    roundedEntry,
+    roundedStopLoss,
+    liquidityCandidates.map((candidate) => ({
       ...candidate,
       price: roundTo(pair, candidate.price),
     })),
   );
+  const secondaryTarget = selectLiquidityTarget(
+    direction,
+    roundedEntry,
+    roundedStopLoss,
+    secondaryTargetCandidates.map((candidate) => ({
+      ...candidate,
+      price: roundTo(pair, candidate.price),
+    })),
+  );
+  const selectedTarget = nearestLiquidityTarget ?? secondaryTarget;
   const targetFallback = buildRiskRewardTargets(
     entry,
     stopLoss,
@@ -1413,10 +1550,11 @@ function buildProvisionalDirectionalSignal(
   )[0];
   const takeProfit1 = roundTo(
     pair,
-    liquidityTarget?.price ?? targetFallback,
+    selectedTarget?.price ?? targetFallback,
   );
   const targetSource =
-    liquidityTarget?.source ?? "1.5R reference target (no qualifying liquidity or Fibonacci level)";
+    selectedTarget?.source ??
+    "1.5R reference target (no qualifying liquidity, volume-profile, or Fibonacci level)";
   const pendingLimitIssue = validatePendingLimitSetup(
     direction,
     currentPrice,
@@ -1471,6 +1609,7 @@ function buildProvisionalDirectionalSignal(
       notes: [
         `PROVISIONAL candidate only: confirmed setup filters were not met (${rejectionReason}). This is not a confirmed entry.`,
         `Directional bias: ${direction.toUpperCase()} from ${directionSource}; weighted HTF/M15/M5 trend vote ${weightedVote}.`,
+        ...apaFrameworkNotes(pair, apaFramework),
         `Entry: ${entry} limit order using ${entryModel}; the order may not fill.`,
         `Stop loss: ${stopLoss}, beyond the recent 20-candle swing and at least 0.75 ATR from entry, with a volatility buffer.`,
         `Single TP: ${takeProfit1} (${riskReward}) using ${targetSource}. The 1.5R fallback is a reference level, not a forecast.`,
@@ -1498,6 +1637,7 @@ function buildProvisionalDirectionalSignal(
         sniperMode: input.sniperMode ?? "scoring",
         confirmationStatus: "provisional",
         rejectionReason,
+        apaFramework,
         volumeProfile: input.overlays?.volumeProfile ?? null,
       },
     },
