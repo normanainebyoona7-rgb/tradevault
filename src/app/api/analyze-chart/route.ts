@@ -12,6 +12,11 @@ import {
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
 import { detectMarketStructure } from "@/lib/market-structure";
+import {
+  analyzeCryptoCorrelation,
+  type CryptoPair,
+  type CryptoTrend,
+} from "@/lib/crypto-correlation";
 import { gateSignal, resolveTierFromDb } from "@/lib/subscription";
 import { isAdminEmail } from "@/lib/admin";
 import { dbConnect } from "@/lib/db/mongodb";
@@ -27,6 +32,15 @@ const USD_MAJORS = [
   "USD/CHF",
   "USD/CAD",
 ];
+
+const CRYPTO_PEERS: Record<CryptoPair, CryptoPair> = {
+  "BTC/USD": "ETH/USD",
+  "ETH/USD": "BTC/USD",
+};
+
+function toCryptoTrend(value: unknown): CryptoTrend {
+  return value === "bullish" || value === "bearish" ? value : "neutral";
+}
 
 async function buildUsdStrength(): Promise<UsdStrength> {
   const results = await Promise.all(
@@ -95,7 +109,22 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
     }
 
-    const [d1Data, h4Data, h1Data, m15Data, m5Data, m1Data, usdStrength] = await Promise.all([
+    const cryptoPair =
+      pair === "BTC/USD" || pair === "ETH/USD" ? pair : null;
+    const cryptoPeerPair = cryptoPair ? CRYPTO_PEERS[cryptoPair] : null;
+    const cryptoPeerDataPromise = cryptoPeerPair
+      ? getCandlesWithSource(cryptoPeerPair, "1H", 200).catch(
+          (error: unknown) => {
+            console.warn(
+              `[analyze-chart] failed to fetch crypto peer ${cryptoPeerPair}:`,
+              error,
+            );
+            return null;
+          },
+        )
+      : Promise.resolve(null);
+
+    const [d1Data, h4Data, h1Data, m15Data, m5Data, m1Data, usdStrength, cryptoPeerData] = await Promise.all([
       getCandlesWithSource(pair, "1D", 200),
       getCandlesWithSource(pair, "4H", 200),
       getCandlesWithSource(pair, "1H", 200),
@@ -103,6 +132,7 @@ export async function POST(request: Request) {
       getCandlesWithSource(pair, timeframe, 300),
       getCandlesWithSource(pair, "1m", 1500),
       buildUsdStrength(),
+      cryptoPeerDataPromise,
     ]);
 
     const d1Candles = getClosedCandles(d1Data.candles ?? [], "1D").slice(-200);
@@ -111,6 +141,9 @@ export async function POST(request: Request) {
     const m15Candles = getClosedCandles(m15Data.candles ?? [], "15m").slice(-200);
     const m5Candles = getClosedCandles(m5Data.candles ?? [], "5m").slice(-300);
     const m1Candles = getClosedCandles(m1Data.candles ?? [], "1m").slice(-1500);
+    const cryptoPeerH1Candles = cryptoPeerData
+      ? getClosedCandles(cryptoPeerData.candles, "1H").slice(-200)
+      : [];
 
     if (m5Candles.length < 20) {
       return NextResponse.json(
@@ -128,6 +161,21 @@ export async function POST(request: Request) {
     const h4Structure = h4Candles.length >= 20 ? detectMarketStructure(h4Candles) : { trend: "neutral" };
     const h1Structure = h1Candles.length >= 20 ? detectMarketStructure(h1Candles) : { trend: "neutral" };
     const m15Structure = m15Candles.length >= 20 ? detectMarketStructure(m15Candles) : undefined;
+    const cryptoPeerH1Structure =
+      cryptoPeerH1Candles.length >= 20
+        ? detectMarketStructure(cryptoPeerH1Candles)
+        : { trend: "neutral" };
+    const cryptoCorrelation =
+      cryptoPair && cryptoPeerPair
+        ? analyzeCryptoCorrelation(
+            cryptoPair,
+            h1Candles,
+            cryptoPeerPair,
+            cryptoPeerH1Candles,
+            toCryptoTrend(h1Structure.trend),
+            toCryptoTrend(cryptoPeerH1Structure.trend),
+          )
+        : undefined;
 
     const profileCandles = m1Candles.length >= 20 ? m1Candles : m5Candles;
     const profileTimeframe = m1Candles.length >= 20 ? "1m" : "5m";
@@ -157,6 +205,7 @@ export async function POST(request: Request) {
       orderBlocks: (m5Overlays as any).orderBlocks ?? [],
       liquiditySweeps: (m5Overlays as any).liquiditySweeps ?? [],
       usdStrength,
+      cryptoCorrelation,
     };
 
     console.log(

@@ -38,12 +38,14 @@ const {
   buildRiskRewardTargets,
   buildTrendFibonacci,
   MIN_LIQUIDITY_TARGET_R,
-  selectLiquidityBackedStop,
+  selectM15LiquidityAtrStop,
   selectLiquidityTarget,
   validatePendingLimitSetup,
 } = require("./src/lib/signal.ts");
 const { computeOverlays, computeVolumeProfile } = require("./src/lib/overlays.ts");
 const { detectLiquidity } = require("./src/lib/smc-analysis.ts");
+const { analyzeCryptoCorrelation } = require("./src/lib/crypto-correlation.ts");
+const { PAIRS } = require("./src/lib/pairs.ts");
 
 function makeCandles() {
   return Array.from({ length: 60 }, (_, index) => {
@@ -59,6 +61,52 @@ function makeCandles() {
       is_green: close >= open,
     };
   });
+}
+
+function makeCryptoCandles(base, logReturns) {
+  let close = base;
+  const candles = [{
+    time: 1_700_000_000,
+    open: close,
+    high: close * 1.001,
+    low: close * 0.999,
+    close,
+    volume: 100,
+    is_green: true,
+  }];
+
+  for (let index = 0; index < logReturns.length; index++) {
+    const open = close;
+    close *= Math.exp(logReturns[index]);
+    candles.push({
+      time: 1_700_000_000 + (index + 1) * 3600,
+      open,
+      high: Math.max(open, close) * 1.001,
+      low: Math.min(open, close) * 0.999,
+      close,
+      volume: 100,
+      is_green: close >= open,
+    });
+  }
+  return candles;
+}
+
+function makeTimeframeLiquidityCandles() {
+  const candles = Array.from({ length: 60 }, (_, index) => {
+    const close = 1.101 + Math.sin(index * 0.7) * 0.00005;
+    return {
+      time: 1_700_200_000 + index * 4 * 60 * 60,
+      open: close,
+      high: close + 0.00008,
+      low: close - 0.00008,
+      close,
+      volume: 100,
+      is_green: true,
+    };
+  });
+  candles[20].high = 1.108;
+  candles[40].low = 1.098;
+  return candles;
 }
 
 function calculateAtr(candles, period = 14) {
@@ -310,6 +358,7 @@ const signalInput = {
   pair: "EUR/USD",
   timeframe: "5m",
   candles,
+  m15Candles: candles,
   overlays: {
     sdZones: [],
     orderBlocks: [],
@@ -362,6 +411,14 @@ assert.equal(result.setup.takeProfit2, 0);
 assert.equal(result.setup.takeProfit3, 0);
 assert.match(result.setup.institutional.tpSources[0], /liquidity/);
 assert.ok(
+  Math.abs(result.setup.entry - result.setup.stopLoss) >=
+    calculateAtr(candles) * 1.5 - 0.00001,
+);
+assert.match(result.setup.institutional.slSource, /m15-.*atr-buffer/);
+assert.ok(
+  result.setup.notes.some((note) => /fallback uses 5-candle pivots/.test(note)),
+);
+assert.ok(
   Number(result.setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R,
 );
 assert.match(result.reason, /Provisional LONG candidate/);
@@ -369,19 +426,162 @@ assert.ok(result.setup.institutional.apaFramework);
 assert.ok(result.setup.notes.some((note) => /Walk-forward sweep\/break\/retest replay/.test(note)));
 assert.ok(result.setup.notes.some((note) => /Invalidation X:/.test(note)));
 
-const provisionalAtr = calculateAtr(candles);
-const provisionalStopBuffer = Math.max(provisionalAtr * 0.25, 0.0002);
-const provisionalStopPoolPrice =
-  result.setup.stopLoss - 0.001 + provisionalStopBuffer;
+const basePricesByPair = {
+  "USD/CHF": 0.9,
+  "USD/CAD": 1.35,
+  "XAU/USD": 2400,
+  "XAG/USD": 30,
+  "BTC/USD": 60_000,
+  "ETH/USD": 3_000,
+};
+const allPairSignals = PAIRS.map((pair) => {
+  const basePrice =
+    basePricesByPair[pair] ?? (pair.includes("JPY") ? 150 : 1.1);
+  const pairCandles = candles.map((candle) => {
+    const scale = basePrice / 1.1;
+    return {
+      ...candle,
+      open: candle.open * scale,
+      high: candle.high * scale,
+      low: candle.low * scale,
+      close: candle.close * scale,
+    };
+  });
+  const pairOverlays = computeOverlays(pair, pairCandles);
+  const pairMtf = {
+    ...signalInput.mtf,
+    h1Zones: pairOverlays.sdZones,
+    m15Zones: pairOverlays.sdZones,
+    h1LiquidityZones: pairOverlays.liquidityZones,
+    m15LiquidityZones: pairOverlays.liquidityZones,
+    usdStrength: { score: 0, bias: "mixed", details: [] },
+  };
+  return {
+    pair,
+    pairCandles,
+    result: buildInstitutionalSignal({
+      ...signalInput,
+      pair,
+      candles: pairCandles,
+      currentPrice: pairCandles[pairCandles.length - 1].close,
+      overlays: pairOverlays,
+      mtf: pairMtf,
+      d1Candles: pairCandles,
+      h4Candles: pairCandles,
+      h1Candles: pairCandles,
+      m15Candles: pairCandles,
+      m15Overlays: pairOverlays,
+    }),
+  };
+});
+
+for (const { pair, pairCandles, result: pairResult } of allPairSignals) {
+  assert.ok(pairResult.setup, `${pair}: ${pairResult.reason}`);
+  const setup = pairResult.setup;
+  assert.ok(Number.isFinite(setup.entry), `${pair}: entry must be finite`);
+  assert.ok(Number.isFinite(setup.stopLoss), `${pair}: stop must be finite`);
+  assert.ok(Number.isFinite(setup.takeProfit1), `${pair}: TP must be finite`);
+  assert.ok(
+    setup.direction === "long"
+      ? setup.stopLoss < setup.entry && setup.takeProfit1 > setup.entry
+      : setup.stopLoss > setup.entry && setup.takeProfit1 < setup.entry,
+    `${pair}: entry, stop, and TP must be correctly ordered`,
+  );
+  assert.ok(
+    Math.abs(setup.entry - setup.stopLoss) / calculateAtr(pairCandles) >= 0.74,
+    `${pair}: stop should respect the 0.75 M15 ATR minimum distance`,
+  );
+  assert.match(
+    setup.institutional.slSource,
+    /^m15-.*atr-buffer$/,
+    `${pair}: stop must be derived from M15 data`,
+  );
+  assert.ok(
+    Number(setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R - 0.01,
+    `${pair}: target should meet the minimum reward-to-risk`,
+  );
+}
+
+const recentLongLiquidityStop = selectM15LiquidityAtrStop(
+  "long",
+  1.11,
+  1.105,
+  candles,
+  calculateAtr(candles),
+  "EUR/USD",
+  [
+    {
+      type: "sell_side",
+      price: 1.1048,
+      touches: 2,
+      index: candles.length - 2,
+    },
+  ],
+);
+assert.equal(recentLongLiquidityStop?.basis, "liquidity-pool");
+assert.equal(recentLongLiquidityStop?.liquiditySide, "sell_side");
+assert.ok(recentLongLiquidityStop?.stopLoss < 1.1048);
+const recentShortLiquidityStop = selectM15LiquidityAtrStop(
+  "short",
+  1.09,
+  1.095,
+  candles,
+  calculateAtr(candles),
+  "EUR/USD",
+  [
+    {
+      type: "buy_side",
+      price: 1.0952,
+      touches: 2,
+      index: candles.length - 2,
+    },
+  ],
+);
+assert.equal(recentShortLiquidityStop?.basis, "liquidity-pool");
+assert.equal(recentShortLiquidityStop?.liquiditySide, "buy_side");
+assert.ok(recentShortLiquidityStop?.stopLoss > 1.0952);
+const swingLiquidityFallbackStop = selectM15LiquidityAtrStop(
+  "long",
+  1.11,
+  1.105,
+  candles,
+  calculateAtr(candles),
+  "EUR/USD",
+);
+assert.equal(swingLiquidityFallbackStop?.basis, "swing-liquidity");
+assert.ok(
+  swingLiquidityFallbackStop?.stopLoss <
+    swingLiquidityFallbackStop?.referencePrice,
+);
+const minimumDistanceLiquidityStop = selectM15LiquidityAtrStop(
+  "long",
+  1.101,
+  1.1009,
+  candles,
+  0.001,
+  "EUR/USD",
+  [
+    {
+      type: "sell_side",
+      price: 1.1008,
+      touches: 2,
+      index: candles.length - 2,
+    },
+  ],
+);
+assert.equal(minimumDistanceLiquidityStop?.minimumDistanceApplied, true);
+assert.ok(minimumDistanceLiquidityStop?.stopLoss < 1.1008);
+
+const provisionalStopLiquidityPoolPrice =
+  result.setup.entry - calculateAtr(candles);
 const liquidityBackedProvisionalResult = buildInstitutionalSignal({
   ...signalInput,
   mtf: {
     ...signalInput.mtf,
-    h1LiquidityZones: [
-      ...signalInput.mtf.h1LiquidityZones,
+    m15LiquidityZones: [
       {
         type: "sell_side",
-        price: provisionalStopPoolPrice,
+        price: provisionalStopLiquidityPoolPrice,
         touches: 2,
         index: candles.length - 2,
       },
@@ -390,59 +590,36 @@ const liquidityBackedProvisionalResult = buildInstitutionalSignal({
 });
 assert.ok(liquidityBackedProvisionalResult.setup);
 assert.ok(
-  liquidityBackedProvisionalResult.setup.stopLoss < result.setup.stopLoss,
-  "provisional stop should move just beyond a nearby unswept opposing liquidity pool",
+  liquidityBackedProvisionalResult.setup.stopLoss <
+    provisionalStopLiquidityPoolPrice,
+  "the long stop must be below its M15 sell-side liquidity pool",
 );
-assert.match(
+assert.equal(
   liquidityBackedProvisionalResult.setup.institutional.slSource,
-  /H1 sell-side liquidity pool/,
+  "m15-sell-side-liquidity-pool-atr-buffer",
 );
 assert.ok(
   liquidityBackedProvisionalResult.setup.notes.some((note) =>
-    /H1 sell-side liquidity pool/.test(note),
+    /0\.25 M15 ATR\(14\)/.test(note),
   ),
 );
-
-const longLiquidityStop = selectLiquidityBackedStop(
-  "long",
-  100,
-  99,
-  2,
-  "EUR/USD",
-  [
-    { price: 98.4, source: "near sell-side pool" },
-    { price: 97, source: "too-far sell-side pool" },
-    { price: 100.2, source: "wrong-side pool" },
-  ],
+assert.ok(
+  liquidityBackedProvisionalResult.setup.notes.some((note) =>
+    /0\.75 ATR minimum distance/.test(note),
+  ),
 );
-assert.equal(longLiquidityStop?.source, "near sell-side pool");
-assert.equal(longLiquidityStop?.stopLoss, 97.9);
-const distantLongLiquidityStop = selectLiquidityBackedStop(
-  "long",
-  100,
-  99,
-  2,
-  "EUR/USD",
-  [{ price: 97, source: "distant sell-side pool" }],
-);
-assert.equal(distantLongLiquidityStop?.stopLoss, 96.5);
-const shortLiquidityStop = selectLiquidityBackedStop(
-  "short",
-  100,
-  101,
-  2,
-  "EUR/USD",
-  [
-    { price: 101.6, source: "near buy-side pool" },
-    { price: 103, source: "too-far buy-side pool" },
-    { price: 99.8, source: "wrong-side pool" },
-  ],
-);
-assert.equal(shortLiquidityStop?.source, "near buy-side pool");
-assert.equal(shortLiquidityStop?.stopLoss, 102.1);
+const missingM15Result = buildInstitutionalSignal({
+  ...signalInput,
+  m15Candles: [],
+});
+assert.equal(missingM15Result.setup, null);
+assert.match(missingM15Result.reason, /at least 20 closed M15 candles/i);
 assert.equal(
-  selectLiquidityBackedStop("long", 100, 99, 2, "EUR/USD", []),
-  null,
+  selectLiquidityTarget("long", 100, 98, [
+    { price: 104, source: "H4 target" },
+    { price: 103, source: "M5 target" },
+  ])?.source,
+  "M5 target",
 );
 
 const noFallbackResult = buildInstitutionalSignal({
@@ -469,6 +646,7 @@ const btcResult = buildInstitutionalSignal({
   ...signalInput,
   pair: "BTC/USD",
   candles: btcCandles,
+  m15Candles: btcCandles,
   currentPrice: btcCandles[btcCandles.length - 1].close,
   d1Candles: btcCandles,
   h4Candles: btcCandles,
@@ -481,6 +659,159 @@ assert.ok(btcResult.setup?.takeProfit1 > btcResult.setup?.entry);
 assert.ok(
   Number(btcResult.setup?.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R,
 );
+
+const cryptoLogReturns = Array.from(
+  { length: 72 },
+  (_, index) => [0.004, -0.002, 0.006, -0.001, 0.003][index % 5],
+);
+const btcH1Candles = makeCryptoCandles(60_000, cryptoLogReturns);
+const ethH1Candles = makeCryptoCandles(
+  3_000,
+  cryptoLogReturns.map((value) => value * 0.8),
+);
+const btcCoMovement = analyzeCryptoCorrelation(
+  "BTC/USD",
+  btcH1Candles,
+  "ETH/USD",
+  ethH1Candles,
+  "bearish",
+  "bullish",
+);
+const ethCoMovement = analyzeCryptoCorrelation(
+  "ETH/USD",
+  ethH1Candles,
+  "BTC/USD",
+  btcH1Candles,
+  "bullish",
+  "bearish",
+);
+assert.ok((btcCoMovement.correlation ?? 0) >= 0.65);
+assert.equal(btcCoMovement.sampleCount, 72);
+assert.equal(btcCoMovement.direction, "long");
+assert.equal(ethCoMovement.direction, btcCoMovement.direction);
+const insufficientCryptoData = analyzeCryptoCorrelation(
+  "BTC/USD",
+  btcH1Candles.slice(0, 20),
+  "ETH/USD",
+  ethH1Candles.slice(0, 20),
+  "bullish",
+  "bullish",
+);
+assert.equal(insufficientCryptoData.correlation, null);
+assert.equal(insufficientCryptoData.direction, null);
+
+const inverseEthH1Candles = makeCryptoCandles(
+  3_000,
+  cryptoLogReturns.map((value) => -value * 0.8),
+);
+const inverseBtcCoMovement = analyzeCryptoCorrelation(
+  "BTC/USD",
+  btcH1Candles,
+  "ETH/USD",
+  inverseEthH1Candles,
+  "bullish",
+  "bearish",
+);
+const inverseEthCoMovement = analyzeCryptoCorrelation(
+  "ETH/USD",
+  inverseEthH1Candles,
+  "BTC/USD",
+  btcH1Candles,
+  "bearish",
+  "bullish",
+);
+assert.ok((inverseBtcCoMovement.correlation ?? 0) <= -0.65);
+assert.equal(inverseBtcCoMovement.direction, "long");
+assert.equal(inverseEthCoMovement.direction, "short");
+
+const shortCryptoLogReturns = cryptoLogReturns.map((value) => -value);
+const fallingBtcH1Candles = makeCryptoCandles(60_000, shortCryptoLogReturns);
+const fallingEthH1Candles = makeCryptoCandles(
+  3_000,
+  shortCryptoLogReturns.map((value) => value * 0.8),
+);
+const fallingCryptoContext = analyzeCryptoCorrelation(
+  "BTC/USD",
+  fallingBtcH1Candles,
+  "ETH/USD",
+  fallingEthH1Candles,
+  "bullish",
+  "bearish",
+);
+assert.equal(fallingCryptoContext.direction, "short");
+const fallingEthCryptoContext = analyzeCryptoCorrelation(
+  "ETH/USD",
+  fallingEthH1Candles,
+  "BTC/USD",
+  fallingBtcH1Candles,
+  "bearish",
+  "bullish",
+);
+assert.equal(fallingEthCryptoContext.direction, "short");
+const coMovementSignal = buildInstitutionalSignal({
+  ...signalInput,
+  pair: "BTC/USD",
+  candles: btcCandles,
+  currentPrice: btcCandles[btcCandles.length - 1].close,
+  d1Candles: btcCandles,
+  h4Candles: btcCandles,
+  h1Candles: btcCandles,
+  mtf: {
+    ...signalInput.mtf,
+    m15LiquidityZones: [
+      {
+        type: "buy_side",
+        price:
+          btcCandles[btcCandles.length - 1].close +
+          calculateAtr(btcCandles) * 0.5,
+        touches: 2,
+        index: btcCandles.length - 2,
+      },
+    ],
+    cryptoCorrelation: fallingCryptoContext,
+  },
+});
+assert.equal(coMovementSignal.setup?.direction, "short");
+assert.ok(
+  coMovementSignal.setup?.notes.some((note) =>
+    /shared SHORT bias applied/.test(note),
+  ),
+);
+const ethSignalCandles = candles.map((candle) => {
+  const scale = 3_000 / 1.1;
+  return {
+    ...candle,
+    open: candle.open * scale,
+    high: candle.high * scale,
+    low: candle.low * scale,
+    close: candle.close * scale,
+  };
+});
+const ethCoMovementSignal = buildInstitutionalSignal({
+  ...signalInput,
+  pair: "ETH/USD",
+  candles: ethSignalCandles,
+  m15Candles: ethSignalCandles,
+  currentPrice: ethSignalCandles[ethSignalCandles.length - 1].close,
+  d1Candles: ethSignalCandles,
+  h4Candles: ethSignalCandles,
+  h1Candles: ethSignalCandles,
+  mtf: {
+    ...signalInput.mtf,
+    m15LiquidityZones: [
+      {
+        type: "buy_side",
+        price:
+          ethSignalCandles[ethSignalCandles.length - 1].close +
+          calculateAtr(ethSignalCandles) * 0.5,
+        touches: 2,
+        index: ethSignalCandles.length - 2,
+      },
+    ],
+    cryptoCorrelation: fallingEthCryptoContext,
+  },
+});
+assert.equal(ethCoMovementSignal.setup?.direction, "short");
 
 const singleTargetCandles = makeCandles().map((candle) => ({ ...candle }));
 singleTargetCandles[58] = {
@@ -567,7 +898,7 @@ const singleTargetInput = {
       },
     ],
     h1LiquidityZones: [
-      { type: "buy_side", price: 1.1017, touches: 2, index: 20 },
+      { type: "buy_side", price: 1.103, touches: 2, index: 20 },
     ],
     usdStrength: { score: -10, bias: "usd-weak", details: [] },
   },
@@ -597,23 +928,13 @@ assert.ok(
 );
 
 const singleTargetAtr = calculateAtr(singleTargetCandles);
-const singleTargetStopBuffer = Math.max(singleTargetAtr * 0.25, 0.0002);
 const singleTargetStopPoolPrice =
-  singleTargetResult.setup.stopLoss -
-  0.0003 +
-  singleTargetStopBuffer;
+  1.1009 - Math.max(singleTargetAtr * 0.25, 0.0002);
 const liquidityBackedConfirmedResult = buildInstitutionalSignal({
   ...singleTargetInput,
   mtf: {
     ...singleTargetInput.mtf,
-    h1LiquidityZones: [
-      ...singleTargetInput.mtf.h1LiquidityZones,
-      {
-        type: "buy_side",
-        price: 1.103,
-        touches: 2,
-        index: singleTargetCandles.length - 2,
-      },
+    m15LiquidityZones: [
       {
         type: "sell_side",
         price: singleTargetStopPoolPrice,
@@ -626,13 +947,37 @@ const liquidityBackedConfirmedResult = buildInstitutionalSignal({
 assert.ok(liquidityBackedConfirmedResult.setup, liquidityBackedConfirmedResult.reason);
 assert.equal(liquidityBackedConfirmedResult.setup.setupStatus, "confirmed");
 assert.ok(
-  liquidityBackedConfirmedResult.setup.stopLoss <
-    singleTargetResult.setup.stopLoss,
-  "confirmed stop should move just beyond a nearby unswept opposing liquidity pool",
+  liquidityBackedConfirmedResult.setup.stopLoss < singleTargetStopPoolPrice,
+  "the confirmed long stop must be below its M15 sell-side liquidity pool",
+);
+assert.equal(
+  liquidityBackedConfirmedResult.setup.institutional.slSource,
+  "m15-sell-side-liquidity-pool-atr-buffer",
+);
+
+const multiTimeframeLiquidityResult = buildInstitutionalSignal({
+  ...singleTargetInput,
+  d1Candles: [],
+  h1Candles: [],
+  m15Candles: singleTargetCandles,
+  mtf: {
+    ...singleTargetInput.mtf,
+    h1LiquidityZones: [],
+    m15LiquidityZones: [],
+  },
+  h4Candles: makeTimeframeLiquidityCandles(),
+});
+assert.ok(
+  multiTimeframeLiquidityResult.setup,
+  multiTimeframeLiquidityResult.reason,
 );
 assert.match(
-  liquidityBackedConfirmedResult.setup.institutional.slSource,
-  /H1 sell-side liquidity pool/,
+  multiTimeframeLiquidityResult.setup.institutional.slSource,
+  /m15-.*atr-buffer/,
+);
+assert.match(
+  multiTimeframeLiquidityResult.setup.institutional.tpSources[0],
+  /H4 unmitigated swing high liquidity/,
 );
 
 const flatCandles = candles.map((candle) => ({
@@ -647,6 +992,17 @@ const higherTimeframeAtrResult = buildInstitutionalSignal({
   candles: flatCandles,
   currentPrice: 1.1,
   m15Candles: candles,
+  mtf: {
+    ...signalInput.mtf,
+    m15LiquidityZones: [
+      {
+        type: "sell_side",
+        price: 1.0995,
+        touches: 2,
+        index: candles.length - 2,
+      },
+    ],
+  },
 });
 assert.equal(higherTimeframeAtrResult.setup?.setupStatus, "provisional");
 assert.ok(higherTimeframeAtrResult.setup?.stopLoss < 1.1);

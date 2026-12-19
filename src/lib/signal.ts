@@ -10,6 +10,11 @@ import {
 import type { SupplyDemandZone } from "@/lib/zone-strategy";
 import type { SMCLiquidity } from "@/lib/smc-analysis";
 import {
+  MIN_CRYPTO_CORRELATION,
+  MIN_CRYPTO_RETURN_SAMPLES,
+  type CryptoCorrelationContext,
+} from "@/lib/crypto-correlation";
+import {
   analyzeApaFramework,
   type ApaFrameworkAnalysis,
 } from "@/lib/apa-framework";
@@ -81,6 +86,7 @@ export interface MTFContext {
   orderBlocks?: any[];
   liquiditySweeps?: LiquiditySweep[];
   usdStrength?: UsdStrength;
+  cryptoCorrelation?: CryptoCorrelationContext;
 }
 
 export interface InstitutionalSignalInput {
@@ -112,13 +118,11 @@ export interface LiquidityTargetCandidate {
   source: string;
 }
 
-export interface LiquidityStopSelection {
-  stopLoss: number;
-  source: string;
-}
-
 export const MIN_LIQUIDITY_TARGET_R = 1.5;
+const STOP_LOSS_ATR_PERIOD = 14;
 const STOP_LOSS_ATR_BUFFER_MULTIPLE = 0.25;
+const STOP_LOSS_MIN_ATR_MULTIPLE = 0.75;
+const STOP_LOSS_SWING_LOOKBACK = 5;
 
 export function selectLiquidityTarget(
   direction: SignalDirection,
@@ -157,8 +161,14 @@ function swingLiquidityCandidates(
 
   const tolerance = Math.max(calcATR(candles, 14) * 0.1, pipSize(pair) * 2);
   const kind = direction === "long" ? "high" : "low";
-  const recentBars =
-    timeframe === "H1" ? 72 : timeframe === "M15" ? 96 : 120;
+  const recentBarsByTimeframe: Record<string, number> = {
+    D1: 90,
+    H4: 120,
+    H1: 72,
+    M15: 96,
+    M5: 120,
+  };
+  const recentBars = recentBarsByTimeframe[timeframe] ?? 120;
 
   return detectSwingPoints(candles, 2)
     .filter((swing) => swing.kind === kind)
@@ -169,14 +179,14 @@ function swingLiquidityCandidates(
     .filter((swing) => {
       const laterCandles = candles.slice(swing.index + 1);
       return !laterCandles.some((candle) =>
-        direction === "long"
+        swing.kind === "high"
           ? candle.high > swing.price + tolerance
           : candle.low < swing.price - tolerance,
       );
     })
     .map((swing) => ({
       price: swing.price,
-      source: `${timeframe} unmitigated swing liquidity`,
+      source: `${timeframe} unmitigated swing ${kind} liquidity`,
     }));
 }
 
@@ -188,93 +198,130 @@ function isRecentLiquidity(
   return !candles || level.index >= candles.length - recentBars;
 }
 
-function stopLossBuffer(atr: number, pair: string): number {
-  return Math.max(atr * STOP_LOSS_ATR_BUFFER_MULTIPLE, pipSize(pair) * 2);
+export interface M15LiquidityStopSelection {
+  stopLoss: number;
+  referencePrice: number;
+  liquiditySide: SMCLiquidity["type"];
+  basis: "liquidity-pool" | "swing-liquidity";
+  minimumDistanceApplied: boolean;
 }
 
-export function selectLiquidityBackedStop(
+export function selectM15LiquidityAtrStop(
   direction: SignalDirection,
   entry: number,
-  structuralStop: number,
+  zoneBoundary: number,
+  candles: Candle[],
   atr: number,
   pair: string,
-  candidates: LiquidityTargetCandidate[],
-): LiquidityStopSelection | null {
+  liquidityZones: SMCLiquidity[] = [],
+): M15LiquidityStopSelection | null {
   if (
     !Number.isFinite(entry) ||
-    !Number.isFinite(structuralStop) ||
+    entry <= 0 ||
+    !Number.isFinite(zoneBoundary) ||
     !Number.isFinite(atr) ||
     atr <= 0 ||
-    (direction === "long" ? structuralStop >= entry : structuralStop <= entry)
+    (direction === "long" ? zoneBoundary > entry : zoneBoundary < entry)
   ) {
     return null;
   }
 
-  const buffer = stopLossBuffer(atr, pair);
+  const liquiditySide =
+    direction === "long" ? "sell_side" : "buy_side";
+  const isBeyondZone =
+    direction === "long"
+      ? (price: number) => price < zoneBoundary
+      : (price: number) => price > zoneBoundary;
+  const liquidityPool = liquidityZones
+    .filter(
+      (level) =>
+        level.type === liquiditySide &&
+        Number.isFinite(level.price) &&
+        level.price > 0 &&
+        level.index >= 0 &&
+        level.index < candles.length &&
+        isRecentLiquidity(level, candles, 96) &&
+        isBeyondZone(level.price),
+    )
+    .sort((a, b) =>
+      direction === "long" ? b.price - a.price : a.price - b.price,
+    )[0];
 
-  return (
-    candidates
-      .map((candidate) => {
-        const stopLoss = roundTo(
-          pair,
-          direction === "long"
-            ? candidate.price - buffer
-            : candidate.price + buffer,
-        );
-        const extension =
-          direction === "long"
-            ? structuralStop - stopLoss
-            : stopLoss - structuralStop;
-
-        return { ...candidate, stopLoss, extension };
-      })
-      .filter(
-        (candidate) =>
-          Number.isFinite(candidate.price) &&
-          Number.isFinite(candidate.stopLoss) &&
-          (direction === "long"
-            ? candidate.price < entry && candidate.stopLoss < structuralStop
-            : candidate.price > entry && candidate.stopLoss > structuralStop) &&
-          candidate.extension > 0,
-      )
-      .sort((a, b) => a.extension - b.extension)[0] ?? null
+  const swingKind = direction === "long" ? "low" : "high";
+  const swingLiquidity = detectSwingPoints(
+    candles,
+    STOP_LOSS_SWING_LOOKBACK,
+  )
+    .filter(
+      (swing) =>
+        swing.kind === swingKind &&
+        swing.index >= candles.length - 96 &&
+        isBeyondZone(swing.price),
+    )
+    .filter((swing) => {
+      const tolerance = Math.max(atr * 0.1, pipSize(pair) * 2);
+      return !candles.slice(swing.index + 1).some((candle) =>
+        direction === "long"
+          ? candle.low < swing.price - tolerance
+          : candle.high > swing.price + tolerance,
+      );
+    })
+    .sort((a, b) => b.index - a.index)[0];
+  const referencePrice = liquidityPool?.price ?? swingLiquidity?.price;
+  if (referencePrice == null) return null;
+  const basis: M15LiquidityStopSelection["basis"] = liquidityPool
+    ? "liquidity-pool"
+    : "swing-liquidity";
+  const buffer = Math.max(
+    atr * STOP_LOSS_ATR_BUFFER_MULTIPLE,
+    pipSize(pair) * 2,
   );
+  let stopLoss =
+    direction === "long"
+      ? referencePrice - buffer
+      : referencePrice + buffer;
+  const minimumDistance = Math.max(
+    atr * STOP_LOSS_MIN_ATR_MULTIPLE,
+    pipSize(pair) * 2,
+  );
+  let minimumDistanceApplied = false;
+  if (Math.abs(entry - stopLoss) < minimumDistance) {
+    stopLoss =
+      direction === "long"
+        ? entry - minimumDistance
+        : entry + minimumDistance;
+    minimumDistanceApplied = true;
+  }
+  stopLoss = roundTo(pair, stopLoss);
+  if (
+    !Number.isFinite(stopLoss) ||
+    (direction === "long" ? stopLoss >= entry : stopLoss <= entry)
+  ) {
+    return null;
+  }
+
+  return {
+    stopLoss,
+    referencePrice,
+    liquiditySide,
+    basis,
+    minimumDistanceApplied,
+  };
 }
 
-function recentOpposingLiquidityCandidates(
-  input: InstitutionalSignalInput,
-  mtf: MTFContext | undefined,
-  direction: SignalDirection,
-): LiquidityTargetCandidate[] {
-  const side = direction === "long" ? "sell_side" : "buy_side";
-  const collect = (
-    levels: SMCLiquidity[],
-    candles: Candle[] | undefined,
-    recentBars: number,
-    timeframe: string,
-  ) =>
-    levels
-      .filter(
-        (level) =>
-          level.type === side &&
-          level.touches >= 2 &&
-          isRecentLiquidity(level, candles, recentBars),
-      )
-      .map((level) => ({
-        price: level.price,
-        source: `${timeframe} ${side.replace("_", "-")} liquidity pool`,
-      }));
-
-  return [
-    ...collect(mtf?.h1LiquidityZones ?? [], input.h1Candles, 72, "H1"),
-    ...collect(
-      mtf?.m15LiquidityZones ?? input.m15Overlays?.liquidityZones ?? [],
-      input.m15Candles,
-      96,
-      "M15",
-    ),
-    ...collect(input.overlays?.liquidityZones ?? [], input.candles, 120, "M5"),
-  ];
+function describeM15LiquidityStop(
+  selection: M15LiquidityStopSelection,
+  pair: string,
+): { source: string; basis: string } {
+  const side = selection.liquiditySide.replace("_", "-");
+  const reference =
+    selection.basis === "liquidity-pool"
+      ? `${side} liquidity pool`
+      : `${side} swing-liquidity fallback`;
+  return {
+    source: `m15-${side}-${selection.basis}-atr-buffer`,
+    basis: `M15 ${reference} at ${roundTo(pair, selection.referencePrice)} + max(${STOP_LOSS_ATR_BUFFER_MULTIPLE} M15 ATR(14), 2 pips) buffer; ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance and 2-pip floor${selection.minimumDistanceApplied ? " applied" : ""}`,
+  };
 }
 
 function calcATR(candles: Candle[], period = 14): number {
@@ -556,6 +603,55 @@ function pairHasUsd(pair: string): "base" | "quote" | null {
   return null;
 }
 
+function correlatedCryptoBias(
+  pair: string,
+  mtf: MTFContext | undefined,
+): CryptoCorrelationContext | null {
+  const peerPair =
+    pair === "BTC/USD"
+      ? "ETH/USD"
+      : pair === "ETH/USD"
+        ? "BTC/USD"
+        : null;
+  const context = mtf?.cryptoCorrelation;
+
+  if (
+    !peerPair ||
+    context?.peerPair !== peerPair ||
+    context.direction == null ||
+    context.correlation == null ||
+    Math.abs(context.correlation) < MIN_CRYPTO_CORRELATION ||
+    context.sampleCount < MIN_CRYPTO_RETURN_SAMPLES
+  ) {
+    return null;
+  }
+
+  return context;
+}
+
+function cryptoCorrelationNote(
+  pair: string,
+  mtf: MTFContext | undefined,
+): string | null {
+  const context = mtf?.cryptoCorrelation;
+  const expectedPeer =
+    pair === "BTC/USD"
+      ? "ETH/USD"
+      : pair === "ETH/USD"
+        ? "BTC/USD"
+        : null;
+  if (!expectedPeer || context?.peerPair !== expectedPeer) return null;
+
+  const correlation =
+    context.correlation == null ? "unavailable" : context.correlation.toFixed(2);
+  const applied =
+    context.direction == null
+      ? "no shared directional bias applied"
+      : `shared ${context.direction.toUpperCase()} bias applied`;
+
+  return `BTC/ETH H1 co-movement with ${expectedPeer}: correlation ${correlation} across ${context.sampleCount} hourly returns; ${applied}.`;
+}
+
 function directionFromUsdStrength(pair: string, bias: UsdStrength["bias"]): SignalDirection | null {
   if (bias === "mixed") return null;
   const role = pairHasUsd(pair);
@@ -608,14 +704,14 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     };
   }
 
-  const m5Atr = calcATR(candles, 14);
+  const m5Atr = calcATR(candles, STOP_LOSS_ATR_PERIOD);
   const m15AtrFallback =
     input.m15Candles && input.m15Candles.length >= 15
-      ? calcATR(input.m15Candles, 14)
+      ? calcATR(input.m15Candles, STOP_LOSS_ATR_PERIOD)
       : 0;
   const h1AtrFallback =
     input.h1Candles && input.h1Candles.length >= 15
-      ? calcATR(input.h1Candles, 14)
+      ? calcATR(input.h1Candles, STOP_LOSS_ATR_PERIOD)
       : 0;
   const atrSource =
     Number.isFinite(m5Atr) && m5Atr > 0
@@ -678,7 +774,12 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
   const usdDirection = usdStrength ? directionFromUsdStrength(pair, usdStrength.bias) : null;
 
   let direction: SignalDirection;
-  let directionSource: "HTF-consensus" | "M15" | "usd-strength" | "momentum";
+  let directionSource:
+    | "HTF-consensus"
+    | "M15"
+    | "usd-strength"
+    | "momentum"
+    | "crypto-co-movement";
   const macroVote =
     (d1Trend === "bullish" ? 3 : d1Trend === "bearish" ? -3 : 0) +
     (h4Trend === "bullish" ? 2 : h4Trend === "bearish" ? -2 : 0) +
@@ -697,6 +798,12 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     direction = lastCandle.close >= lastCandle.open ? "long" : "short";
     directionSource = "momentum";
   }
+  const cryptoBias = correlatedCryptoBias(pair, mtf);
+  if (cryptoBias?.direction) {
+    direction = cryptoBias.direction;
+    directionSource = "crypto-co-movement";
+  }
+  const cryptoNote = cryptoCorrelationNote(pair, mtf);
 
   const apaFramework = analyzeApaFramework({
     candles,
@@ -850,24 +957,47 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     confirmationAtr,
   );
 
-  const sweepCandle = candles[latestSweep.index];
-  const slBuffer = stopLossBuffer(atr, pair);
-  const structuralStopLoss =
-    direction === "long"
-      ? Math.min(sweepCandle.low, chosenZone.bottom) - slBuffer
-      : Math.max(sweepCandle.high, chosenZone.top) + slBuffer;
-  const liquidityStop = selectLiquidityBackedStop(
+  const stopCandles = input.m15Candles;
+  if (!stopCandles || stopCandles.length < 20) {
+    return {
+      setup: null,
+      reason: "Need at least 20 closed M15 candles for the liquidity-based stop.",
+      notes: [],
+    };
+  }
+  const stopAtr = calcATR(stopCandles, STOP_LOSS_ATR_PERIOD);
+  if (!Number.isFinite(stopAtr) || stopAtr <= 0) {
+    return {
+      setup: null,
+      reason: "M15 candles do not have a measurable 14-period ATR for the stop.",
+      notes: [],
+    };
+  }
+  const zoneBoundary =
+    direction === "long" ? chosenZone.bottom : chosenZone.top;
+  const stopLiquidityZones =
+    mtf?.m15LiquidityZones?.length
+      ? mtf.m15LiquidityZones
+      : input.m15Overlays?.liquidityZones ?? [];
+  const stopSelection = selectM15LiquidityAtrStop(
     direction,
     entry,
-    structuralStopLoss,
-    atr,
+    zoneBoundary,
+    stopCandles,
+    stopAtr,
     pair,
-    recentOpposingLiquidityCandidates(input, mtf, direction),
+    stopLiquidityZones,
   );
-  const stopLoss = liquidityStop?.stopLoss ?? structuralStopLoss;
-  const slBasis = liquidityStop
-    ? `sweep-invalidation + ${liquidityStop.source}`
-    : "sweep-invalidation";
+  if (!stopSelection) {
+    return {
+      setup: null,
+      reason: "Could not derive a valid M15 liquidity-based stop beyond the POI.",
+      notes: [],
+    };
+  }
+  const stopLoss = stopSelection.stopLoss;
+  const stopDescription = describeM15LiquidityStop(stopSelection, pair);
+  const slBasis = stopDescription.basis;
 
   const fibSourceCandles =
     zoneSource === "1H" && input.h1Candles && input.h1Candles.length >= 20
@@ -885,6 +1015,8 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
 
   const targetLiquiditySide = direction === "long" ? "buy_side" : "sell_side";
   const liquidityCandidates: LiquidityTargetCandidate[] = [
+    ...swingLiquidityCandidates(input.d1Candles, "D1", direction, entry, pair),
+    ...swingLiquidityCandidates(input.h4Candles, "H4", direction, entry, pair),
     ...(mtf?.h1LiquidityZones ?? [])
       .filter(
         (level) =>
@@ -1267,9 +1399,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         ? "MEDIUM"
         : "LOW";
 
-  const slNote = liquidityStop
-    ? `beyond the sweep/POI invalidation and ${liquidityStop.source} with a 0.25 ATR buffer (minimum 2 pair-specific pips)`
-    : "beyond the sweep extreme and POI invalidation edge with a 0.25 ATR buffer (minimum 2 pair-specific pips)";
+  const slNote = stopDescription.basis;
 
   const entryNote =
     entryLevel === "poc"
@@ -1310,6 +1440,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         `Confluence: ${score}/100 Â· ${confidence} Â· heuristic score, not a win probability`,
         `Direction source: ${directionSource}`,
         usdNote,
+        ...(cryptoNote ? [cryptoNote] : []),
         `D1: ${d1Trend.toUpperCase()} Â· H4: ${h4Trend.toUpperCase()} Â· H1: ${h1Trend.toUpperCase()} Â· M15: ${m15Trend.toUpperCase()}`,
         `Structure: M5 ${m5Structure.trend.toUpperCase()} Â· post-sweep ${structureEvent.type} ${structureEvent.direction}`,
         ...apaFrameworkNotes(pair, apaFramework),
@@ -1321,10 +1452,11 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         `Entry: ${roundTo(pair, entry)} (limit Â· ${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Confluence: HTF ${macroAligned ? "yes" : "no"} Â· M15 ${m15Aligned ? "yes" : "no"} Â· sweep ${recentSweep ? "yes" : "no"} Â· FVG ${hasFvgOverlap ? "yes" : "no"} Â· OB ${hasObOverlap ? "yes" : "no"} Â· volume ${volumeStrong ? "yes" : "no"} Â· POC-in-zone ${pocAligned ? "yes" : "no"}`,
-        `Stop reference: M5 sweep/POI invalidation${liquidityStop ? ` plus ${liquidityStop.source}` : ""}; buffered by 0.25 ATR (minimum 2 pair-specific pips), with no ATR distance cap.`,
+        `Professional stop model: ${stopDescription.basis} beyond the POI. The swing-liquidity fallback uses ${STOP_LOSS_SWING_LOOKBACK}-candle pivots; the stop is never pulled inside invalidation.`,
         `Session: ${session}${sessionGood ? " âœ“" : " âœ—"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 (single exit): ${roundTo(pair, takeProfit1)} (${riskReward[0]}) at ${liquidityTarget.source}; minimum reward-to-risk is 1:${MIN_LIQUIDITY_TARGET_R.toFixed(1)}.`,
+        "Target selection uses the nearest unmitigated opposing swing or liquidity pool across D1, H4, H1, M15, and M5 that meets the minimum reward-to-risk.",
         "Liquidity and volume-profile levels are OHLCV-based estimates, not exchange order-book or institutional order data.",
         ...(fib.source === "range-fallback"
           ? ["Fibonacci levels use a precision-safe recent-range fallback because no sufficiently wide confirmed directional swing pair was available."]
@@ -1347,9 +1479,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         analysisTimeframe: "1H",
         setupTimeframe: zoneSource,
         entryTimeframe: "5m",
-        slSource: liquidityStop
-          ? `m5-sweep-invalidation + ${liquidityStop.source}`
-          : "m5-sweep-invalidation",
+        slSource: stopDescription.source,
         slBasis,
         entryLevel,
         tpSources: [liquidityTarget.source],
@@ -1366,6 +1496,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         usdRole,
         usdStrength,
         usdAligned,
+        cryptoCorrelation: mtf?.cryptoCorrelation ?? null,
         biasOverride,
         pocAligned,
         volumeProfile: vp,
@@ -1400,22 +1531,25 @@ function buildProvisionalDirectionalSignal(
     return { setup: null, reason: rejectionReason, notes: [] };
   }
 
-  const m5Atr = calcATR(candles, 14);
+  const m5Atr = calcATR(candles, STOP_LOSS_ATR_PERIOD);
   const m15Atr =
     input.m15Candles && input.m15Candles.length >= 15
-      ? calcATR(input.m15Candles, 14)
+      ? calcATR(input.m15Candles, STOP_LOSS_ATR_PERIOD)
       : 0;
   const h1Atr =
     input.h1Candles && input.h1Candles.length >= 15
-      ? calcATR(input.h1Candles, 14)
+      ? calcATR(input.h1Candles, STOP_LOSS_ATR_PERIOD)
       : 0;
-  const atr = [m5Atr, m15Atr, h1Atr].find(
-    (value) => Number.isFinite(value) && value > 0,
-  );
+  const atrSource = [
+    { timeframe: "M5", value: m5Atr },
+    { timeframe: "M15", value: m15Atr },
+    { timeframe: "H1", value: h1Atr },
+  ].find(({ value }) => Number.isFinite(value) && value > 0);
 
-  if (atr == null) {
+  if (!atrSource) {
     return { setup: null, reason: rejectionReason, notes: [] };
   }
+  const { timeframe: atrTimeframe, value: atr } = atrSource;
 
   const trend = (value: unknown): string =>
     typeof value === "string" ? value.toLowerCase() : "neutral";
@@ -1484,6 +1618,12 @@ function buildProvisionalDirectionalSignal(
       directionSource = "M5 close-location tie-break";
     }
   }
+  const cryptoBias = correlatedCryptoBias(pair, mtf);
+  if (cryptoBias?.direction) {
+    direction = cryptoBias.direction;
+    directionSource = "BTC/ETH H1 co-movement";
+  }
+  const cryptoNote = cryptoCorrelationNote(pair, mtf);
 
   const lastCandle = candles[candles.length - 1];
   const directionSign = direction === "long" ? 1 : -1;
@@ -1538,25 +1678,48 @@ function buildProvisionalDirectionalSignal(
     entry = roundTo(pair, currentPrice + minOffset);
   }
 
-  const recentCandles = candles.slice(-20);
-  const recentLow = Math.min(...recentCandles.map((candle) => candle.low));
-  const recentHigh = Math.max(...recentCandles.map((candle) => candle.high));
-  const slBuffer = stopLossBuffer(atr, pair);
-  const structuralStopLoss = roundTo(
-    pair,
+  const stopCandles = input.m15Candles;
+  if (!stopCandles || stopCandles.length < 20) {
+    return {
+      setup: null,
+      reason: "Need at least 20 closed M15 candles for the liquidity-based stop.",
+      notes: [],
+    };
+  }
+  const stopAtr = calcATR(stopCandles, STOP_LOSS_ATR_PERIOD);
+  if (!Number.isFinite(stopAtr) || stopAtr <= 0) {
+    return {
+      setup: null,
+      reason: "M15 candles do not have a measurable 14-period ATR for the stop.",
+      notes: [],
+    };
+  }
+  const zoneBoundary =
     direction === "long"
-      ? Math.min(recentLow, entry) - slBuffer
-      : Math.max(recentHigh, entry) + slBuffer,
-  );
-  const liquidityStop = selectLiquidityBackedStop(
+      ? entryZone?.zone.bottom ?? entry
+      : entryZone?.zone.top ?? entry;
+  const stopLiquidityZones =
+    mtf?.m15LiquidityZones?.length
+      ? mtf.m15LiquidityZones
+      : input.m15Overlays?.liquidityZones ?? [];
+  const stopSelection = selectM15LiquidityAtrStop(
     direction,
     entry,
-    structuralStopLoss,
-    atr,
+    zoneBoundary,
+    stopCandles,
+    stopAtr,
     pair,
-    recentOpposingLiquidityCandidates(input, mtf, direction),
+    stopLiquidityZones,
   );
-  const stopLoss = liquidityStop?.stopLoss ?? structuralStopLoss;
+  if (!stopSelection) {
+    return {
+      setup: null,
+      reason: "Could not derive a valid M15 liquidity-based stop beyond the entry zone.",
+      notes: [],
+    };
+  }
+  const stopLoss = stopSelection.stopLoss;
+  const stopDescription = describeM15LiquidityStop(stopSelection, pair);
   const risk = Math.abs(entry - stopLoss);
 
   if (
@@ -1584,6 +1747,8 @@ function buildProvisionalDirectionalSignal(
   );
   const targetLiquiditySide = direction === "long" ? "buy_side" : "sell_side";
   const liquidityCandidates: LiquidityTargetCandidate[] = [
+    ...swingLiquidityCandidates(input.d1Candles, "D1", direction, entry, pair),
+    ...swingLiquidityCandidates(input.h4Candles, "H4", direction, entry, pair),
     ...(mtf?.h1LiquidityZones ?? [])
       .filter(
         (level) =>
@@ -1727,12 +1892,13 @@ function buildProvisionalDirectionalSignal(
       notes: [
         `PROVISIONAL candidate only: confirmed setup filters were not met (${rejectionReason}). This is not a confirmed entry.`,
         `Directional bias: ${direction.toUpperCase()} from ${directionSource}; weighted HTF/M15/M5 trend vote ${weightedVote}.`,
+        ...(cryptoNote ? [cryptoNote] : []),
         ...apaFrameworkNotes(pair, apaFramework),
         `Entry: ${entry} limit order using ${entryModel}; the order may not fill.`,
-        liquidityStop
-          ? `Stop loss: ${stopLoss}, beyond the recent swing and ${liquidityStop.source} with a 0.25 ATR buffer (minimum 2 pair-specific pips); ATR does not cap the distance.`
-          : `Stop loss: ${stopLoss}, beyond the recent 20-candle swing with a 0.25 ATR buffer (minimum 2 pair-specific pips).`,
+        `Stop loss: ${stopLoss}, ${stopDescription.basis} beyond the zone.`,
         `Single TP: ${takeProfit1} (${riskReward}) using ${targetSource}. The 1.5R fallback is a reference level, not a forecast.`,
+        `Professional stop model: ${stopDescription.basis} beyond the zone. The swing-liquidity fallback uses ${STOP_LOSS_SWING_LOOKBACK}-candle pivots; the stop is never pulled inside invalidation.`,
+        "Target selection uses the nearest unmitigated opposing swing or liquidity pool across D1, H4, H1, M15, and M5 that meets the minimum reward-to-risk.",
         `Confluence score ${confidenceScore}/100 is heuristic, not a probability or profitability estimate.`,
         "Analysis only: no order is placed. Liquidity and volume-profile levels are OHLCV estimates, not actual order-book or institutional order data.",
       ],
@@ -1742,9 +1908,8 @@ function buildProvisionalDirectionalSignal(
         analysisTimeframe: "1H",
         setupTimeframe: "provisional",
         entryTimeframe: "5m",
-        slSource: liquidityStop
-          ? `recent-m5-swing + ${liquidityStop.source}`
-          : "recent-m5-swing-and-atr-buffer",
+        slSource: stopDescription.source,
+        slBasis: stopDescription.basis,
         tpSources: [targetSource],
         targetRewardRisk: riskReward,
         targetMinimumR: MIN_LIQUIDITY_TARGET_R,
@@ -1759,6 +1924,7 @@ function buildProvisionalDirectionalSignal(
         sniperMode: input.sniperMode ?? "scoring",
         confirmationStatus: "provisional",
         rejectionReason,
+        cryptoCorrelation: mtf?.cryptoCorrelation ?? null,
         apaFramework,
         volumeProfile: input.overlays?.volumeProfile ?? null,
       },
