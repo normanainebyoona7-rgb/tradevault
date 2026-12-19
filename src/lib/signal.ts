@@ -34,6 +34,7 @@ export interface TradingSignal {
   pair: string;
   timeframe: AnalysisTimeframe;
   timestamp: number;
+  setupStatus?: "confirmed" | "provisional";
   direction: SignalDirection;
   orderType: OrderType;
   signalLabel: SignalLabel;
@@ -93,6 +94,7 @@ export interface InstitutionalSignalInput {
   m15Overlays?: Overlays;
   m1Candles?: Candle[];
   sniperMode?: SniperMode;
+  allowProvisionalSignal?: boolean;
 }
 
 export interface InstitutionalSignalResult {
@@ -454,7 +456,7 @@ function directionFromUsdStrength(pair: string, bias: UsdStrength["bias"]): Sign
   return role === "quote" ? "long" : "short";
 }
 
-export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
+function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { candles, currentPrice, pair, mtf } = input;
   const mode: SniperMode = input.sniperMode ?? "scoring";
 
@@ -1082,6 +1084,7 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       pair,
       timeframe: input.timeframe,
       timestamp: lastCandle.time,
+      setupStatus: "confirmed",
       direction,
       orderType: "limit",
       signalLabel: direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
@@ -1169,4 +1172,346 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     reason: `${confidence}-confidence MTF liquidity setup: ${direction.toUpperCase()} (${directionSource}), confluence=${score}/100${usdStrength ? `, USD ${usdStrength.bias}` : ""}; entry=${entryNote}; single TP at ${liquidityTarget.source} (${riskReward[0]}).`,
     notes: [],
   };
+}
+
+function buildProvisionalDirectionalSignal(
+  input: InstitutionalSignalInput,
+  rejectionReason: string,
+): InstitutionalSignalResult {
+  const { candles, currentPrice, pair, mtf } = input;
+
+  if (
+    candles.length < 20 ||
+    !Number.isFinite(currentPrice) ||
+    currentPrice <= 0
+  ) {
+    return { setup: null, reason: rejectionReason, notes: [] };
+  }
+
+  const m5Atr = calcATR(candles, 14);
+  const m15Atr =
+    input.m15Candles && input.m15Candles.length >= 15
+      ? calcATR(input.m15Candles, 14)
+      : 0;
+  const h1Atr =
+    input.h1Candles && input.h1Candles.length >= 15
+      ? calcATR(input.h1Candles, 14)
+      : 0;
+  const atr = [m5Atr, m15Atr, h1Atr].find(
+    (value) => Number.isFinite(value) && value > 0,
+  );
+
+  if (atr == null) {
+    return { setup: null, reason: rejectionReason, notes: [] };
+  }
+
+  const trend = (value: unknown): string =>
+    typeof value === "string" ? value.toLowerCase() : "neutral";
+  const d1Trend = trend(
+    mtf?.d1Structure?.trend ??
+      (input.d1Candles && input.d1Candles.length >= 20
+        ? detectMarketStructure(input.d1Candles).trend
+        : "neutral"),
+  );
+  const h4Trend = trend(
+    mtf?.h4Structure?.trend ??
+      (input.h4Candles && input.h4Candles.length >= 20
+        ? detectMarketStructure(input.h4Candles).trend
+        : "neutral"),
+  );
+  const h1Trend = trend(
+    mtf?.h1Structure?.trend ??
+      (input.h1Candles && input.h1Candles.length >= 20
+        ? detectMarketStructure(input.h1Candles).trend
+        : "neutral"),
+  );
+  const m15Trend = trend(
+    mtf?.m15Structure?.trend ??
+      (input.m15Candles && input.m15Candles.length >= 20
+        ? detectMarketStructure(input.m15Candles).trend
+        : "neutral"),
+  );
+  const m5Structure =
+    input.overlays?.structure ?? detectMarketStructure(candles);
+  const m5Trend = trend(m5Structure.trend);
+  const trendVotes = [
+    [d1Trend, 3],
+    [h4Trend, 2],
+    [h1Trend, 1],
+    [m15Trend, 1],
+    [m5Trend, 1],
+  ] as const;
+  const weightedVote = trendVotes.reduce(
+    (sum, [value, weight]) =>
+      sum + (value === "bullish" ? weight : value === "bearish" ? -weight : 0),
+    0,
+  );
+
+  let direction: SignalDirection;
+  let directionSource: string;
+  if (weightedVote !== 0) {
+    direction = weightedVote > 0 ? "long" : "short";
+    directionSource = "weighted multi-timeframe trend";
+  } else {
+    const lastCandle = candles[candles.length - 1];
+    const momentumCandle = candles[Math.max(0, candles.length - 4)];
+    const momentum = lastCandle.close - momentumCandle.close;
+    if (momentum !== 0) {
+      direction = momentum > 0 ? "long" : "short";
+      directionSource = "recent M5 momentum tie-break";
+    } else if (lastCandle.close !== lastCandle.open) {
+      direction = lastCandle.close > lastCandle.open ? "long" : "short";
+      directionSource = "last M5 candle tie-break";
+    } else {
+      const candleRange = lastCandle.high - lastCandle.low;
+      const closeLocation =
+        candleRange > 0
+          ? (lastCandle.close - lastCandle.low) / candleRange
+          : 0.5;
+      direction = closeLocation >= 0.5 ? "long" : "short";
+      directionSource = "M5 close-location tie-break";
+    }
+  }
+
+  const lastCandle = candles[candles.length - 1];
+  const directionSign = direction === "long" ? 1 : -1;
+  const minOffset = pipSize(pair) * 2;
+  const entryOffset = Math.max(atr * 0.15, minOffset);
+  const volumeProfile = input.overlays?.volumeProfile ?? null;
+  const targetZoneType = direction === "long" ? "demand" : "supply";
+  const entryZone = [
+    ...(input.overlays?.sdZones ?? []),
+    ...(mtf?.m15Zones ?? []),
+    ...(mtf?.h1Zones ?? []),
+  ]
+    .filter((zone) => zone.type === targetZoneType)
+    .map((zone) => {
+      const midpoint = (zone.top + zone.bottom) / 2;
+      const poc = volumeProfile?.poc;
+      const pocInZone =
+        poc != null && poc >= zone.bottom && poc <= zone.top;
+      const level =
+        pocInZone && (direction === "long" ? poc < currentPrice : poc > currentPrice)
+          ? poc
+          : midpoint;
+      return { zone, level, pocAligned: pocInZone && level === poc };
+    })
+    .filter(({ level }) =>
+      direction === "long" ? level < currentPrice : level > currentPrice,
+    )
+    .sort(
+      (a, b) =>
+        Math.abs(currentPrice - a.level) - Math.abs(currentPrice - b.level),
+    )[0];
+  const entryModel = entryZone
+    ? entryZone.pocAligned
+      ? "POC-in-zone"
+      : "zone-midpoint"
+    : "ATR-pullback";
+  let entry = roundTo(
+    pair,
+    entryZone?.level ?? currentPrice - directionSign * entryOffset,
+  );
+  if (direction === "long" && entry >= currentPrice) {
+    entry = roundTo(pair, currentPrice - minOffset);
+  } else if (direction === "short" && entry <= currentPrice) {
+    entry = roundTo(pair, currentPrice + minOffset);
+  }
+
+  const recentCandles = candles.slice(-20);
+  const recentLow = Math.min(...recentCandles.map((candle) => candle.low));
+  const recentHigh = Math.max(...recentCandles.map((candle) => candle.high));
+  const slBuffer = Math.max(atr * 0.1, minOffset);
+  const stopLoss = roundTo(
+    pair,
+    direction === "long"
+      ? Math.min(recentLow, entry - atr * 0.75) - slBuffer
+      : Math.max(recentHigh, entry + atr * 0.75) + slBuffer,
+  );
+  const risk = Math.abs(entry - stopLoss);
+
+  if (
+    !Number.isFinite(entry) ||
+    !Number.isFinite(stopLoss) ||
+    risk <= 0 ||
+    (direction === "long" && stopLoss >= entry) ||
+    (direction === "short" && stopLoss <= entry)
+  ) {
+    return { setup: null, reason: rejectionReason, notes: [] };
+  }
+
+  const fibCandles =
+    input.h1Candles && input.h1Candles.length >= 20
+      ? input.h1Candles
+      : input.m15Candles && input.m15Candles.length >= 20
+        ? input.m15Candles
+        : candles;
+  const fib = buildTrendFibonacci(
+    fibCandles,
+    direction,
+    entry,
+    stopLoss,
+    pair,
+  );
+  const targetLiquiditySide = direction === "long" ? "buy_side" : "sell_side";
+  const targetCandidates: LiquidityTargetCandidate[] = [
+    ...(mtf?.h1LiquidityZones ?? [])
+      .filter((level) => level.type === targetLiquiditySide)
+      .map((level) => ({
+        price: level.price,
+        source: `H1 ${targetLiquiditySide.replace("_", "-")} liquidity`,
+      })),
+    ...swingLiquidityCandidates(input.h1Candles, "H1", direction, entry, pair),
+    ...(mtf?.m15LiquidityZones ?? [])
+      .filter((level) => level.type === targetLiquiditySide)
+      .map((level) => ({
+        price: level.price,
+        source: `M15 ${targetLiquiditySide.replace("_", "-")} liquidity`,
+      })),
+    ...swingLiquidityCandidates(input.m15Candles, "M15", direction, entry, pair),
+    ...(volumeProfile
+      ? [
+          ...(direction === "long" && volumeProfile.vah > entry
+            ? [{ price: volumeProfile.vah, source: "volume profile VAH estimate" }]
+            : []),
+          ...(direction === "short" && volumeProfile.val < entry
+            ? [{ price: volumeProfile.val, source: "volume profile VAL estimate" }]
+            : []),
+        ]
+      : []),
+    ...(input.overlays?.liquidityZones ?? [])
+      .filter((level) => level.type === targetLiquiditySide)
+      .map((level) => ({
+        price: level.price,
+        source: `M5 ${targetLiquiditySide.replace("_", "-")} liquidity`,
+      })),
+    ...swingLiquidityCandidates(candles, "M5", direction, entry, pair),
+    ...[
+      ["1.272", fib.ext_1_272],
+      ["1.618", fib.ext_1_618],
+      ["2.0", fib.ext_2_0],
+      ["2.618", fib.ext_2_618],
+    ].map(([extension, price]) => ({
+      price: Number(price),
+      source: `trend Fibonacci ${extension} extension`,
+    })),
+  ];
+  const liquidityTarget = selectLiquidityTarget(
+    direction,
+    entry,
+    stopLoss,
+    targetCandidates.map((candidate) => ({
+      ...candidate,
+      price: roundTo(pair, candidate.price),
+    })),
+  );
+  const targetFallback = buildRiskRewardTargets(
+    entry,
+    stopLoss,
+    direction,
+    pair,
+  )[0];
+  const takeProfit1 = roundTo(
+    pair,
+    liquidityTarget?.price ?? targetFallback,
+  );
+  const targetSource =
+    liquidityTarget?.source ?? "1.5R reference target (no qualifying liquidity or Fibonacci level)";
+  const pendingLimitIssue = validatePendingLimitSetup(
+    direction,
+    currentPrice,
+    entry,
+    takeProfit1,
+  );
+
+  if (pendingLimitIssue) {
+    return { setup: null, reason: rejectionReason, notes: [] };
+  }
+
+  const riskPips = Math.max(1, Math.round(risk / pipSize(pair)));
+  const rewardPips = Math.round(Math.abs(takeProfit1 - entry) / pipSize(pair));
+  const riskReward = `1:${(Math.abs(takeProfit1 - entry) / risk).toFixed(1)}`;
+  const alignedTrendCount = trendVotes.filter(
+    ([value]) =>
+      value === (direction === "long" ? "bullish" : "bearish"),
+  ).length;
+  const confidenceScore = Math.min(40, alignedTrendCount * 8);
+  const roundedFib = {
+    ...fib,
+    swingStart: roundTo(pair, fib.swingStart),
+    swingEnd: roundTo(pair, fib.swingEnd),
+    range: roundTo(pair, fib.range),
+    ret_0_5: roundTo(pair, fib.ret_0_5),
+    ret_0_618: roundTo(pair, fib.ret_0_618),
+    ext_1_272: roundTo(pair, fib.ext_1_272),
+    ext_1_618: roundTo(pair, fib.ext_1_618),
+    ext_2_0: roundTo(pair, fib.ext_2_0),
+    ext_2_618: roundTo(pair, fib.ext_2_618),
+  };
+
+  return {
+    setup: {
+      pair,
+      timeframe: input.timeframe,
+      timestamp: lastCandle.time,
+      setupStatus: "provisional",
+      direction,
+      orderType: "limit",
+      signalLabel: direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
+      entry,
+      stopLoss,
+      takeProfit1,
+      takeProfit2: 0,
+      takeProfit3: 0,
+      riskPips,
+      rewardPips: [rewardPips, 0, 0],
+      riskReward: [riskReward, "", ""],
+      confidence: "LOW",
+      score: confidenceScore,
+      notes: [
+        `PROVISIONAL candidate only: confirmed setup filters were not met (${rejectionReason}). This is not a confirmed entry.`,
+        `Directional bias: ${direction.toUpperCase()} from ${directionSource}; weighted HTF/M15/M5 trend vote ${weightedVote}.`,
+        `Entry: ${entry} limit order using ${entryModel}; the order may not fill.`,
+        `Stop loss: ${stopLoss}, beyond the recent 20-candle swing and at least 0.75 ATR from entry, with a volatility buffer.`,
+        `Single TP: ${takeProfit1} (${riskReward}) using ${targetSource}. The 1.5R fallback is a reference level, not a forecast.`,
+        `Confluence score ${confidenceScore}/100 is heuristic, not a probability or profitability estimate.`,
+        "Analysis only: no order is placed. Liquidity and volume-profile levels are OHLCV estimates, not actual order-book or institutional order data.",
+      ],
+      zone: entryZone?.zone ?? null,
+      fibonacci: roundedFib,
+      institutional: {
+        analysisTimeframe: "1H",
+        setupTimeframe: "provisional",
+        entryTimeframe: "5m",
+        slSource: "recent-m5-swing-and-atr",
+        tpSources: [targetSource],
+        targetRewardRisk: riskReward,
+        targetMinimumR: MIN_LIQUIDITY_TARGET_R,
+        directionSource,
+        d1Trend,
+        h4Trend,
+        h1Trend,
+        m15Trend,
+        m5Structure: m5Trend,
+        weightedTrendVote: weightedVote,
+        entryModel,
+        sniperMode: input.sniperMode ?? "scoring",
+        confirmationStatus: "provisional",
+        rejectionReason,
+        volumeProfile: input.overlays?.volumeProfile ?? null,
+      },
+    },
+    reason: `Provisional ${direction.toUpperCase()} candidate (${confidenceScore}/100 heuristic confluence); not confirmed. ${rejectionReason}`,
+    notes: [],
+  };
+}
+
+export function buildInstitutionalSignal(
+  input: InstitutionalSignalInput,
+): InstitutionalSignalResult {
+  const confirmedResult = buildConfirmedInstitutionalSignal(input);
+  if (!input.allowProvisionalSignal || confirmedResult.setup) {
+    return confirmedResult;
+  }
+  return buildProvisionalDirectionalSignal(input, confirmedResult.reason);
 }
