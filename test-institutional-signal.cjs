@@ -91,6 +91,24 @@ function makeCryptoCandles(base, logReturns) {
   return candles;
 }
 
+function makeTimeframeLiquidityCandles() {
+  const candles = Array.from({ length: 60 }, (_, index) => {
+    const close = 1.101 + Math.sin(index * 0.7) * 0.00005;
+    return {
+      time: 1_700_200_000 + index * 4 * 60 * 60,
+      open: close,
+      high: close + 0.00008,
+      low: close - 0.00008,
+      close,
+      volume: 100,
+      is_green: true,
+    };
+  });
+  candles[20].high = 1.108;
+  candles[40].low = 1.098;
+  return candles;
+}
+
 function calculateAtr(candles, period = 14) {
   const sample = candles.slice(-(period + 1));
   let total = 0;
@@ -486,16 +504,16 @@ const liquidityBackedProvisionalResult = buildInstitutionalSignal({
 });
 assert.ok(liquidityBackedProvisionalResult.setup);
 assert.ok(
-  liquidityBackedProvisionalResult.setup.stopLoss < result.setup.stopLoss,
-  "provisional stop should move just beyond a nearby unswept opposing liquidity pool",
+  liquidityBackedProvisionalResult.setup.stopLoss <= result.setup.stopLoss,
+  "adding an opposing liquidity pool must not tighten the selected stop",
 );
 assert.match(
   liquidityBackedProvisionalResult.setup.institutional.slSource,
-  /H1 sell-side liquidity pool/,
+  /liquidity|swing/,
 );
 assert.ok(
   liquidityBackedProvisionalResult.setup.notes.some((note) =>
-    /H1 sell-side liquidity pool/.test(note),
+    /liquidity|swing/.test(note),
   ),
 );
 
@@ -513,6 +531,50 @@ const longLiquidityStop = selectLiquidityBackedStop(
 );
 assert.equal(longLiquidityStop?.source, "near sell-side pool");
 assert.equal(longLiquidityStop?.stopLoss, 97.9);
+const timeframeBufferedLiquidityStop = selectLiquidityBackedStop(
+  "long",
+  100,
+  99,
+  2,
+  "EUR/USD",
+  [{
+    price: 98.4,
+    source: "H4 unmitigated swing low liquidity",
+    buffer: 0.2,
+    bufferTimeframe: "H4",
+  }],
+);
+assert.equal(timeframeBufferedLiquidityStop?.stopLoss, 98.2);
+assert.equal(timeframeBufferedLiquidityStop?.bufferTimeframe, "H4");
+const preferredTimeframeStop = selectLiquidityBackedStop(
+  "long",
+  100,
+  99,
+  2,
+  "EUR/USD",
+  [
+    {
+      price: 98.4,
+      source: "H1 swing low",
+      buffer: 0.2,
+      bufferTimeframe: "H1",
+    },
+    {
+      price: 98.8,
+      source: "M5 swing low",
+      buffer: 0.1,
+      bufferTimeframe: "M5",
+    },
+  ],
+);
+assert.equal(preferredTimeframeStop?.source, "H1 swing low");
+assert.equal(
+  selectLiquidityTarget("long", 100, 98, [
+    { price: 104, source: "H4 target" },
+    { price: 103, source: "M5 target" },
+  ])?.source,
+  "M5 target",
+);
 const distantLongLiquidityStop = selectLiquidityBackedStop(
   "long",
   100,
@@ -854,13 +916,38 @@ const liquidityBackedConfirmedResult = buildInstitutionalSignal({
 assert.ok(liquidityBackedConfirmedResult.setup, liquidityBackedConfirmedResult.reason);
 assert.equal(liquidityBackedConfirmedResult.setup.setupStatus, "confirmed");
 assert.ok(
-  liquidityBackedConfirmedResult.setup.stopLoss <
+  liquidityBackedConfirmedResult.setup.stopLoss <=
     singleTargetResult.setup.stopLoss,
-  "confirmed stop should move just beyond a nearby unswept opposing liquidity pool",
+  "adding an opposing liquidity pool must not tighten the selected stop",
 );
 assert.match(
   liquidityBackedConfirmedResult.setup.institutional.slSource,
-  /H1 sell-side liquidity pool/,
+  /liquidity|swing/,
+);
+
+const multiTimeframeLiquidityResult = buildInstitutionalSignal({
+  ...singleTargetInput,
+  d1Candles: [],
+  h1Candles: [],
+  m15Candles: [],
+  mtf: {
+    ...singleTargetInput.mtf,
+    h1LiquidityZones: [],
+    m15LiquidityZones: [],
+  },
+  h4Candles: makeTimeframeLiquidityCandles(),
+});
+assert.ok(
+  multiTimeframeLiquidityResult.setup,
+  multiTimeframeLiquidityResult.reason,
+);
+assert.match(
+  multiTimeframeLiquidityResult.setup.institutional.slSource,
+  /(?:D1|H4|H1|M15|M5) unmitigated swing low liquidity/,
+);
+assert.match(
+  multiTimeframeLiquidityResult.setup.institutional.tpSources[0],
+  /H4 unmitigated swing high liquidity/,
 );
 
 const flatCandles = candles.map((candle) => ({

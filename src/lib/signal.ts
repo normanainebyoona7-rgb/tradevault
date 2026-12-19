@@ -116,15 +116,24 @@ export interface InstitutionalSignalResult {
 export interface LiquidityTargetCandidate {
   price: number;
   source: string;
+  buffer?: number;
+  bufferTimeframe?: string;
 }
 
 export interface LiquidityStopSelection {
   stopLoss: number;
   source: string;
+  bufferTimeframe: string;
 }
 
 export const MIN_LIQUIDITY_TARGET_R = 1.5;
 const STOP_LOSS_ATR_BUFFER_MULTIPLE = 0.25;
+const STOP_TIMEFRAME_PRIORITY: Record<string, number> = {
+  H1: 0,
+  H4: 1,
+  M15: 2,
+  M5: 3,
+};
 
 export function selectLiquidityTarget(
   direction: SignalDirection,
@@ -158,31 +167,57 @@ function swingLiquidityCandidates(
   direction: SignalDirection,
   entry: number,
   pair: string,
+  purpose: "target" | "stop" = "target",
 ): LiquidityTargetCandidate[] {
   if (!candles || candles.length < 10) return [];
 
   const tolerance = Math.max(calcATR(candles, 14) * 0.1, pipSize(pair) * 2);
-  const kind = direction === "long" ? "high" : "low";
-  const recentBars =
-    timeframe === "H1" ? 72 : timeframe === "M15" ? 96 : 120;
+  const kind =
+    purpose === "target"
+      ? direction === "long"
+        ? "high"
+        : "low"
+      : direction === "long"
+        ? "low"
+        : "high";
+  const recentBarsByTimeframe: Record<string, number> = {
+    D1: 90,
+    H4: 120,
+    H1: 72,
+    M15: 96,
+    M5: 120,
+  };
+  const recentBars = recentBarsByTimeframe[timeframe] ?? 120;
 
   return detectSwingPoints(candles, 2)
     .filter((swing) => swing.kind === kind)
     .filter((swing) => swing.index >= candles.length - recentBars)
     .filter((swing) =>
-      direction === "long" ? swing.price > entry : swing.price < entry,
+      purpose === "target"
+        ? direction === "long"
+          ? swing.price > entry
+          : swing.price < entry
+        : direction === "long"
+          ? swing.price < entry
+          : swing.price > entry,
     )
     .filter((swing) => {
       const laterCandles = candles.slice(swing.index + 1);
       return !laterCandles.some((candle) =>
-        direction === "long"
+        swing.kind === "high"
           ? candle.high > swing.price + tolerance
           : candle.low < swing.price - tolerance,
       );
     })
     .map((swing) => ({
       price: swing.price,
-      source: `${timeframe} unmitigated swing liquidity`,
+      source: `${timeframe} unmitigated swing ${kind} liquidity`,
+      ...(purpose === "stop"
+        ? {
+            buffer: stopLossBuffer(calcATR(candles, 14), pair),
+            bufferTimeframe: timeframe,
+          }
+        : {}),
     }));
 }
 
@@ -216,11 +251,16 @@ export function selectLiquidityBackedStop(
     return null;
   }
 
-  const buffer = stopLossBuffer(atr, pair);
-
   return (
     candidates
       .map((candidate) => {
+        const candidateBuffer = candidate.buffer;
+        const buffer =
+          candidateBuffer != null &&
+          Number.isFinite(candidateBuffer) &&
+          candidateBuffer > 0
+            ? candidateBuffer
+            : stopLossBuffer(atr, pair);
         const stopLoss = roundTo(
           pair,
           direction === "long"
@@ -232,7 +272,12 @@ export function selectLiquidityBackedStop(
             ? structuralStop - stopLoss
             : stopLoss - structuralStop;
 
-        return { ...candidate, stopLoss, extension };
+        return {
+          ...candidate,
+          stopLoss,
+          extension,
+          bufferTimeframe: candidate.bufferTimeframe ?? "M5",
+        };
       })
       .filter(
         (candidate) =>
@@ -243,7 +288,13 @@ export function selectLiquidityBackedStop(
             : candidate.price > entry && candidate.stopLoss > structuralStop) &&
           candidate.extension > 0,
       )
-      .sort((a, b) => a.extension - b.extension)[0] ?? null
+      .sort(
+        (a, b) =>
+          (STOP_TIMEFRAME_PRIORITY[a.bufferTimeframe] ?? Number.MAX_SAFE_INTEGER) -
+            (STOP_TIMEFRAME_PRIORITY[b.bufferTimeframe] ??
+              Number.MAX_SAFE_INTEGER) ||
+          a.extension - b.extension,
+      )[0] ?? null
   );
 }
 
@@ -251,6 +302,7 @@ function recentOpposingLiquidityCandidates(
   input: InstitutionalSignalInput,
   mtf: MTFContext | undefined,
   direction: SignalDirection,
+  entry: number,
 ): LiquidityTargetCandidate[] {
   const side = direction === "long" ? "sell_side" : "buy_side";
   const collect = (
@@ -269,9 +321,43 @@ function recentOpposingLiquidityCandidates(
       .map((level) => ({
         price: level.price,
         source: `${timeframe} ${side.replace("_", "-")} liquidity pool`,
+        buffer: stopLossBuffer(calcATR(candles ?? [], 14), input.pair),
+        bufferTimeframe: timeframe,
       }));
 
   return [
+    ...swingLiquidityCandidates(
+      input.h4Candles,
+      "H4",
+      direction,
+      entry,
+      input.pair,
+      "stop",
+    ),
+    ...swingLiquidityCandidates(
+      input.h1Candles,
+      "H1",
+      direction,
+      entry,
+      input.pair,
+      "stop",
+    ),
+    ...swingLiquidityCandidates(
+      input.m15Candles,
+      "M15",
+      direction,
+      entry,
+      input.pair,
+      "stop",
+    ),
+    ...swingLiquidityCandidates(
+      input.candles,
+      "M5",
+      direction,
+      entry,
+      input.pair,
+      "stop",
+    ),
     ...collect(mtf?.h1LiquidityZones ?? [], input.h1Candles, 72, "H1"),
     ...collect(
       mtf?.m15LiquidityZones ?? input.m15Overlays?.liquidityZones ?? [],
@@ -928,7 +1014,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     structuralStopLoss,
     atr,
     pair,
-    recentOpposingLiquidityCandidates(input, mtf, direction),
+    recentOpposingLiquidityCandidates(input, mtf, direction, entry),
   );
   const stopLoss = liquidityStop?.stopLoss ?? structuralStopLoss;
   const slBasis = liquidityStop
@@ -951,6 +1037,8 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
 
   const targetLiquiditySide = direction === "long" ? "buy_side" : "sell_side";
   const liquidityCandidates: LiquidityTargetCandidate[] = [
+    ...swingLiquidityCandidates(input.d1Candles, "D1", direction, entry, pair),
+    ...swingLiquidityCandidates(input.h4Candles, "H4", direction, entry, pair),
     ...(mtf?.h1LiquidityZones ?? [])
       .filter(
         (level) =>
@@ -1334,8 +1422,8 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         : "LOW";
 
   const slNote = liquidityStop
-    ? `beyond the sweep/POI invalidation and ${liquidityStop.source} with a 0.25 ATR buffer (minimum 2 pair-specific pips)`
-    : "beyond the sweep extreme and POI invalidation edge with a 0.25 ATR buffer (minimum 2 pair-specific pips)";
+    ? `beyond the sweep/POI invalidation and ${liquidityStop.source} with a 0.25 ${liquidityStop.bufferTimeframe} ATR buffer (minimum 2 pair-specific pips)`
+    : "beyond the sweep extreme and POI invalidation edge with a 0.25 M5 ATR buffer (minimum 2 pair-specific pips)";
 
   const entryNote =
     entryLevel === "poc"
@@ -1388,10 +1476,12 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         `Entry: ${roundTo(pair, entry)} (limit Â· ${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Confluence: HTF ${macroAligned ? "yes" : "no"} Â· M15 ${m15Aligned ? "yes" : "no"} Â· sweep ${recentSweep ? "yes" : "no"} Â· FVG ${hasFvgOverlap ? "yes" : "no"} Â· OB ${hasObOverlap ? "yes" : "no"} Â· volume ${volumeStrong ? "yes" : "no"} Â· POC-in-zone ${pocAligned ? "yes" : "no"}`,
-        `Stop reference: M5 sweep/POI invalidation${liquidityStop ? ` plus ${liquidityStop.source}` : ""}; buffered by 0.25 ATR (minimum 2 pair-specific pips), with no ATR distance cap.`,
+        "Stop timeframe preference: H1, then H4, M15, and M5; each stop buffer uses that level's timeframe ATR.",
+        `Stop reference: M5 sweep/POI invalidation${liquidityStop ? ` plus ${liquidityStop.source}` : ""}; buffered by 0.25 ${liquidityStop?.bufferTimeframe ?? "M5"} ATR (minimum 2 pair-specific pips), with no ATR distance cap.`,
         `Session: ${session}${sessionGood ? " âœ“" : " âœ—"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 (single exit): ${roundTo(pair, takeProfit1)} (${riskReward[0]}) at ${liquidityTarget.source}; minimum reward-to-risk is 1:${MIN_LIQUIDITY_TARGET_R.toFixed(1)}.`,
+        "Target selection uses the nearest unmitigated opposing swing or liquidity pool across D1, H4, H1, M15, and M5 that meets the minimum reward-to-risk.",
         "Liquidity and volume-profile levels are OHLCV-based estimates, not exchange order-book or institutional order data.",
         ...(fib.source === "range-fallback"
           ? ["Fibonacci levels use a precision-safe recent-range fallback because no sufficiently wide confirmed directional swing pair was available."]
@@ -1628,7 +1718,7 @@ function buildProvisionalDirectionalSignal(
     structuralStopLoss,
     atr,
     pair,
-    recentOpposingLiquidityCandidates(input, mtf, direction),
+    recentOpposingLiquidityCandidates(input, mtf, direction, entry),
   );
   const stopLoss = liquidityStop?.stopLoss ?? structuralStopLoss;
   const risk = Math.abs(entry - stopLoss);
@@ -1658,6 +1748,8 @@ function buildProvisionalDirectionalSignal(
   );
   const targetLiquiditySide = direction === "long" ? "buy_side" : "sell_side";
   const liquidityCandidates: LiquidityTargetCandidate[] = [
+    ...swingLiquidityCandidates(input.d1Candles, "D1", direction, entry, pair),
+    ...swingLiquidityCandidates(input.h4Candles, "H4", direction, entry, pair),
     ...(mtf?.h1LiquidityZones ?? [])
       .filter(
         (level) =>
@@ -1805,9 +1897,11 @@ function buildProvisionalDirectionalSignal(
         ...apaFrameworkNotes(pair, apaFramework),
         `Entry: ${entry} limit order using ${entryModel}; the order may not fill.`,
         liquidityStop
-          ? `Stop loss: ${stopLoss}, beyond the recent swing and ${liquidityStop.source} with a 0.25 ATR buffer (minimum 2 pair-specific pips); ATR does not cap the distance.`
-          : `Stop loss: ${stopLoss}, beyond the recent 20-candle swing with a 0.25 ATR buffer (minimum 2 pair-specific pips).`,
+          ? `Stop loss: ${stopLoss}, beyond the recent swing and ${liquidityStop.source} with a 0.25 ${liquidityStop.bufferTimeframe} ATR buffer (minimum 2 pair-specific pips); ATR does not cap the distance.`
+          : `Stop loss: ${stopLoss}, beyond the recent 20-candle swing with a 0.25 M5 ATR buffer (minimum 2 pair-specific pips).`,
         `Single TP: ${takeProfit1} (${riskReward}) using ${targetSource}. The 1.5R fallback is a reference level, not a forecast.`,
+        "Stop timeframe preference: H1, then H4, M15, and M5; each stop buffer uses that level's timeframe ATR.",
+        "Target selection uses the nearest unmitigated opposing swing or liquidity pool across D1, H4, H1, M15, and M5 that meets the minimum reward-to-risk.",
         `Confluence score ${confidenceScore}/100 is heuristic, not a probability or profitability estimate.`,
         "Analysis only: no order is placed. Liquidity and volume-profile levels are OHLCV estimates, not actual order-book or institutional order data.",
       ],
