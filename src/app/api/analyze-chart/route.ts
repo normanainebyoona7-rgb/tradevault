@@ -113,7 +113,13 @@ export async function POST(request: Request) {
     const m1Candles = getClosedCandles(m1Data.candles ?? [], "1m").slice(-1500);
 
     if (m5Candles.length < 20) {
-      return NextResponse.json({ error: "Insufficient M5 data" }, { status: 409 });
+      return NextResponse.json(
+        {
+          error: "Insufficient M5 data",
+          message: `Need at least 20 closed 5-minute candles to analyze; received ${m5Candles.length}. Try again after more data arrives.`,
+        },
+        { status: 409 },
+      );
     }
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;

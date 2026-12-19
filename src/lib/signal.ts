@@ -298,6 +298,36 @@ export function buildRiskRewardTargets(
   ];
 }
 
+export function validatePendingLimitSetup(
+  direction: SignalDirection,
+  currentPrice: number,
+  entry: number,
+  takeProfit1: number,
+): string | null {
+  if (
+    !Number.isFinite(currentPrice) ||
+    !Number.isFinite(entry) ||
+    !Number.isFinite(takeProfit1)
+  ) {
+    return "The entry, current price, or first target is invalid; no setup was generated.";
+  }
+
+  if (direction === "long" && entry >= currentPrice) {
+    return "The BUY LIMIT entry is not below current price; wait for price to return to the entry zone.";
+  }
+  if (direction === "short" && entry <= currentPrice) {
+    return "The SELL LIMIT entry is not above current price; wait for price to return to the entry zone.";
+  }
+  if (direction === "long" && currentPrice >= takeProfit1) {
+    return "TP1 has already been reached before the BUY LIMIT entry; this setup is stale.";
+  }
+  if (direction === "short" && currentPrice <= takeProfit1) {
+    return "TP1 has already been reached before the SELL LIMIT entry; this setup is stale.";
+  }
+
+  return null;
+}
+
 function getCandleConfirmation(
   entryCandles: Candle[],
   direction: SignalDirection,
@@ -380,15 +410,52 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
   const mode: SniperMode = input.sniperMode ?? "scoring";
 
   if (candles.length < 20) {
-    return { setup: null, reason: "Not enough M5 data.", notes: [] };
-  }
-
-  const atr = calcATR(candles, 14);
-  const lastCandle = candles[candles.length - 1];
-  if (!Number.isFinite(atr) || atr <= 0 || !Number.isFinite(currentPrice)) {
     return {
       setup: null,
-      reason: "Price data is insufficient to calculate valid risk levels.",
+      reason: `Need at least 20 closed 5-minute candles; received ${candles.length}.`,
+      notes: [],
+    };
+  }
+
+  const m5Atr = calcATR(candles, 14);
+  const m15AtrFallback =
+    input.m15Candles && input.m15Candles.length >= 15
+      ? calcATR(input.m15Candles, 14)
+      : 0;
+  const h1AtrFallback =
+    input.h1Candles && input.h1Candles.length >= 15
+      ? calcATR(input.h1Candles, 14)
+      : 0;
+  const atrSource =
+    Number.isFinite(m5Atr) && m5Atr > 0
+      ? "M5"
+      : Number.isFinite(m15AtrFallback) && m15AtrFallback > 0
+        ? "M15"
+        : Number.isFinite(h1AtrFallback) && h1AtrFallback > 0
+          ? "H1"
+          : null;
+  const atr =
+    atrSource === "M5"
+      ? m5Atr
+      : atrSource === "M15"
+        ? m15AtrFallback
+        : atrSource === "H1"
+          ? h1AtrFallback
+          : 0;
+  const lastCandle = candles[candles.length - 1];
+  if (atrSource == null) {
+    return {
+      setup: null,
+      reason:
+        "Cannot size a valid stop: closed M5 candles have no measurable range and usable M15/H1 volatility data is unavailable. Wait for fresh price data; no setup was generated.",
+      notes: [],
+    };
+  }
+  if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
+    return {
+      setup: null,
+      reason:
+        "The latest closed 5-minute price is invalid; refresh the feed before analyzing. No setup was generated.",
       notes: [],
     };
   }
@@ -628,6 +695,15 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     direction,
     pair,
   );
+  const pendingLimitIssue = validatePendingLimitSetup(
+    direction,
+    currentPrice,
+    roundTo(pair, entry),
+    takeProfit1,
+  );
+  if (pendingLimitIssue) {
+    return { setup: null, reason: pendingLimitIssue, notes: [] };
+  }
   const roundedEntry = roundTo(pair, entry);
   const roundedStopLoss = roundTo(pair, stopLoss);
   const risk = Math.abs(roundedEntry - roundedStopLoss);
@@ -798,7 +874,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     (direction === "long" && premiumDiscountZone === "discount") ||
     (direction === "short" && premiumDiscountZone === "premium");
   const midEntry = entryLevel === "mid" || entryLevel === "poc";
-  const rrOk = rewardPips[2] >= riskPips * 2;
   const gates = {
     biasAligned,
     macroAligned,
@@ -821,7 +896,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     volumeStrong,
     pocAligned,
     premiumDiscountAligned,
-    rrOk,
   };
 
   const strictPassed =
@@ -834,9 +908,21 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     (gates.fvgOverlap || gates.obOverlap) &&
     gates.liquiditySweep &&
     gates.volumeStrong &&
-    gates.rrOk &&
     gates.usdAligned;
-  const strictFallback = mode === "strict" && !strictPassed;
+  const failedStrictGates = [
+    ["aligned directional bias", gates.biasAligned],
+    ["M15 trend alignment", gates.m15Aligned],
+    ["confirmed mid-zone/POC entry", gates.midEntry],
+    ["M1/M5 candle confirmation", gates.confirmation],
+    ["strong candle confirmation", gates.strongConfirmation],
+    ["London/New York session", gates.sessionGood],
+    ["order-block/FVG confluence", gates.fvgOverlap || gates.obOverlap],
+    ["recent liquidity sweep", gates.liquiditySweep],
+    ["supporting volume", gates.volumeStrong],
+    ["USD alignment", gates.usdAligned],
+  ]
+    .filter(([, passed]) => !passed)
+    .map(([name]) => name);
   const weightedEvidence = [
     [gates.macroAligned, 14],
     [gates.m15Aligned, 8],
@@ -856,7 +942,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     [gates.trendlineAligned, 3],
     [gates.srClear, 4],
     [gates.sessionGood, 2],
-    [gates.rrOk, 4],
     [gates.usdAligned, 2],
   ] as const;
   const maximumScore = weightedEvidence.reduce(
@@ -871,18 +956,25 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
       maximumScore) *
       100,
   );
-  const score = strictFallback ? Math.min(rawScore, 49) : rawScore;
+  const score = rawScore;
+
+  if (mode === "strict" && !strictPassed) {
+    return {
+      setup: null,
+      reason: `Strict sniper filters not met (${failedStrictGates.join(", ")}); no setup was generated. Confluence score: ${score}/100.`,
+      notes: [
+        "Use scoring mode only if you want to review lower-confluence candidates.",
+      ],
+    };
+  }
 
   const highProfile =
     score >= 75 &&
     gates.biasAligned &&
     gates.m15Aligned &&
     gates.zoneFound &&
-    gates.rrOk &&
     (gates.liquiditySweep || gates.structureEventAligned);
-  const confidence: "HIGH" | "MEDIUM" | "LOW" = strictFallback
-    ? "LOW"
-    : highProfile
+  const confidence: "HIGH" | "MEDIUM" | "LOW" = highProfile
       ? "HIGH"
       : score >= 45
         ? "MEDIUM"
@@ -917,10 +1009,6 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
     mtf?.m15Structure?.lastEvent,
     mtf?.h1Structure?.lastEvent,
   ].find((event) => event?.direction === expectedStructureDirection);
-  const strictFallbackNote = strictFallback
-    ? "Strict filters were not met; returning a LOW-confidence fallback candidate as requested."
-    : null;
-
   return {
     setup: {
       pair,
@@ -952,13 +1040,13 @@ export function buildInstitutionalSignal(input: InstitutionalSignalInput): Insti
         `Entry: ${roundTo(pair, entry)} (limit · ${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Confluence: HTF ${macroAligned ? "yes" : "no"} · M15 ${m15Aligned ? "yes" : "no"} · sweep ${recentSweep ? "yes" : "no"} · FVG ${hasFvgOverlap ? "yes" : "no"} · OB ${hasObOverlap ? "yes" : "no"} · volume ${volumeStrong ? "yes" : "no"} · POC-in-zone ${pocAligned ? "yes" : "no"}`,
+        `Risk volatility source: ${atrSource} ATR${atrSource === "M5" ? "" : " fallback"}; stop placement still uses M15 structure where available.`,
         `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `Risk/reward targets: TP1 ${roundTo(pair, takeProfit1)} (${riskReward[0]}) · TP2 ${roundTo(pair, takeProfit2)} (${riskReward[1]}) · TP3 ${roundTo(pair, takeProfit3)} (${riskReward[2]})`,
         ...(fib.source === "range-fallback"
           ? ["Fibonacci levels use a precision-safe recent-range fallback because no sufficiently wide confirmed directional swing pair was available."]
           : []),
-        ...(strictFallbackNote ? [strictFallbackNote] : []),
       ],
       zone: chosenZone,
       fibonacci: {
