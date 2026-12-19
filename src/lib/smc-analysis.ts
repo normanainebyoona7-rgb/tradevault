@@ -132,42 +132,58 @@ export function detectLiquidity(candles: SMCCandle[]): SMCLiquidity[] {
   if (candles.length < 10) return [];
 
   const swings = detectSwings(candles, 3);
-  const avgPrice = candles.reduce((s, c) => s + c.close, 0) / candles.length;
-  const tolerance = avgPrice * 0.0015;
+  const sample = candles.slice(-60);
+  const avgPrice = sample.reduce((sum, candle) => sum + candle.close, 0) / sample.length;
+  const avgRange =
+    sample.reduce((sum, candle) => sum + (candle.high - candle.low), 0) /
+    sample.length;
+  const tolerance = Math.max(avgRange * 0.15, avgPrice * 0.00005);
 
   const liquidity: SMCLiquidity[] = [];
 
-  for (let i = 0; i < swings.swingHighs.length; i++) {
-    const h1 = swings.swingHighs[i];
-    let touches = 1;
-    let highest = h1.price;
+  const collectPools = (
+    points: { price: number; index: number }[],
+    type: SMCLiquidity["type"],
+  ) => {
+    const consumed = new Set<number>();
 
-    for (let j = i + 1; j < swings.swingHighs.length; j++) {
-      if (Math.abs(swings.swingHighs[j].price - h1.price) <= tolerance) {
-        touches++;
-        highest = Math.max(highest, swings.swingHighs[j].price);
+    for (let i = 0; i < points.length; i++) {
+      if (consumed.has(i)) continue;
+      const anchor = points[i];
+      const cluster: { price: number; index: number }[] = [anchor];
+      consumed.add(i);
+
+      for (let j = i + 1; j < points.length; j++) {
+        if (Math.abs(points[j].price - anchor.price) <= tolerance) {
+          cluster.push(points[j]);
+          consumed.add(j);
+        }
+      }
+
+      const level =
+        type === "buy_side"
+          ? Math.max(...cluster.map((point) => point.price))
+          : Math.min(...cluster.map((point) => point.price));
+      const lastTouch = Math.max(...cluster.map((point) => point.index));
+      const swept = candles.slice(lastTouch + 1).some((candle) =>
+        type === "buy_side"
+          ? candle.high > level + tolerance
+          : candle.low < level - tolerance,
+      );
+
+      if (!swept) {
+        liquidity.push({
+          type,
+          price: level,
+          touches: cluster.length,
+          index: lastTouch,
+        });
       }
     }
+  };
 
-    const swept = candles.slice(h1.index + 1).some(c => c.high > highest + tolerance);
-    if (!swept) liquidity.push({ type: "buy_side", price: highest, touches, index: h1.index });
-  }
-
-  for (let i = 0; i < swings.swingLows.length; i++) {
-    const l1 = swings.swingLows[i];
-    let touches = 1;
-    let lowest = l1.price;
-
-    for (let j = i + 1; j < swings.swingLows.length; j++) {
-      if (Math.abs(swings.swingLows[j].price - l1.price) <= tolerance) {
-        touches++;
-        lowest = Math.min(lowest, swings.swingLows[j].price);
-      }
-    }
-
-    const swept = candles.slice(l1.index + 1).some(c => c.low < lowest - tolerance);
-    if (!swept) liquidity.push({ type: "sell_side", price: lowest, touches, index: l1.index });
-  }
+  collectPools(swings.swingHighs, "buy_side");
+  collectPools(swings.swingLows, "sell_side");
 
   return liquidity;
 }

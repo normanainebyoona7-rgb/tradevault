@@ -754,7 +754,7 @@ export function LiveChart({
       const targetLevels = [
         {
           price: setup.takeProfit1Price,
-          label: "TP1",
+          label: "TP",
           color: "#0d9488",
         },
         {
@@ -1736,24 +1736,28 @@ export function LiveChart({
         { label: "ENTRY", value: signal.entryPrice, color: theme.text },
         { label: "STOP LOSS", value: signal.stopLossPrice, color: directionColor },
         {
-          label: "TP1",
+          label: "TP",
           value: signal.takeProfit1Price,
           ratio: signal.riskReward?.[0],
           color: "#0d9488",
         },
-        {
+      ];
+      if (typeof signal.takeProfit2Price === "number" && signal.takeProfit2Price > 0) {
+        levels.push({
           label: "TP2",
           value: signal.takeProfit2Price,
           ratio: signal.riskReward?.[1],
           color: "#0d9488",
-        },
-        {
+        });
+      }
+      if (typeof signal.takeProfit3Price === "number" && signal.takeProfit3Price > 0) {
+        levels.push({
           label: "TP3",
           value: signal.takeProfit3Price,
           ratio: signal.riskReward?.[2],
           color: "#0284c7",
-        },
-      ];
+        });
+      }
       const columnWidth = canvas.width / levels.length;
 
       for (const [index, level] of levels.entries()) {
@@ -2223,17 +2227,17 @@ export function LiveChart({
                   value: signal.stopLossPrice,
                   tone: "text-rose-600 dark:text-rose-400",
                 },
-                ...(signal.takeProfit1Price != null
+                ...(signal.takeProfit1Price != null && signal.takeProfit1Price > 0
                   ? [
                       {
-                        label: "TP1",
+                        label: "TP",
                         value: signal.takeProfit1Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
                         riskReward: signal.riskReward?.[0],
                       },
                     ]
                   : []),
-                ...(signal.takeProfit2Price != null
+                ...(signal.takeProfit2Price != null && signal.takeProfit2Price > 0
                   ? [
                       {
                         label: "TP2",
@@ -2243,7 +2247,7 @@ export function LiveChart({
                       },
                     ]
                   : []),
-                ...(signal.takeProfit3Price != null
+                ...(signal.takeProfit3Price != null && signal.takeProfit3Price > 0
                   ? [
                       {
                         label: "TP3",

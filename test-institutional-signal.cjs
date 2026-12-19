@@ -37,9 +37,12 @@ const {
   buildInstitutionalSignal,
   buildRiskRewardTargets,
   buildTrendFibonacci,
+  MIN_LIQUIDITY_TARGET_R,
+  selectLiquidityTarget,
   validatePendingLimitSetup,
 } = require("./src/lib/signal.ts");
-const { computeVolumeProfile } = require("./src/lib/overlays.ts");
+const { computeOverlays, computeVolumeProfile } = require("./src/lib/overlays.ts");
+const { detectLiquidity } = require("./src/lib/smc-analysis.ts");
 
 function makeCandles() {
   return Array.from({ length: 60 }, (_, index) => {
@@ -180,6 +183,80 @@ assert.ok(
   "rounded gold Fibonacci targets must remain distinct and ordered",
 );
 
+assert.equal(MIN_LIQUIDITY_TARGET_R, 1.5);
+assert.deepEqual(
+  selectLiquidityTarget("long", 100, 99, [
+    { price: 101, source: "too close" },
+    { price: 101.5, source: "nearest valid" },
+    { price: 103, source: "farther valid" },
+  ]),
+  { price: 101.5, source: "nearest valid" },
+);
+assert.deepEqual(
+  selectLiquidityTarget("short", 100, 101, [
+    { price: 99, source: "too close" },
+    { price: 98.5, source: "nearest valid" },
+    { price: 97, source: "farther valid" },
+  ]),
+  { price: 98.5, source: "nearest valid" },
+);
+assert.equal(
+  selectLiquidityTarget("long", 100, 99, [
+    { price: 101.49, source: "below minimum reward" },
+  ]),
+  null,
+);
+
+const equalHighCandles = Array.from({ length: 15 }, () => ({
+  open: 101,
+  high: 102,
+  low: 100,
+  close: 101,
+  is_green: true,
+}));
+equalHighCandles[3].high = 105;
+equalHighCandles[10].high = 105.05;
+const equalHighLiquidity = detectLiquidity(equalHighCandles).find(
+  (level) => level.type === "buy_side",
+);
+assert.ok(equalHighLiquidity);
+assert.equal(equalHighLiquidity.touches, 2);
+assert.equal(equalHighLiquidity.index, 10);
+assert.ok(Math.abs(equalHighLiquidity.price - 105.05) < 0.0001);
+equalHighCandles[12].high = 106;
+assert.equal(
+  detectLiquidity(equalHighCandles).some((level) => level.type === "buy_side"),
+  false,
+  "an already-swept equal-high pool must not remain a target",
+);
+
+const zoneTimestampCandles = Array.from({ length: 30 }, (_, index) => {
+  const isPostImpulse = index > 11;
+  const price = isPostImpulse ? 100.2 : 100;
+  return {
+    time: 1_700_200_000 + index * 300,
+    open: isPostImpulse ? 100.2 : 100,
+    high: isPostImpulse ? 100.21 : 100.01,
+    low: isPostImpulse ? 100.19 : 99.99,
+    close: isPostImpulse ? 100.2 : 100.001,
+    volume: 100,
+    is_green: true,
+  };
+});
+zoneTimestampCandles[11] = {
+  ...zoneTimestampCandles[11],
+  open: 100.001,
+  high: 100.21,
+  low: 100,
+  close: 100.2,
+  is_green: true,
+};
+const timestampedZones = computeOverlays("EUR/USD", zoneTimestampCandles).sdZones;
+assert.ok(
+  timestampedZones.some((zone) => zone.formedAt === zoneTimestampCandles[10].time),
+  "supply/demand zone formation must retain candle time for post-sweep sequencing",
+);
+
 const profileCandles = [
   ...Array.from({ length: 8 }, () => ({
     open: 1.1,
@@ -256,36 +333,128 @@ const signalInput = {
 };
 const result = buildInstitutionalSignal(signalInput);
 
-assert.ok(result.setup, "scoring mode should return a reviewable candidate");
-assert.equal(
-  result.setup.direction,
-  "long",
-  "higher-timeframe structure should lead conflicting USD and M15 inputs",
-);
-assert.equal(result.setup.confidence, "LOW");
-assert.ok(result.setup.score <= 49);
-assert.ok(
-  result.setup.notes.some((note) =>
-    note.includes("Risk volatility source: M5 ATR"),
-  ),
-);
-assert.ok(result.setup.stopLoss < result.setup.entry, "long stops must remain below entry");
-assert.ok(
-  result.setup.takeProfit1 > result.setup.entry &&
-    result.setup.takeProfit1 < result.setup.takeProfit2 &&
-    result.setup.takeProfit2 < result.setup.takeProfit3,
-  "long risk/reward targets must increase in price toward TP3",
-);
-assert.deepEqual(result.setup.riskReward, ["1:1.5", "1:3.0", "1:6.0"]);
-assert.equal(result.setup.rewardPips.length, 3);
+assert.equal(result.setup, null);
+assert.match(result.reason, /No recent reclaimed sell-side liquidity sweep/);
 
 const strictResult = buildInstitutionalSignal({
   ...signalInput,
   sniperMode: "strict",
 });
 assert.equal(strictResult.setup, null);
-assert.match(strictResult.reason, /Strict sniper filters not met/);
-assert.match(strictResult.reason, /recent liquidity sweep/);
+assert.match(strictResult.reason, /No recent reclaimed sell-side liquidity sweep/);
+
+const singleTargetCandles = makeCandles().map((candle) => ({ ...candle }));
+singleTargetCandles[58] = {
+  ...singleTargetCandles[58],
+  open: 1.1009,
+  high: 1.10105,
+  low: 1.10075,
+  close: 1.1008,
+  is_green: false,
+};
+singleTargetCandles[59] = {
+  ...singleTargetCandles[59],
+  open: 1.1007,
+  high: 1.1013,
+  low: 1.1006,
+  close: 1.1012,
+  is_green: true,
+};
+const sweepIndex = 50;
+const postSweepShift = {
+  type: "CHoCH",
+  direction: "bullish",
+  level: 1.1009,
+  index: 55,
+  time: singleTargetCandles[55].time,
+};
+const singleTargetInput = {
+  ...signalInput,
+  candles: singleTargetCandles,
+  currentPrice: 1.1012,
+  overlays: {
+    ...signalInput.overlays,
+    structure: {
+      ...neutralStructure,
+      trend: "bullish",
+      lastEvent: postSweepShift,
+      events: [postSweepShift],
+    },
+    liquiditySweeps: [
+      {
+        side: "sell_side",
+        level: 1.1007,
+        index: sweepIndex,
+        time: singleTargetCandles[sweepIndex].time,
+        reclaimed: true,
+      },
+    ],
+    volumeProfile: {
+      bins: [],
+      poc: 1.101,
+      vah: 1.1012,
+      val: 1.1008,
+      totalVolume: 100,
+      valueAreaPercent: 70,
+      source: "ohlcv-estimate",
+      timeframe: "1m",
+    },
+    fvgs: [
+      {
+        type: "bullish",
+        top: 1.10105,
+        bottom: 1.10095,
+        index: 56,
+      },
+    ],
+  },
+  mtf: {
+    ...signalInput.mtf,
+    d1Structure: { trend: "bullish" },
+    h4Structure: { trend: "bullish" },
+    h1Structure: { trend: "bullish" },
+    m15Structure: { trend: "bullish" },
+    m15Zones: [
+      {
+        type: "demand",
+        top: 1.1011,
+        bottom: 1.1009,
+        index: 56,
+        formedAt: singleTargetCandles[56].time,
+        swingHigh: 1.1011,
+        swingLow: 1.1009,
+        distanceToPrice: 0.0001,
+        atZone: false,
+      },
+    ],
+    h1LiquidityZones: [
+      { type: "buy_side", price: 1.1017, touches: 2, index: 20 },
+    ],
+    usdStrength: { score: -10, bias: "usd-weak", details: [] },
+  },
+  m15Candles: singleTargetCandles,
+  h1Candles: singleTargetCandles,
+};
+const singleTargetResult = buildInstitutionalSignal(singleTargetInput);
+assert.ok(singleTargetResult.setup, singleTargetResult.reason);
+assert.equal(singleTargetResult.setup.direction, "long");
+assert.ok(
+  singleTargetResult.setup.stopLoss < singleTargetCandles[sweepIndex].low,
+  "stop loss must sit beyond the sell-side sweep extreme",
+);
+assert.ok(singleTargetResult.setup.takeProfit1 > singleTargetInput.currentPrice);
+assert.equal(singleTargetResult.setup.takeProfit2, 0);
+assert.equal(singleTargetResult.setup.takeProfit3, 0);
+assert.equal(singleTargetResult.setup.riskReward[1], "");
+assert.equal(singleTargetResult.setup.riskReward[2], "");
+assert.ok(
+  Number(singleTargetResult.setup.riskReward[0].slice(2)) >=
+    MIN_LIQUIDITY_TARGET_R,
+  "the one liquidity target must meet the minimum reward-to-risk",
+);
+assert.ok(
+  singleTargetResult.setup.institutional.tpSources[0].includes("liquidity"),
+);
 
 const flatCandles = candles.map((candle) => ({
   ...candle,
@@ -300,14 +469,10 @@ const higherTimeframeAtrResult = buildInstitutionalSignal({
   currentPrice: 1.1,
   m15Candles: candles,
 });
-assert.ok(
-  higherTimeframeAtrResult.setup,
-  "M15 ATR should provide a risk fallback when M5 candles are flat",
-);
-assert.ok(
-  higherTimeframeAtrResult.setup.notes.some((note) =>
-    note.includes("Risk volatility source: M15 ATR fallback"),
-  ),
+assert.equal(higherTimeframeAtrResult.setup, null);
+assert.match(
+  higherTimeframeAtrResult.reason,
+  /No recent reclaimed sell-side liquidity sweep/,
 );
 
 const noAtrResult = buildInstitutionalSignal({
