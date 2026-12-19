@@ -198,19 +198,23 @@ function isRecentLiquidity(
   return !candles || level.index >= candles.length - recentBars;
 }
 
-export interface SwingAtrStopSelection {
+export interface M15LiquidityStopSelection {
   stopLoss: number;
-  basis: "swing" | "zone-edge" | "min-atr-floor";
+  referencePrice: number;
+  liquiditySide: SMCLiquidity["type"];
+  basis: "liquidity-pool" | "swing-liquidity";
+  minimumDistanceApplied: boolean;
 }
 
-export function selectRecentSwingAtrStop(
+export function selectM15LiquidityAtrStop(
   direction: SignalDirection,
   entry: number,
   zoneBoundary: number,
   candles: Candle[],
   atr: number,
   pair: string,
-): SwingAtrStopSelection | null {
+  liquidityZones: SMCLiquidity[] = [],
+): M15LiquidityStopSelection | null {
   if (
     !Number.isFinite(entry) ||
     entry <= 0 ||
@@ -222,20 +226,52 @@ export function selectRecentSwingAtrStop(
     return null;
   }
 
+  const liquiditySide =
+    direction === "long" ? "sell_side" : "buy_side";
+  const isBeyondZone =
+    direction === "long"
+      ? (price: number) => price < zoneBoundary
+      : (price: number) => price > zoneBoundary;
+  const liquidityPool = liquidityZones
+    .filter(
+      (level) =>
+        level.type === liquiditySide &&
+        Number.isFinite(level.price) &&
+        level.price > 0 &&
+        level.index >= 0 &&
+        level.index < candles.length &&
+        isRecentLiquidity(level, candles, 96) &&
+        isBeyondZone(level.price),
+    )
+    .sort((a, b) =>
+      direction === "long" ? b.price - a.price : a.price - b.price,
+    )[0];
+
   const swingKind = direction === "long" ? "low" : "high";
-  const recentSwing = detectSwingPoints(candles, STOP_LOSS_SWING_LOOKBACK)
+  const swingLiquidity = detectSwingPoints(
+    candles,
+    STOP_LOSS_SWING_LOOKBACK,
+  )
     .filter(
       (swing) =>
         swing.kind === swingKind &&
-        (direction === "long"
-          ? swing.price < zoneBoundary
-          : swing.price > zoneBoundary),
+        swing.index >= candles.length - 96 &&
+        isBeyondZone(swing.price),
     )
+    .filter((swing) => {
+      const tolerance = Math.max(atr * 0.1, pipSize(pair) * 2);
+      return !candles.slice(swing.index + 1).some((candle) =>
+        direction === "long"
+          ? candle.low < swing.price - tolerance
+          : candle.high > swing.price + tolerance,
+      );
+    })
     .sort((a, b) => b.index - a.index)[0];
-  const basis: SwingAtrStopSelection["basis"] = recentSwing
-    ? "swing"
-    : "zone-edge";
-  const referencePrice = recentSwing?.price ?? zoneBoundary;
+  const referencePrice = liquidityPool?.price ?? swingLiquidity?.price;
+  if (referencePrice == null) return null;
+  const basis: M15LiquidityStopSelection["basis"] = liquidityPool
+    ? "liquidity-pool"
+    : "swing-liquidity";
   const buffer = Math.max(
     atr * STOP_LOSS_ATR_BUFFER_MULTIPLE,
     pipSize(pair) * 2,
@@ -248,13 +284,13 @@ export function selectRecentSwingAtrStop(
     atr * STOP_LOSS_MIN_ATR_MULTIPLE,
     pipSize(pair) * 2,
   );
-  let selectedBasis: SwingAtrStopSelection["basis"] = basis;
+  let minimumDistanceApplied = false;
   if (Math.abs(entry - stopLoss) < minimumDistance) {
     stopLoss =
       direction === "long"
         ? entry - minimumDistance
         : entry + minimumDistance;
-    selectedBasis = "min-atr-floor";
+    minimumDistanceApplied = true;
   }
   stopLoss = roundTo(pair, stopLoss);
   if (
@@ -266,7 +302,25 @@ export function selectRecentSwingAtrStop(
 
   return {
     stopLoss,
-    basis: selectedBasis,
+    referencePrice,
+    liquiditySide,
+    basis,
+    minimumDistanceApplied,
+  };
+}
+
+function describeM15LiquidityStop(
+  selection: M15LiquidityStopSelection,
+  pair: string,
+): { source: string; basis: string } {
+  const side = selection.liquiditySide.replace("_", "-");
+  const reference =
+    selection.basis === "liquidity-pool"
+      ? `${side} liquidity pool`
+      : `${side} swing-liquidity fallback`;
+  return {
+    source: `m15-${side}-${selection.basis}-atr-buffer`,
+    basis: `M15 ${reference} at ${roundTo(pair, selection.referencePrice)} + max(${STOP_LOSS_ATR_BUFFER_MULTIPLE} M15 ATR(14), 2 pips) buffer; ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance and 2-pip floor${selection.minimumDistanceApplied ? " applied" : ""}`,
   };
 }
 
@@ -907,12 +961,10 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
   if (!stopCandles || stopCandles.length < 20) {
     return {
       setup: null,
-      reason: "Need at least 20 closed M15 candles for the swing-based stop.",
+      reason: "Need at least 20 closed M15 candles for the liquidity-based stop.",
       notes: [],
     };
   }
-  const stopTimeframe = "M15";
-  const stopAtrTimeframe = "M15";
   const stopAtr = calcATR(stopCandles, STOP_LOSS_ATR_PERIOD);
   if (!Number.isFinite(stopAtr) || stopAtr <= 0) {
     return {
@@ -923,23 +975,29 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
   }
   const zoneBoundary =
     direction === "long" ? chosenZone.bottom : chosenZone.top;
-  const stopSelection = selectRecentSwingAtrStop(
+  const stopLiquidityZones =
+    mtf?.m15LiquidityZones?.length
+      ? mtf.m15LiquidityZones
+      : input.m15Overlays?.liquidityZones ?? [];
+  const stopSelection = selectM15LiquidityAtrStop(
     direction,
     entry,
     zoneBoundary,
     stopCandles,
     stopAtr,
     pair,
+    stopLiquidityZones,
   );
   if (!stopSelection) {
     return {
       setup: null,
-      reason: "Could not derive a valid swing-based stop beyond the POI.",
+      reason: "Could not derive a valid M15 liquidity-based stop beyond the POI.",
       notes: [],
     };
   }
   const stopLoss = stopSelection.stopLoss;
-  const slBasis = `${stopSelection.basis} + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer`;
+  const stopDescription = describeM15LiquidityStop(stopSelection, pair);
+  const slBasis = stopDescription.basis;
 
   const fibSourceCandles =
     zoneSource === "1H" && input.h1Candles && input.h1Candles.length >= 20
@@ -1341,12 +1399,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         ? "MEDIUM"
         : "LOW";
 
-  const slNote =
-    stopSelection.basis === "swing"
-      ? `nearest ${stopTimeframe} swing beyond POI + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer`
-      : stopSelection.basis === "zone-edge"
-        ? `POI boundary + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer`
-        : `${STOP_LOSS_MIN_ATR_MULTIPLE} ${stopAtrTimeframe} ATR minimum-distance floor`;
+  const slNote = stopDescription.basis;
 
   const entryNote =
     entryLevel === "poc"
@@ -1399,7 +1452,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         `Entry: ${roundTo(pair, entry)} (limit Â· ${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Confluence: HTF ${macroAligned ? "yes" : "no"} Â· M15 ${m15Aligned ? "yes" : "no"} Â· sweep ${recentSweep ? "yes" : "no"} Â· FVG ${hasFvgOverlap ? "yes" : "no"} Â· OB ${hasObOverlap ? "yes" : "no"} Â· volume ${volumeStrong ? "yes" : "no"} Â· POC-in-zone ${pocAligned ? "yes" : "no"}`,
-        `Professional stop model: confirmed ${stopTimeframe} swing beyond the POI plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR(14) buffer; ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance and a 2-pip floor. Swing lookback: ${STOP_LOSS_SWING_LOOKBACK} candles. The stop is never pulled inside invalidation.`,
+        `Professional stop model: ${stopDescription.basis} beyond the POI. The swing-liquidity fallback uses ${STOP_LOSS_SWING_LOOKBACK}-candle pivots; the stop is never pulled inside invalidation.`,
         `Session: ${session}${sessionGood ? " âœ“" : " âœ—"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 (single exit): ${roundTo(pair, takeProfit1)} (${riskReward[0]}) at ${liquidityTarget.source}; minimum reward-to-risk is 1:${MIN_LIQUIDITY_TARGET_R.toFixed(1)}.`,
@@ -1426,7 +1479,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         analysisTimeframe: "1H",
         setupTimeframe: zoneSource,
         entryTimeframe: "5m",
-        slSource: `${stopTimeframe.toLowerCase()}-${stopSelection.basis}-atr-buffer`,
+        slSource: stopDescription.source,
         slBasis,
         entryLevel,
         tpSources: [liquidityTarget.source],
@@ -1629,12 +1682,10 @@ function buildProvisionalDirectionalSignal(
   if (!stopCandles || stopCandles.length < 20) {
     return {
       setup: null,
-      reason: "Need at least 20 closed M15 candles for the swing-based stop.",
+      reason: "Need at least 20 closed M15 candles for the liquidity-based stop.",
       notes: [],
     };
   }
-  const stopTimeframe = "M15";
-  const stopAtrTimeframe = "M15";
   const stopAtr = calcATR(stopCandles, STOP_LOSS_ATR_PERIOD);
   if (!Number.isFinite(stopAtr) || stopAtr <= 0) {
     return {
@@ -1647,22 +1698,28 @@ function buildProvisionalDirectionalSignal(
     direction === "long"
       ? entryZone?.zone.bottom ?? entry
       : entryZone?.zone.top ?? entry;
-  const stopSelection = selectRecentSwingAtrStop(
+  const stopLiquidityZones =
+    mtf?.m15LiquidityZones?.length
+      ? mtf.m15LiquidityZones
+      : input.m15Overlays?.liquidityZones ?? [];
+  const stopSelection = selectM15LiquidityAtrStop(
     direction,
     entry,
     zoneBoundary,
     stopCandles,
     stopAtr,
     pair,
+    stopLiquidityZones,
   );
   if (!stopSelection) {
     return {
       setup: null,
-      reason: "Could not derive a valid swing-based stop beyond the entry zone.",
+      reason: "Could not derive a valid M15 liquidity-based stop beyond the entry zone.",
       notes: [],
     };
   }
   const stopLoss = stopSelection.stopLoss;
+  const stopDescription = describeM15LiquidityStop(stopSelection, pair);
   const risk = Math.abs(entry - stopLoss);
 
   if (
@@ -1838,9 +1895,9 @@ function buildProvisionalDirectionalSignal(
         ...(cryptoNote ? [cryptoNote] : []),
         ...apaFrameworkNotes(pair, apaFramework),
         `Entry: ${entry} limit order using ${entryModel}; the order may not fill.`,
-        `Stop loss: ${stopLoss}, ${stopSelection.basis === "swing" ? `nearest ${stopTimeframe} swing beyond the zone + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer` : stopSelection.basis === "zone-edge" ? `zone edge + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer` : `${STOP_LOSS_MIN_ATR_MULTIPLE} ${stopAtrTimeframe} ATR minimum-distance floor`}; minimum distance is two pair-specific pips.`,
+        `Stop loss: ${stopLoss}, ${stopDescription.basis} beyond the zone.`,
         `Single TP: ${takeProfit1} (${riskReward}) using ${targetSource}. The 1.5R fallback is a reference level, not a forecast.`,
-        `Professional stop model: confirmed ${stopTimeframe} swing beyond the zone plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR(14) buffer; ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance and a 2-pip floor. Swing lookback: ${STOP_LOSS_SWING_LOOKBACK} candles. The stop is never pulled inside invalidation.`,
+        `Professional stop model: ${stopDescription.basis} beyond the zone. The swing-liquidity fallback uses ${STOP_LOSS_SWING_LOOKBACK}-candle pivots; the stop is never pulled inside invalidation.`,
         "Target selection uses the nearest unmitigated opposing swing or liquidity pool across D1, H4, H1, M15, and M5 that meets the minimum reward-to-risk.",
         `Confluence score ${confidenceScore}/100 is heuristic, not a probability or profitability estimate.`,
         "Analysis only: no order is placed. Liquidity and volume-profile levels are OHLCV estimates, not actual order-book or institutional order data.",
@@ -1851,7 +1908,8 @@ function buildProvisionalDirectionalSignal(
         analysisTimeframe: "1H",
         setupTimeframe: "provisional",
         entryTimeframe: "5m",
-        slSource: `${stopTimeframe.toLowerCase()}-${stopSelection.basis}-atr-buffer`,
+        slSource: stopDescription.source,
+        slBasis: stopDescription.basis,
         tpSources: [targetSource],
         targetRewardRisk: riskReward,
         targetMinimumR: MIN_LIQUIDITY_TARGET_R,

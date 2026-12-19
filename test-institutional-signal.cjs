@@ -38,7 +38,7 @@ const {
   buildRiskRewardTargets,
   buildTrendFibonacci,
   MIN_LIQUIDITY_TARGET_R,
-  selectRecentSwingAtrStop,
+  selectM15LiquidityAtrStop,
   selectLiquidityTarget,
   validatePendingLimitSetup,
 } = require("./src/lib/signal.ts");
@@ -416,7 +416,7 @@ assert.ok(
 );
 assert.match(result.setup.institutional.slSource, /m15-.*atr-buffer/);
 assert.ok(
-  result.setup.notes.some((note) => /Swing lookback: 5 candles/.test(note)),
+  result.setup.notes.some((note) => /fallback uses 5-candle pivots/.test(note)),
 );
 assert.ok(
   Number(result.setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R,
@@ -502,7 +502,45 @@ for (const { pair, pairCandles, result: pairResult } of allPairSignals) {
   );
 }
 
-const recentLongSwingStop = selectRecentSwingAtrStop(
+const recentLongLiquidityStop = selectM15LiquidityAtrStop(
+  "long",
+  1.11,
+  1.105,
+  candles,
+  calculateAtr(candles),
+  "EUR/USD",
+  [
+    {
+      type: "sell_side",
+      price: 1.1048,
+      touches: 2,
+      index: candles.length - 2,
+    },
+  ],
+);
+assert.equal(recentLongLiquidityStop?.basis, "liquidity-pool");
+assert.equal(recentLongLiquidityStop?.liquiditySide, "sell_side");
+assert.ok(recentLongLiquidityStop?.stopLoss < 1.1048);
+const recentShortLiquidityStop = selectM15LiquidityAtrStop(
+  "short",
+  1.09,
+  1.095,
+  candles,
+  calculateAtr(candles),
+  "EUR/USD",
+  [
+    {
+      type: "buy_side",
+      price: 1.0952,
+      touches: 2,
+      index: candles.length - 2,
+    },
+  ],
+);
+assert.equal(recentShortLiquidityStop?.basis, "liquidity-pool");
+assert.equal(recentShortLiquidityStop?.liquiditySide, "buy_side");
+assert.ok(recentShortLiquidityStop?.stopLoss > 1.0952);
+const swingLiquidityFallbackStop = selectM15LiquidityAtrStop(
   "long",
   1.11,
   1.105,
@@ -510,44 +548,40 @@ const recentLongSwingStop = selectRecentSwingAtrStop(
   calculateAtr(candles),
   "EUR/USD",
 );
-assert.equal(recentLongSwingStop?.basis, "swing");
-assert.ok(recentLongSwingStop?.stopLoss < 1.105);
-const recentShortSwingStop = selectRecentSwingAtrStop(
-  "short",
-  1.09,
-  1.095,
-  candles,
-  calculateAtr(candles),
-  "EUR/USD",
+assert.equal(swingLiquidityFallbackStop?.basis, "swing-liquidity");
+assert.ok(
+  swingLiquidityFallbackStop?.stopLoss <
+    swingLiquidityFallbackStop?.referencePrice,
 );
-assert.equal(recentShortSwingStop?.basis, "swing");
-assert.ok(recentShortSwingStop?.stopLoss > 1.095);
-const zoneEdgeStop = selectRecentSwingAtrStop(
+const minimumDistanceLiquidityStop = selectM15LiquidityAtrStop(
   "long",
   1.101,
   1.1009,
-  candles.map((candle) => ({
-    ...candle,
-    open: 1.1,
-    high: 1.1001,
-    low: 1.0999,
-    close: 1.1,
-  })),
+  candles,
   0.001,
   "EUR/USD",
+  [
+    {
+      type: "sell_side",
+      price: 1.1008,
+      touches: 2,
+      index: candles.length - 2,
+    },
+  ],
 );
-assert.equal(zoneEdgeStop?.basis, "min-atr-floor");
-assert.ok(zoneEdgeStop?.stopLoss < 1.1009);
+assert.equal(minimumDistanceLiquidityStop?.minimumDistanceApplied, true);
+assert.ok(minimumDistanceLiquidityStop?.stopLoss < 1.1008);
 
+const provisionalStopLiquidityPoolPrice =
+  result.setup.entry - calculateAtr(candles);
 const liquidityBackedProvisionalResult = buildInstitutionalSignal({
   ...signalInput,
   mtf: {
     ...signalInput.mtf,
-    h1LiquidityZones: [
-      ...signalInput.mtf.h1LiquidityZones,
+    m15LiquidityZones: [
       {
         type: "sell_side",
-        price: 99,
+        price: provisionalStopLiquidityPoolPrice,
         touches: 2,
         index: candles.length - 2,
       },
@@ -555,18 +589,18 @@ const liquidityBackedProvisionalResult = buildInstitutionalSignal({
   },
 });
 assert.ok(liquidityBackedProvisionalResult.setup);
-assert.equal(
-  liquidityBackedProvisionalResult.setup.stopLoss,
-  result.setup.stopLoss,
-  "liquidity pools should not move an ATR-based stop",
+assert.ok(
+  liquidityBackedProvisionalResult.setup.stopLoss <
+    provisionalStopLiquidityPoolPrice,
+  "the long stop must be below its M15 sell-side liquidity pool",
 );
-assert.match(
+assert.equal(
   liquidityBackedProvisionalResult.setup.institutional.slSource,
-  /m15-.*atr-buffer/,
+  "m15-sell-side-liquidity-pool-atr-buffer",
 );
 assert.ok(
   liquidityBackedProvisionalResult.setup.notes.some((note) =>
-    /0\.25 M15 ATR\(14\) buffer/.test(note),
+    /0\.25 M15 ATR\(14\)/.test(note),
   ),
 );
 assert.ok(
@@ -612,6 +646,7 @@ const btcResult = buildInstitutionalSignal({
   ...signalInput,
   pair: "BTC/USD",
   candles: btcCandles,
+  m15Candles: btcCandles,
   currentPrice: btcCandles[btcCandles.length - 1].close,
   d1Candles: btcCandles,
   h4Candles: btcCandles,
@@ -723,6 +758,16 @@ const coMovementSignal = buildInstitutionalSignal({
   h1Candles: btcCandles,
   mtf: {
     ...signalInput.mtf,
+    m15LiquidityZones: [
+      {
+        type: "buy_side",
+        price:
+          btcCandles[btcCandles.length - 1].close +
+          calculateAtr(btcCandles) * 0.5,
+        touches: 2,
+        index: btcCandles.length - 2,
+      },
+    ],
     cryptoCorrelation: fallingCryptoContext,
   },
 });
@@ -746,12 +791,23 @@ const ethCoMovementSignal = buildInstitutionalSignal({
   ...signalInput,
   pair: "ETH/USD",
   candles: ethSignalCandles,
+  m15Candles: ethSignalCandles,
   currentPrice: ethSignalCandles[ethSignalCandles.length - 1].close,
   d1Candles: ethSignalCandles,
   h4Candles: ethSignalCandles,
   h1Candles: ethSignalCandles,
   mtf: {
     ...signalInput.mtf,
+    m15LiquidityZones: [
+      {
+        type: "buy_side",
+        price:
+          ethSignalCandles[ethSignalCandles.length - 1].close +
+          calculateAtr(ethSignalCandles) * 0.5,
+        touches: 2,
+        index: ethSignalCandles.length - 2,
+      },
+    ],
     cryptoCorrelation: fallingEthCryptoContext,
   },
 });
@@ -872,23 +928,13 @@ assert.ok(
 );
 
 const singleTargetAtr = calculateAtr(singleTargetCandles);
-const singleTargetStopBuffer = Math.max(singleTargetAtr * 0.25, 0.0002);
 const singleTargetStopPoolPrice =
-  singleTargetResult.setup.stopLoss -
-  0.0003 +
-  singleTargetStopBuffer;
+  1.1009 - Math.max(singleTargetAtr * 0.25, 0.0002);
 const liquidityBackedConfirmedResult = buildInstitutionalSignal({
   ...singleTargetInput,
   mtf: {
     ...singleTargetInput.mtf,
-    h1LiquidityZones: [
-      ...singleTargetInput.mtf.h1LiquidityZones,
-      {
-        type: "buy_side",
-        price: 1.103,
-        touches: 2,
-        index: singleTargetCandles.length - 2,
-      },
+    m15LiquidityZones: [
       {
         type: "sell_side",
         price: singleTargetStopPoolPrice,
@@ -900,14 +946,13 @@ const liquidityBackedConfirmedResult = buildInstitutionalSignal({
 });
 assert.ok(liquidityBackedConfirmedResult.setup, liquidityBackedConfirmedResult.reason);
 assert.equal(liquidityBackedConfirmedResult.setup.setupStatus, "confirmed");
-assert.equal(
-  liquidityBackedConfirmedResult.setup.stopLoss,
-  singleTargetResult.setup.stopLoss,
-  "liquidity pools should not move an ATR-based stop",
+assert.ok(
+  liquidityBackedConfirmedResult.setup.stopLoss < singleTargetStopPoolPrice,
+  "the confirmed long stop must be below its M15 sell-side liquidity pool",
 );
-assert.match(
+assert.equal(
   liquidityBackedConfirmedResult.setup.institutional.slSource,
-  /m15-.*atr-buffer/,
+  "m15-sell-side-liquidity-pool-atr-buffer",
 );
 
 const multiTimeframeLiquidityResult = buildInstitutionalSignal({
@@ -947,6 +992,17 @@ const higherTimeframeAtrResult = buildInstitutionalSignal({
   candles: flatCandles,
   currentPrice: 1.1,
   m15Candles: candles,
+  mtf: {
+    ...signalInput.mtf,
+    m15LiquidityZones: [
+      {
+        type: "sell_side",
+        price: 1.0995,
+        touches: 2,
+        index: candles.length - 2,
+      },
+    ],
+  },
 });
 assert.equal(higherTimeframeAtrResult.setup?.setupStatus, "provisional");
 assert.ok(higherTimeframeAtrResult.setup?.stopLoss < 1.1);
