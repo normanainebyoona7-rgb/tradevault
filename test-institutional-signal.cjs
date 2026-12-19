@@ -61,6 +61,19 @@ function makeCandles() {
   });
 }
 
+function calculateAtr(candles, period = 14) {
+  const sample = candles.slice(-(period + 1));
+  let total = 0;
+  for (let index = 1; index < sample.length; index++) {
+    total += Math.max(
+      sample[index].high - sample[index].low,
+      Math.abs(sample[index].high - sample[index - 1].close),
+      Math.abs(sample[index].low - sample[index - 1].close),
+    );
+  }
+  return total / period;
+}
+
 function makeSwingCandles(closes) {
   return closes.map((close, index) => ({
     time: 1_700_100_000 + index * 300,
@@ -356,8 +369,10 @@ assert.ok(result.setup.institutional.apaFramework);
 assert.ok(result.setup.notes.some((note) => /Walk-forward sweep\/break\/retest replay/.test(note)));
 assert.ok(result.setup.notes.some((note) => /Invalidation X:/.test(note)));
 
+const provisionalAtr = calculateAtr(candles);
+const provisionalStopBuffer = Math.max(provisionalAtr * 0.25, 0.0002);
 const provisionalStopPoolPrice =
-  result.setup.stopLoss - 0.001 + 0.0002;
+  result.setup.stopLoss - 0.001 + provisionalStopBuffer;
 const liquidityBackedProvisionalResult = buildInstitutionalSignal({
   ...signalInput,
   mtf: {
@@ -392,6 +407,7 @@ const longLiquidityStop = selectLiquidityBackedStop(
   "long",
   100,
   99,
+  2,
   "EUR/USD",
   [
     { price: 98.4, source: "near sell-side pool" },
@@ -400,19 +416,21 @@ const longLiquidityStop = selectLiquidityBackedStop(
   ],
 );
 assert.equal(longLiquidityStop?.source, "near sell-side pool");
-assert.equal(longLiquidityStop?.stopLoss, 98.3998);
+assert.equal(longLiquidityStop?.stopLoss, 97.9);
 const distantLongLiquidityStop = selectLiquidityBackedStop(
   "long",
   100,
   99,
+  2,
   "EUR/USD",
   [{ price: 97, source: "distant sell-side pool" }],
 );
-assert.equal(distantLongLiquidityStop?.stopLoss, 96.9998);
+assert.equal(distantLongLiquidityStop?.stopLoss, 96.5);
 const shortLiquidityStop = selectLiquidityBackedStop(
   "short",
   100,
   101,
+  2,
   "EUR/USD",
   [
     { price: 101.6, source: "near buy-side pool" },
@@ -421,9 +439,9 @@ const shortLiquidityStop = selectLiquidityBackedStop(
   ],
 );
 assert.equal(shortLiquidityStop?.source, "near buy-side pool");
-assert.equal(shortLiquidityStop?.stopLoss, 101.6002);
+assert.equal(shortLiquidityStop?.stopLoss, 102.1);
 assert.equal(
-  selectLiquidityBackedStop("long", 100, 99, "EUR/USD", []),
+  selectLiquidityBackedStop("long", 100, 99, 2, "EUR/USD", []),
   null,
 );
 
@@ -578,10 +596,12 @@ assert.ok(
   singleTargetResult.setup.institutional.tpSources[0].includes("liquidity"),
 );
 
+const singleTargetAtr = calculateAtr(singleTargetCandles);
+const singleTargetStopBuffer = Math.max(singleTargetAtr * 0.25, 0.0002);
 const singleTargetStopPoolPrice =
   singleTargetResult.setup.stopLoss -
   0.0003 +
-  0.0002;
+  singleTargetStopBuffer;
 const liquidityBackedConfirmedResult = buildInstitutionalSignal({
   ...singleTargetInput,
   mtf: {

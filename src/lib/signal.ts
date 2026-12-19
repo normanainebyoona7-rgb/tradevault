@@ -118,6 +118,7 @@ export interface LiquidityStopSelection {
 }
 
 export const MIN_LIQUIDITY_TARGET_R = 1.5;
+const STOP_LOSS_ATR_BUFFER_MULTIPLE = 0.25;
 
 export function selectLiquidityTarget(
   direction: SignalDirection,
@@ -187,22 +188,29 @@ function isRecentLiquidity(
   return !candles || level.index >= candles.length - recentBars;
 }
 
+function stopLossBuffer(atr: number, pair: string): number {
+  return Math.max(atr * STOP_LOSS_ATR_BUFFER_MULTIPLE, pipSize(pair) * 2);
+}
+
 export function selectLiquidityBackedStop(
   direction: SignalDirection,
   entry: number,
   structuralStop: number,
+  atr: number,
   pair: string,
   candidates: LiquidityTargetCandidate[],
 ): LiquidityStopSelection | null {
   if (
     !Number.isFinite(entry) ||
     !Number.isFinite(structuralStop) ||
+    !Number.isFinite(atr) ||
+    atr <= 0 ||
     (direction === "long" ? structuralStop >= entry : structuralStop <= entry)
   ) {
     return null;
   }
 
-  const buffer = pipSize(pair) * 2;
+  const buffer = stopLossBuffer(atr, pair);
 
   return (
     candidates
@@ -843,7 +851,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
   );
 
   const sweepCandle = candles[latestSweep.index];
-  const slBuffer = pipSize(pair) * 2;
+  const slBuffer = stopLossBuffer(atr, pair);
   const structuralStopLoss =
     direction === "long"
       ? Math.min(sweepCandle.low, chosenZone.bottom) - slBuffer
@@ -852,6 +860,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     direction,
     entry,
     structuralStopLoss,
+    atr,
     pair,
     recentOpposingLiquidityCandidates(input, mtf, direction),
   );
@@ -1259,8 +1268,8 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         : "LOW";
 
   const slNote = liquidityStop
-    ? `beyond the sweep/POI invalidation and ${liquidityStop.source} with a 2-pip pair-specific buffer`
-    : "beyond the sweep extreme and POI invalidation edge with a 2-pip pair-specific buffer";
+    ? `beyond the sweep/POI invalidation and ${liquidityStop.source} with a 0.25 ATR buffer (minimum 2 pair-specific pips)`
+    : "beyond the sweep extreme and POI invalidation edge with a 0.25 ATR buffer (minimum 2 pair-specific pips)";
 
   const entryNote =
     entryLevel === "poc"
@@ -1312,7 +1321,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         `Entry: ${roundTo(pair, entry)} (limit Â· ${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Confluence: HTF ${macroAligned ? "yes" : "no"} Â· M15 ${m15Aligned ? "yes" : "no"} Â· sweep ${recentSweep ? "yes" : "no"} Â· FVG ${hasFvgOverlap ? "yes" : "no"} Â· OB ${hasObOverlap ? "yes" : "no"} Â· volume ${volumeStrong ? "yes" : "no"} Â· POC-in-zone ${pocAligned ? "yes" : "no"}`,
-        `Stop reference: M5 sweep/POI invalidation${liquidityStop ? ` plus ${liquidityStop.source}` : ""}; stop placement does not use ATR.`,
+        `Stop reference: M5 sweep/POI invalidation${liquidityStop ? ` plus ${liquidityStop.source}` : ""}; buffered by 0.25 ATR (minimum 2 pair-specific pips), with no ATR distance cap.`,
         `Session: ${session}${sessionGood ? " âœ“" : " âœ—"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 (single exit): ${roundTo(pair, takeProfit1)} (${riskReward[0]}) at ${liquidityTarget.source}; minimum reward-to-risk is 1:${MIN_LIQUIDITY_TARGET_R.toFixed(1)}.`,
@@ -1532,17 +1541,18 @@ function buildProvisionalDirectionalSignal(
   const recentCandles = candles.slice(-20);
   const recentLow = Math.min(...recentCandles.map((candle) => candle.low));
   const recentHigh = Math.max(...recentCandles.map((candle) => candle.high));
-  const slBuffer = minOffset;
+  const slBuffer = stopLossBuffer(atr, pair);
   const structuralStopLoss = roundTo(
     pair,
     direction === "long"
-      ? Math.min(recentLow, entry - minOffset) - slBuffer
-      : Math.max(recentHigh, entry + minOffset) + slBuffer,
+      ? Math.min(recentLow, entry) - slBuffer
+      : Math.max(recentHigh, entry) + slBuffer,
   );
   const liquidityStop = selectLiquidityBackedStop(
     direction,
     entry,
     structuralStopLoss,
+    atr,
     pair,
     recentOpposingLiquidityCandidates(input, mtf, direction),
   );
@@ -1720,8 +1730,8 @@ function buildProvisionalDirectionalSignal(
         ...apaFrameworkNotes(pair, apaFramework),
         `Entry: ${entry} limit order using ${entryModel}; the order may not fill.`,
         liquidityStop
-          ? `Stop loss: ${stopLoss}, beyond the recent swing and ${liquidityStop.source} with a 2-pip pair-specific buffer; stop placement does not use ATR.`
-          : `Stop loss: ${stopLoss}, beyond the recent 20-candle swing with a 2-pip pair-specific buffer; stop placement does not use ATR.`,
+          ? `Stop loss: ${stopLoss}, beyond the recent swing and ${liquidityStop.source} with a 0.25 ATR buffer (minimum 2 pair-specific pips); ATR does not cap the distance.`
+          : `Stop loss: ${stopLoss}, beyond the recent 20-candle swing with a 0.25 ATR buffer (minimum 2 pair-specific pips).`,
         `Single TP: ${takeProfit1} (${riskReward}) using ${targetSource}. The 1.5R fallback is a reference level, not a forecast.`,
         `Confluence score ${confidenceScore}/100 is heuristic, not a probability or profitability estimate.`,
         "Analysis only: no order is placed. Liquidity and volume-profile levels are OHLCV estimates, not actual order-book or institutional order data.",
@@ -1734,7 +1744,7 @@ function buildProvisionalDirectionalSignal(
         entryTimeframe: "5m",
         slSource: liquidityStop
           ? `recent-m5-swing + ${liquidityStop.source}`
-          : "recent-m5-swing-and-pip-buffer",
+          : "recent-m5-swing-and-atr-buffer",
         tpSources: [targetSource],
         targetRewardRisk: riskReward,
         targetMinimumR: MIN_LIQUIDITY_TARGET_R,
