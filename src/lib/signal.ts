@@ -122,6 +122,7 @@ export const MIN_LIQUIDITY_TARGET_R = 1.5;
 const STOP_LOSS_ATR_PERIOD = 14;
 const STOP_LOSS_ATR_BUFFER_MULTIPLE = 0.75;
 const STOP_LOSS_MIN_ATR_MULTIPLE = 1.5;
+const STOP_LOSS_SWING_LOOKBACK = 5;
 
 export function selectLiquidityTarget(
   direction: SignalDirection,
@@ -222,7 +223,7 @@ export function selectRecentSwingAtrStop(
   }
 
   const swingKind = direction === "long" ? "low" : "high";
-  const recentSwing = detectSwingPoints(candles, 2)
+  const recentSwing = detectSwingPoints(candles, STOP_LOSS_SWING_LOOKBACK)
     .filter(
       (swing) =>
         swing.kind === swingKind &&
@@ -902,14 +903,24 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
     confirmationAtr,
   );
 
-  const stopCandles =
-    input.m15Candles && input.m15Candles.length >= 20
-      ? input.m15Candles
-      : candles;
-  const stopTimeframe = stopCandles === input.m15Candles ? "M15" : "M5";
-  const stopAtrValue = calcATR(stopCandles, STOP_LOSS_ATR_PERIOD);
-  const stopAtr = stopAtrValue > 0 ? stopAtrValue : atr;
-  const stopAtrTimeframe = stopAtrValue > 0 ? stopTimeframe : atrSource;
+  const stopCandles = input.m15Candles;
+  if (!stopCandles || stopCandles.length < 20) {
+    return {
+      setup: null,
+      reason: "Need at least 20 closed M15 candles for the swing-based stop.",
+      notes: [],
+    };
+  }
+  const stopTimeframe = "M15";
+  const stopAtrTimeframe = "M15";
+  const stopAtr = calcATR(stopCandles, STOP_LOSS_ATR_PERIOD);
+  if (!Number.isFinite(stopAtr) || stopAtr <= 0) {
+    return {
+      setup: null,
+      reason: "M15 candles do not have a measurable 14-period ATR for the stop.",
+      notes: [],
+    };
+  }
   const zoneBoundary =
     direction === "long" ? chosenZone.bottom : chosenZone.top;
   const stopSelection = selectRecentSwingAtrStop(
@@ -1388,7 +1399,7 @@ function buildConfirmedInstitutionalSignal(input: InstitutionalSignalInput): Ins
         `Entry: ${roundTo(pair, entry)} (limit Â· ${entryNote})`,
         `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
         `Confluence: HTF ${macroAligned ? "yes" : "no"} Â· M15 ${m15Aligned ? "yes" : "no"} Â· sweep ${recentSweep ? "yes" : "no"} Â· FVG ${hasFvgOverlap ? "yes" : "no"} Â· OB ${hasObOverlap ? "yes" : "no"} Â· volume ${volumeStrong ? "yes" : "no"} Â· POC-in-zone ${pocAligned ? "yes" : "no"}`,
-        `Stop reference: nearest recent ${stopTimeframe} swing beyond the POI plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR; when unavailable, the POI boundary is used. A ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance is enforced.`,
+        `Stop reference: nearest recent ${stopTimeframe} swing beyond the POI using a ${STOP_LOSS_SWING_LOOKBACK}-candle swing lookback plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR; when unavailable, the POI boundary is used. A ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance is enforced.`,
         `Session: ${session}${sessionGood ? " âœ“" : " âœ—"}`,
         `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
         `TP1 (single exit): ${roundTo(pair, takeProfit1)} (${riskReward[0]}) at ${liquidityTarget.source}; minimum reward-to-risk is 1:${MIN_LIQUIDITY_TARGET_R.toFixed(1)}.`,
@@ -1614,14 +1625,24 @@ function buildProvisionalDirectionalSignal(
     entry = roundTo(pair, currentPrice + minOffset);
   }
 
-  const stopCandles =
-    input.m15Candles && input.m15Candles.length >= 20
-      ? input.m15Candles
-      : candles;
-  const stopTimeframe = stopCandles === input.m15Candles ? "M15" : "M5";
-  const stopAtrValue = calcATR(stopCandles, STOP_LOSS_ATR_PERIOD);
-  const stopAtr = stopAtrValue > 0 ? stopAtrValue : atr;
-  const stopAtrTimeframe = stopAtrValue > 0 ? stopTimeframe : atrTimeframe;
+  const stopCandles = input.m15Candles;
+  if (!stopCandles || stopCandles.length < 20) {
+    return {
+      setup: null,
+      reason: "Need at least 20 closed M15 candles for the swing-based stop.",
+      notes: [],
+    };
+  }
+  const stopTimeframe = "M15";
+  const stopAtrTimeframe = "M15";
+  const stopAtr = calcATR(stopCandles, STOP_LOSS_ATR_PERIOD);
+  if (!Number.isFinite(stopAtr) || stopAtr <= 0) {
+    return {
+      setup: null,
+      reason: "M15 candles do not have a measurable 14-period ATR for the stop.",
+      notes: [],
+    };
+  }
   const zoneBoundary =
     direction === "long"
       ? entryZone?.zone.bottom ?? entry
@@ -1819,7 +1840,7 @@ function buildProvisionalDirectionalSignal(
         `Entry: ${entry} limit order using ${entryModel}; the order may not fill.`,
         `Stop loss: ${stopLoss}, ${stopSelection.basis === "swing" ? `nearest ${stopTimeframe} swing beyond the zone + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer` : stopSelection.basis === "zone-edge" ? `zone edge + ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR buffer` : `${STOP_LOSS_MIN_ATR_MULTIPLE} ${stopAtrTimeframe} ATR minimum-distance floor`}; minimum distance is two pair-specific pips.`,
         `Single TP: ${takeProfit1} (${riskReward}) using ${targetSource}. The 1.5R fallback is a reference level, not a forecast.`,
-        `Stop reference: nearest recent ${stopTimeframe} swing beyond the zone plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR; the zone edge is used when no qualifying swing exists, with a ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance.`,
+        `Stop reference: nearest recent ${stopTimeframe} swing beyond the zone using a ${STOP_LOSS_SWING_LOOKBACK}-candle swing lookback plus ${STOP_LOSS_ATR_BUFFER_MULTIPLE} ${stopAtrTimeframe} ATR; the zone edge is used when no qualifying swing exists, with a ${STOP_LOSS_MIN_ATR_MULTIPLE} ATR minimum distance.`,
         "Target selection uses the nearest unmitigated opposing swing or liquidity pool across D1, H4, H1, M15, and M5 that meets the minimum reward-to-risk.",
         `Confluence score ${confidenceScore}/100 is heuristic, not a probability or profitability estimate.`,
         "Analysis only: no order is placed. Liquidity and volume-profile levels are OHLCV estimates, not actual order-book or institutional order data.",

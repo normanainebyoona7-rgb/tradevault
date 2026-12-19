@@ -358,6 +358,7 @@ const signalInput = {
   pair: "EUR/USD",
   timeframe: "5m",
   candles,
+  m15Candles: candles,
   overlays: {
     sdZones: [],
     orderBlocks: [],
@@ -413,7 +414,10 @@ assert.ok(
   Math.abs(result.setup.entry - result.setup.stopLoss) >=
     calculateAtr(candles) * 1.5 - 0.00001,
 );
-assert.match(result.setup.institutional.slSource, /m5-.*atr-buffer/);
+assert.match(result.setup.institutional.slSource, /m15-.*atr-buffer/);
+assert.ok(
+  result.setup.notes.some((note) => /5-candle swing lookback/.test(note)),
+);
 assert.ok(
   Number(result.setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R,
 );
@@ -487,6 +491,11 @@ for (const { pair, pairCandles, result: pairResult } of allPairSignals) {
     Math.abs(setup.entry - setup.stopLoss) / calculateAtr(pairCandles) >= 1.49,
     `${pair}: stop should respect the 1.5 M15 ATR minimum distance`,
   );
+  assert.match(
+    setup.institutional.slSource,
+    /^m15-.*atr-buffer$/,
+    `${pair}: stop must be derived from M15 data`,
+  );
   assert.ok(
     Number(setup.riskReward[0].slice(2)) >= MIN_LIQUIDITY_TARGET_R - 0.01,
     `${pair}: target should meet the minimum reward-to-risk`,
@@ -553,13 +562,19 @@ assert.equal(
 );
 assert.match(
   liquidityBackedProvisionalResult.setup.institutional.slSource,
-  /m5-.*atr-buffer/,
+  /m15-.*atr-buffer/,
 );
 assert.ok(
   liquidityBackedProvisionalResult.setup.notes.some((note) =>
-    /0\.75 M5 ATR/.test(note),
+    /0\.75 M15 ATR/.test(note),
   ),
 );
+const missingM15Result = buildInstitutionalSignal({
+  ...signalInput,
+  m15Candles: [],
+});
+assert.equal(missingM15Result.setup, null);
+assert.match(missingM15Result.reason, /at least 20 closed M15 candles/i);
 assert.equal(
   selectLiquidityTarget("long", 100, 98, [
     { price: 104, source: "H4 target" },
@@ -894,7 +909,7 @@ const multiTimeframeLiquidityResult = buildInstitutionalSignal({
   ...singleTargetInput,
   d1Candles: [],
   h1Candles: [],
-  m15Candles: [],
+  m15Candles: singleTargetCandles,
   mtf: {
     ...singleTargetInput.mtf,
     h1LiquidityZones: [],
@@ -908,7 +923,7 @@ assert.ok(
 );
 assert.match(
   multiTimeframeLiquidityResult.setup.institutional.slSource,
-  /m5-.*atr-buffer/,
+  /m15-.*atr-buffer/,
 );
 assert.match(
   multiTimeframeLiquidityResult.setup.institutional.tpSources[0],
