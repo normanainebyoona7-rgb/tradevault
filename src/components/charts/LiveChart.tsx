@@ -869,6 +869,11 @@ export function LiveChart({
     }
   }, [selectedPair, analysis]);
 
+  const drawBoxesRef = useRef(drawBoxes);
+  useEffect(() => {
+    drawBoxesRef.current = drawBoxes;
+  }, [drawBoxes]);
+
   useEffect(() => {
     if (!containerRef.current) return;
     const theme = palette();
@@ -908,7 +913,7 @@ export function LiveChart({
     });
 
     chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
-      drawBoxes();
+      drawBoxesRef.current();
     });
 
     chartRef.current = chart;
@@ -921,7 +926,7 @@ export function LiveChart({
           height: containerRef.current.clientHeight,
         });
       }
-      drawBoxes();
+      drawBoxesRef.current();
     });
     resizeObserver.observe(containerRef.current);
 
@@ -939,7 +944,7 @@ export function LiveChart({
         rightPriceScale: { borderColor: next.border },
         timeScale: { borderColor: next.border },
       } as any);
-      drawBoxes();
+      drawBoxesRef.current();
     });
     themeObserver.observe(document.documentElement, {
       attributes: true,
@@ -955,11 +960,11 @@ export function LiveChart({
       candleSeriesRef.current = null;
       priceLinesRef.current = [];
     };
-  }, [drawBoxes]);
+  }, []);
 
   useEffect(() => {
-    drawBoxes();
-  }, [layers, drawBoxes]);
+    drawBoxesRef.current();
+  }, [layers]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1034,7 +1039,7 @@ export function LiveChart({
           requestAnimationFrame(() => {
             if (cancelled) return;
             candlesReadyRef.current = true;
-            drawBoxes();
+            drawBoxesRef.current();
             lastOverlayAtRef.current = Date.now();
             setLastPrice(candles[candles.length - 1].close);
             setPrevClose(
@@ -1067,7 +1072,7 @@ export function LiveChart({
       cancelled = true;
       clearInterval(reload);
     };
-  }, [selectedPair, timeframe, drawBoxes, clearChartVisuals]);
+  }, [selectedPair, timeframe, clearChartVisuals]);
 
   const runAnalyze = useCallback(
     async (silent: boolean) => {
@@ -1112,7 +1117,7 @@ export function LiveChart({
             };
           });
 
-        drawBoxes();
+        drawBoxesRef.current();
 
         if (!silent) {
           setAnalysis({
@@ -1180,7 +1185,7 @@ export function LiveChart({
           setAnalyzeError(null);
           if (!silent) {
             activeSetupRef.current = [];
-            drawBoxes();
+            drawBoxesRef.current();
             setAnalysis({
               status: "neutral",
               message: data.message,
@@ -1236,7 +1241,6 @@ export function LiveChart({
       feedFresh,
       selectedPair,
       timeframe,
-      drawBoxes,
       voiceSupported,
       speakVoice,
     ],
@@ -1319,7 +1323,7 @@ export function LiveChart({
       if (startedNewBar || nowMs - lastOverlayAtRef.current >= 1000) {
         overlaysRef.current = computeOverlays(selectedPair, candles);
         lastOverlayAtRef.current = nowMs;
-        drawBoxes();
+        drawBoxesRef.current();
       }
 
       setLastPrice(price);
@@ -1356,7 +1360,6 @@ export function LiveChart({
     [
       selectedPair,
       timeframe,
-      drawBoxes,
       voiceSupported,
       speakVoice,
       runAnalyze,
@@ -1877,7 +1880,7 @@ export function LiveChart({
               onClick={() => {
                 activeSetupRef.current = [];
                 setAnalysis(null);
-                drawBoxes();
+                drawBoxesRef.current();
               }}
               className="rounded-md p-1 text-muted-foreground hover:bg-muted"
             >
