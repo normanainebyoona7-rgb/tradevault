@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useState, useEffect } from "react";
 import Link from "next/link";
@@ -74,9 +74,9 @@ function tierBadgeClass(tier?: string) {
 }
 
 function fmtPrice(value: any): string {
-  if (value == null || value === "") return "ΓÇö";
+  if (value == null || value === "") return "—";
   const n = typeof value === "string" ? parseFloat(value) : Number(value);
-  if (!Number.isFinite(n)) return "ΓÇö";
+  if (!Number.isFinite(n)) return "—";
   return n.toFixed(5);
 }
 
@@ -610,6 +610,7 @@ export default function AdminPage() {
       const data = await response.json();
       if (!response.ok) {
         setAutoError(data.message || data.error || "Analysis failed");
+        return;
       }
 
       if (data.status === "neutral") {
@@ -930,7 +931,7 @@ export default function AdminPage() {
           />
         </div>
         <p className="mt-2 text-xs text-muted-foreground">
-          This does not change the AI itself ΓÇö when disabled,{" "}
+          This does not change the AI itself — when disabled,{" "}
           <code className="rounded bg-muted px-1 py-0.5 text-[11px]">/api/analyze-chart</code>{" "}
           returns a 423 with the message above and no analysis is run.
         </p>
@@ -969,8 +970,8 @@ export default function AdminPage() {
           </div>
         </div>
         <p className="mt-2 text-xs text-muted-foreground">
-          <b>Scoring</b>: always returns a signal with a score (0ΓÇô100) based on confluences (liquidity sweep, session, FVG/OB overlap, M1 confirmation, volume, POC, R:R).{" "}
-          <b>Strict</b>: blocks the trade unless all major confluences pass ΓÇö fewer, higher-quality sniper entries.
+          <b>Scoring</b>: always returns a signal with a score (0–100) based on confluences (liquidity sweep, session, FVG/OB overlap, M1 confirmation, volume, POC, R:R).{" "}
+          <b>Strict</b>: blocks the trade unless all major confluences pass — fewer, higher-quality sniper entries.
         </p>
       </div>
 
@@ -1044,7 +1045,7 @@ export default function AdminPage() {
             <div className="mt-5 rounded-xl border border-border bg-muted/40 p-4 text-sm">
               <p className="mb-2 flex items-center gap-2 text-sm font-bold text-muted-foreground">
                 <CirclePause className="h-4 w-4" />
-                No valid trade ΓÇö {autoPair} ({autoTimeframe})
+                No valid trade — {autoPair} ({autoTimeframe})
               </p>
               <p className="text-xs text-muted-foreground">
                 {autoResult?.notes?.[autoResult.notes.length - 1] ||
@@ -1053,7 +1054,7 @@ export default function AdminPage() {
               {autoResult?.zone && (
                 <p className="mt-2 text-xs text-muted-foreground">
                   Zone being watched: {String(autoResult.zone.type).toUpperCase()}{" "}
-                  {Number(autoResult.zone.bottom).toFixed(5)} ΓÇö{" "}
+                  {Number(autoResult.zone.bottom).toFixed(5)} —{" "}
                   {Number(autoResult.zone.top).toFixed(5)}
                 </p>
               )}
@@ -1064,7 +1065,7 @@ export default function AdminPage() {
             <div className="mt-5 rounded-xl border border-primary/30 bg-accent/60 p-4 text-sm">
               <p className="mb-3 flex items-center gap-2 text-sm font-bold text-primary">
                 <CircleCheck className="h-4 w-4" />
-                {autoSignals.length > 1 ? `${autoSignals.length} zone signals` : "Zone signal"} ΓÇö {autoPair} ({autoTimeframe})
+                {autoSignals.length > 1 ? `${autoSignals.length} zone signals` : "Zone signal"} — {autoPair} ({autoTimeframe})
               </p>
               {(autoSignals.length > 0 ? autoSignals : [autoResult]).map((signal) => (
                 <div key={signal.setupId} className="mb-3 rounded-xl border border-border bg-card p-3">
@@ -1087,7 +1088,7 @@ export default function AdminPage() {
                       {signal.direction === "long" ? "BUY LIMIT (LONG)" : "SELL LIMIT (SHORT)"}
                     </p>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      {signal.confidence} confidence ΓÇö score {signal.confidenceScore}/100
+                      {signal.confidence} confidence — score {signal.confidenceScore}/100
                     </p>
                     {signal.orderTypeDescription && (
                       <p className="mt-1 text-xs font-semibold text-primary">
@@ -1120,7 +1121,7 @@ export default function AdminPage() {
                       : signal.executionId
                         ? signal.duplicate
                           ? "Duplicate analysis ignored. The existing execution was kept."
-                          : "Signal saved and queued for MT5. Check Broker ΓåÆ Recent executions for the result."
+                          : "Signal saved and queued for MT5. Check Broker → Recent executions for the result."
                         : "Signal analyzed, but no execution was queued."}
                   </div>
                 </div>
@@ -1251,7 +1252,7 @@ export default function AdminPage() {
                           </span>
                         </td>
                         <td className={`${TD} max-w-[200px] truncate text-xs text-muted-foreground`} title={req.paymentProof || ""}>
-                          {req.paymentProof || "ΓÇö"}
+                          {req.paymentProof || "—"}
                         </td>
                         <td className={`${TD} whitespace-nowrap text-xs text-muted-foreground`}>
                           {new Date(req.createdAt).toLocaleString()}
@@ -1522,7 +1523,7 @@ export default function AdminPage() {
                           <td className={`${TD} font-semibold`}>{u.total}</td>
                           <td className={`${TD} text-xs text-muted-foreground`}>
                             {u.lastAt ? new Date(u.lastAt).toLocaleString() : "never"}
-                            {u.lastPair ? ` ┬╖ ${u.lastPair}` : ""}
+                            {u.lastPair ? ` · ${u.lastPair}` : ""}
                           </td>
                         </tr>
                       ))}
@@ -1733,7 +1734,7 @@ export default function AdminPage() {
               <div className="flex items-center gap-2">
                 <Plug className="h-4 w-4 text-primary" />
                 <h2 className="text-base font-bold tracking-tight">
-                  Exness ┬╖ MT5 connection
+                  Exness · MT5 connection
                 </h2>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1824,7 +1825,7 @@ export default function AdminPage() {
                   onChange={(e) => setBrokerForm({ ...brokerForm, password: e.target.value })}
                   placeholder={
                     broker?.hasPassword
-                      ? "Stored ΓÇö leave empty to keep"
+                      ? "Stored — leave empty to keep"
                       : "Trading password (not investor)"
                   }
                 />
@@ -1844,7 +1845,7 @@ export default function AdminPage() {
                   className={INPUT}
                   value={brokerForm.symbolSuffix}
                   onChange={(e) => setBrokerForm({ ...brokerForm, symbolSuffix: e.target.value })}
-                  placeholder="e.g. m for XAUUSDm ΓÇö empty if none"
+                  placeholder="e.g. m for XAUUSDm — empty if none"
                 />
               </div>
               <div>
@@ -1856,8 +1857,8 @@ export default function AdminPage() {
                     setBrokerForm({ ...brokerForm, mode: e.target.value as "paper" | "live" })
                   }
                 >
-                  <option value="paper">Paper ΓÇö log only, no orders</option>
-                  <option value="live">Live ΓÇö place real orders</option>
+                  <option value="paper">Paper — log only, no orders</option>
+                  <option value="live">Live — place real orders</option>
                 </select>
               </div>
               <div>
@@ -2010,8 +2011,8 @@ export default function AdminPage() {
               {broker && (
                 <span className="text-xs text-muted-foreground">
                   Heartbeat: {heartbeatAgo}
-                  {broker.lastBalance != null ? ` ┬╖ Balance $${Number(broker.lastBalance).toFixed(2)}` : ""}
-                  {broker.lastEquity != null ? ` ┬╖ Equity $${Number(broker.lastEquity).toFixed(2)}` : ""}
+                  {broker.lastBalance != null ? ` · Balance $${Number(broker.lastBalance).toFixed(2)}` : ""}
+                  {broker.lastEquity != null ? ` · Equity $${Number(broker.lastEquity).toFixed(2)}` : ""}
                 </span>
               )}
             </div>

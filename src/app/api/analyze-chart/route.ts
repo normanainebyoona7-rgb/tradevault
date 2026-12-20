@@ -86,6 +86,15 @@ function dedupByKey<T extends Record<string, any>>(
   return out;
 }
 
+// Normalize box shapes so signal.ts always sees top/bottom
+function normalizeBoxes<T extends Record<string, any>>(arr: T[]): T[] {
+  return arr.map((x) => ({
+    ...x,
+    top: x.top ?? x.high,
+    bottom: x.bottom ?? x.low,
+  }));
+}
+
 export async function POST(request: Request) {
   try {
     const session = await getSession();
@@ -172,8 +181,8 @@ export async function POST(request: Request) {
         ? computeOverlays(pair, m15Candles)
         : undefined;
 
-    const fvgsM5: any[] = (m5Overlays as any).fvgs ?? [];
-    const fvgsM15: any[] = (m15Overlays as any)?.fvgs ?? [];
+    const fvgsM5: any[] = normalizeBoxes((m5Overlays as any).fvgs ?? []);
+    const fvgsM15: any[] = normalizeBoxes((m15Overlays as any)?.fvgs ?? []);
     const fvgsMerged = dedupByKey(
       [...fvgsM5, ...fvgsM15],
       (f) =>
@@ -182,8 +191,10 @@ export async function POST(request: Request) {
         )}`,
     );
 
-    const obsM5: any[] = (m5Overlays as any).orderBlocks ?? [];
-    const obsM15: any[] = (m15Overlays as any)?.orderBlocks ?? [];
+    const obsM5: any[] = normalizeBoxes((m5Overlays as any).orderBlocks ?? []);
+    const obsM15: any[] = normalizeBoxes(
+      (m15Overlays as any)?.orderBlocks ?? [],
+    );
     const obsMerged = dedupByKey(
       [...obsM5, ...obsM15],
       (o) =>
@@ -206,7 +217,17 @@ export async function POST(request: Request) {
       d1Structure,
       h4Structure,
       h1Structure,
-      h1Zones: (m5Overlays as any).sdZones ?? [],
+      h1Zones: (() => {
+        if (h1Candles.length >= 20) {
+          try {
+            const h1ov = computeOverlays(pair, h1Candles);
+            return (h1ov as any).sdZones ?? [];
+          } catch {
+            return [];
+          }
+        }
+        return [];
+      })(),
       m15Structure,
       m15Zones: (m15Overlays as any)?.sdZones ?? [],
       fvgs: fvgsMerged,
@@ -225,9 +246,11 @@ export async function POST(request: Request) {
     const m5Events = (m5Overlays as any)?.structure?.events?.length ?? 0;
     const m15VpSource = (m15Overlays as any)?.volumeProfile?.source ?? "n/a";
     const m5VpSource = (m5Overlays as any)?.volumeProfile?.source ?? "n/a";
+    const m5ZonesCount = (m5Overlays as any).sdZones?.length ?? 0;
+    const m15ZonesCount = (m15Overlays as any)?.sdZones?.length ?? 0;
     console.log(
       `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · tier=${userTier} · ` +
-        `smc= M5 ev${m5Events} VP:${m5VpSource} | M15 ev${m15Events} VP:${m15VpSource} | merged fvg=${fvgsMerged.length} ob=${obsMerged.length} sw=${sweepsMerged.length}`,
+        `smc= M5 ev${m5Events} VP:${m5VpSource} | M15 ev${m15Events} VP:${m15VpSource} | merged fvg=${fvgsMerged.length} ob=${obsMerged.length} sw=${sweepsMerged.length} | zones M5=${m5ZonesCount} M15=${m15ZonesCount}`,
     );
 
     const verifiedPrice = await getVerifiedPrice(pair, {
@@ -237,6 +260,10 @@ export async function POST(request: Request) {
       time: m5Candles[m5Candles.length - 1].time,
     });
 
+    // Force scoring mode on the interactive chart button.
+    // Strict mode is reserved for the background scanner; it hard-rejects
+    // setups that don't satisfy 10 gates simultaneously, which is why the
+    // chart was returning "neutral" instead of a BUY/SELL LIMIT.
     const result = buildInstitutionalSignal({
       pair,
       timeframe,
@@ -251,7 +278,7 @@ export async function POST(request: Request) {
       m15Candles,
       m15Overlays,
       m1Candles,
-      sniperMode: cfg.sniperMode,
+      sniperMode: "scoring",
     });
 
     if (!result.setup) {
