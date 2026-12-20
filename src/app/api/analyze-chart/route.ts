@@ -1,22 +1,18 @@
 // src/app/api/analyze-chart/route.ts
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { getCandlesWithSource, getClosedCandles } from "@/lib/data/candles";
-import { computeOverlays, computeVolumeProfile } from "@/lib/overlays";
+import { getCandlesWithSource } from "@/lib/data/candles";
+import { computeOverlays } from "@/lib/overlays";
 import {
   buildInstitutionalSignal,
   type MTFContext,
   type AnalysisTimeframe,
   type UsdStrength,
+  type LockedSetup,
 } from "@/lib/signal";
 import { getVerifiedPrice } from "@/lib/analysis";
 import { PAIRS } from "@/lib/pairs";
 import { detectMarketStructure } from "@/lib/market-structure";
-import {
-  analyzeCryptoCorrelation,
-  type CryptoPair,
-  type CryptoTrend,
-} from "@/lib/crypto-correlation";
 import { gateSignal, resolveTierFromDb } from "@/lib/subscription";
 import { isAdminEmail } from "@/lib/admin";
 import { dbConnect } from "@/lib/db/mongodb";
@@ -33,15 +29,6 @@ const USD_MAJORS = [
   "USD/CAD",
 ];
 
-const CRYPTO_PEERS: Record<CryptoPair, CryptoPair> = {
-  "BTC/USD": "ETH/USD",
-  "ETH/USD": "BTC/USD",
-};
-
-function toCryptoTrend(value: unknown): CryptoTrend {
-  return value === "bullish" || value === "bearish" ? value : "neutral";
-}
-
 async function buildUsdStrength(): Promise<UsdStrength> {
   const results = await Promise.all(
     USD_MAJORS.map(async (m) => {
@@ -52,10 +39,16 @@ async function buildUsdStrength(): Promise<UsdStrength> {
         ]);
         const d1C = (d1.candles ?? []).slice(-120);
         const h4C = (h4.candles ?? []).slice(-120);
-        const d1Trend = d1C.length >= 20 ? String(detectMarketStructure(d1C).trend ?? "neutral") : "neutral";
-        const h4Trend = h4C.length >= 20 ? String(detectMarketStructure(h4C).trend ?? "neutral") : "neutral";
+        const d1Trend =
+          d1C.length >= 20
+            ? String(detectMarketStructure(d1C).trend ?? "neutral")
+            : "neutral";
+        const h4Trend =
+          h4C.length >= 20
+            ? String(detectMarketStructure(h4C).trend ?? "neutral")
+            : "neutral";
 
-        const [base, quote] = m.split("/");
+        const [, quote] = m.split("/");
         const usdIsQuote = quote === "USD";
 
         let vote = 0;
@@ -78,10 +71,26 @@ async function buildUsdStrength(): Promise<UsdStrength> {
   return { score, bias, details: results };
 }
 
+function dedupByKey<T extends Record<string, any>>(
+  arr: T[],
+  keyFn: (item: T) => string,
+): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of arr) {
+    const k = keyFn(item);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(item);
+  }
+  return out;
+}
+
 export async function POST(request: Request) {
   try {
     const session = await getSession();
-    if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    if (!session)
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
     await dbConnect();
     const cfg = await getGlobalConfig();
@@ -93,7 +102,8 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json().catch(() => null);
-    if (!body) return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+    if (!body)
+      return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
 
     const pair = String(body.pair || "EUR/USD");
     const timeframe = "5m" as AnalysisTimeframe;
@@ -106,110 +116,118 @@ export async function POST(request: Request) {
     const userTier = await resolveTierFromDb(String(userId || ""));
 
     if (!PAIRS.includes(pair)) {
-      return NextResponse.json({ error: "Unsupported pair" }, { status: 400 });
+      return NextResponse.json(
+        { error: "Unsupported pair" },
+        { status: 400 },
+      );
     }
 
-    const cryptoPair =
-      pair === "BTC/USD" || pair === "ETH/USD" ? pair : null;
-    const cryptoPeerPair = cryptoPair ? CRYPTO_PEERS[cryptoPair] : null;
-    const cryptoPeerDataPromise = cryptoPeerPair
-      ? getCandlesWithSource(cryptoPeerPair, "1H", 200).catch(
-          (error: unknown) => {
-            console.warn(
-              `[analyze-chart] failed to fetch crypto peer ${cryptoPeerPair}:`,
-              error,
-            );
-            return null;
-          },
-        )
-      : Promise.resolve(null);
+    const [d1Data, h4Data, h1Data, m15Data, m5Data, m1Data, usdStrength] =
+      await Promise.all([
+        getCandlesWithSource(pair, "1D", 200),
+        getCandlesWithSource(pair, "4H", 200),
+        getCandlesWithSource(pair, "1H", 200),
+        getCandlesWithSource(pair, "15m", 200),
+        getCandlesWithSource(pair, timeframe, 300),
+        getCandlesWithSource(pair, "1m", 200),
+        buildUsdStrength(),
+      ]);
 
-    const [d1Data, h4Data, h1Data, m15Data, m5Data, m1Data, usdStrength, cryptoPeerData] = await Promise.all([
-      getCandlesWithSource(pair, "1D", 200),
-      getCandlesWithSource(pair, "4H", 200),
-      getCandlesWithSource(pair, "1H", 200),
-      getCandlesWithSource(pair, "15m", 200),
-      getCandlesWithSource(pair, timeframe, 300),
-      getCandlesWithSource(pair, "1m", 1500),
-      buildUsdStrength(),
-      cryptoPeerDataPromise,
-    ]);
-
-    const d1Candles = getClosedCandles(d1Data.candles ?? [], "1D").slice(-200);
-    const h4Candles = getClosedCandles(h4Data.candles ?? [], "4H").slice(-200);
-    const h1Candles = getClosedCandles(h1Data.candles ?? [], "1H").slice(-200);
-    const m15Candles = getClosedCandles(m15Data.candles ?? [], "15m").slice(-200);
-    const m5Candles = getClosedCandles(m5Data.candles ?? [], "5m").slice(-300);
-    const m1Candles = getClosedCandles(m1Data.candles ?? [], "1m").slice(-1500);
-    const cryptoPeerH1Candles = cryptoPeerData
-      ? getClosedCandles(cryptoPeerData.candles, "1H").slice(-200)
-      : [];
+    const d1Candles = (d1Data.candles ?? []).slice(-200);
+    const h4Candles = (h4Data.candles ?? []).slice(-200);
+    const h1Candles = (h1Data.candles ?? []).slice(-200);
+    const m15Candles = (m15Data.candles ?? []).slice(-200);
+    const m5Candles = (m5Data.candles ?? []).slice(-300);
+    const m1Candles = (m1Data.candles ?? []).slice(-200);
 
     if (m5Candles.length < 20) {
       return NextResponse.json(
-        {
-          error: "Insufficient M5 data",
-          message: `Need at least 20 closed 5-minute candles to analyze; received ${m5Candles.length}. Try again after more data arrives.`,
-        },
+        { error: "Insufficient M5 data" },
         { status: 409 },
       );
     }
 
     const currentPrice = m5Candles[m5Candles.length - 1].close;
 
-    const d1Structure = d1Candles.length >= 20 ? detectMarketStructure(d1Candles) : { trend: "neutral" };
-    const h4Structure = h4Candles.length >= 20 ? detectMarketStructure(h4Candles) : { trend: "neutral" };
-    const h1Structure = h1Candles.length >= 20 ? detectMarketStructure(h1Candles) : { trend: "neutral" };
-    const m15Structure = m15Candles.length >= 20 ? detectMarketStructure(m15Candles) : undefined;
-    const cryptoPeerH1Structure =
-      cryptoPeerH1Candles.length >= 20
-        ? detectMarketStructure(cryptoPeerH1Candles)
+    const d1Structure =
+      d1Candles.length >= 20
+        ? detectMarketStructure(d1Candles)
         : { trend: "neutral" };
-    const cryptoCorrelation =
-      cryptoPair && cryptoPeerPair
-        ? analyzeCryptoCorrelation(
-            cryptoPair,
-            h1Candles,
-            cryptoPeerPair,
-            cryptoPeerH1Candles,
-            toCryptoTrend(h1Structure.trend),
-            toCryptoTrend(cryptoPeerH1Structure.trend),
-          )
+    const h4Structure =
+      h4Candles.length >= 20
+        ? detectMarketStructure(h4Candles)
+        : { trend: "neutral" };
+    const h1Structure =
+      h1Candles.length >= 20
+        ? detectMarketStructure(h1Candles)
+        : { trend: "neutral" };
+    const m15Structure =
+      m15Candles.length >= 20
+        ? detectMarketStructure(m15Candles)
         : undefined;
 
-    const profileCandles = m1Candles.length >= 20 ? m1Candles : m5Candles;
-    const profileTimeframe = m1Candles.length >= 20 ? "1m" : "5m";
-    const m5Overlays = {
-      ...computeOverlays(pair, m5Candles),
-      volumeProfile: computeVolumeProfile(profileCandles, profileTimeframe),
-    };
+    const m5Overlays = computeOverlays(pair, m5Candles);
     const m15Overlays =
-      m15Candles.length >= 20 ? computeOverlays(pair, m15Candles) : undefined;
-    const h1Overlays =
-      h1Candles.length >= 20 ? computeOverlays(pair, h1Candles) : undefined;
+      m15Candles.length >= 20
+        ? computeOverlays(pair, m15Candles)
+        : undefined;
+
+    const fvgsM5: any[] = (m5Overlays as any).fvgs ?? [];
+    const fvgsM15: any[] = (m15Overlays as any)?.fvgs ?? [];
+    const fvgsMerged = dedupByKey(
+      [...fvgsM5, ...fvgsM15],
+      (f) =>
+        `${f.index ?? "?"}|${Math.round((f.top ?? 0) * 100000)}|${Math.round(
+          (f.bottom ?? 0) * 100000,
+        )}`,
+    );
+
+    const obsM5: any[] = (m5Overlays as any).orderBlocks ?? [];
+    const obsM15: any[] = (m15Overlays as any)?.orderBlocks ?? [];
+    const obsMerged = dedupByKey(
+      [...obsM5, ...obsM15],
+      (o) =>
+        `${o.index ?? "?"}|${Math.round((o.top ?? 0) * 100000)}|${Math.round(
+          (o.bottom ?? 0) * 100000,
+        )}`,
+    );
+
+    const sweepsM5: any[] = (m5Overlays as any).liquiditySweeps ?? [];
+    const sweepsM15: any[] = (m15Overlays as any)?.liquiditySweeps ?? [];
+    const sweepsMerged = dedupByKey(
+      [...sweepsM5, ...sweepsM15],
+      (s) =>
+        `${s.index ?? "?"}|${s.side ?? "?"}|${Math.round(
+          (s.level ?? 0) * 100000,
+        )}`,
+    );
 
     const mtf: MTFContext = {
       d1Structure,
       h4Structure,
       h1Structure,
-      h1Zones: h1Overlays?.sdZones ?? [],
-      h1OrderBlocks: h1Overlays?.orderBlocks ?? [],
-      h1Fvgs: h1Overlays?.fvgs ?? [],
-      h1LiquidityZones: h1Overlays?.liquidityZones ?? [],
+      h1Zones: (m5Overlays as any).sdZones ?? [],
       m15Structure,
       m15Zones: (m15Overlays as any)?.sdZones ?? [],
-      m15OrderBlocks: m15Overlays?.orderBlocks ?? [],
-      m15Fvgs: m15Overlays?.fvgs ?? [],
-      m15LiquidityZones: m15Overlays?.liquidityZones ?? [],
-      fvgs: (m5Overlays as any).fvgs ?? [],
-      orderBlocks: (m5Overlays as any).orderBlocks ?? [],
-      liquiditySweeps: (m5Overlays as any).liquiditySweeps ?? [],
+      fvgs: fvgsMerged,
+      orderBlocks: obsMerged,
+      liquiditySweeps: sweepsMerged,
       usdStrength,
-      cryptoCorrelation,
+
+      m15StructureFull: m15Structure,
+      m15PremiumDiscount: (m15Overlays as any)?.premiumDiscount ?? null,
+      m15VolumeProfile: (m15Overlays as any)?.volumeProfile ?? null,
+      m15SMCZones: (m15Overlays as any)?.smcSupplyDemand ?? [],
+      m15LiquidityZones: (m15Overlays as any)?.liquidityZones ?? [],
     };
 
+    const m15Events = (m15Structure as any)?.events?.length ?? 0;
+    const m5Events = (m5Overlays as any)?.structure?.events?.length ?? 0;
+    const m15VpSource = (m15Overlays as any)?.volumeProfile?.source ?? "n/a";
+    const m5VpSource = (m5Overlays as any)?.volumeProfile?.source ?? "n/a";
     console.log(
-      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · tier=${userTier}`,
+      `[analyze-chart] ${pair} ${timeframe} · mode=${cfg.sniperMode} · USD=${usdStrength.bias}(${usdStrength.score}) · tier=${userTier} · ` +
+        `smc= M5 ev${m5Events} VP:${m5VpSource} | M15 ev${m15Events} VP:${m15VpSource} | merged fvg=${fvgsMerged.length} ob=${obsMerged.length} sw=${sweepsMerged.length}`,
     );
 
     const verifiedPrice = await getVerifiedPrice(pair, {
@@ -234,7 +252,6 @@ export async function POST(request: Request) {
       m15Overlays,
       m1Candles,
       sniperMode: cfg.sniperMode,
-      allowProvisionalSignal: true,
     });
 
     if (!result.setup) {
@@ -248,7 +265,6 @@ export async function POST(request: Request) {
     }
 
     const primary = result.setup;
-    const setupId = primary.institutional?.setupId || `sd-${Date.now()}`;
 
     const mapSignal = (s: any) => ({
       direction: s.direction,
@@ -258,27 +274,24 @@ export async function POST(request: Request) {
       entryPrice: s.entry,
       stopLossPrice: s.stopLoss,
       takeProfit1Price: s.takeProfit1,
-      takeProfit2Price: s.takeProfit2 > 0 ? s.takeProfit2 : null,
-      takeProfit3Price: s.takeProfit3 > 0 ? s.takeProfit3 : null,
+      takeProfit2Price: s.takeProfit2,
+      takeProfit3Price: s.takeProfit3,
+      takeProfit4Price: s.takeProfit4,
       riskPips: s.riskPips,
       rewardPips: s.rewardPips,
       riskReward: s.riskReward,
       confidence: s.confidence,
       confidenceScore: s.score,
-      setupStatus: s.setupStatus ?? "confirmed",
       notes: s.notes,
       institutional: s.institutional,
       fibonacci: s.fibonacci,
-      setupId,
+      setupId: `sd-${Date.now()}`,
       zone: s.zone,
     });
 
     const payload = {
       status: "signal",
-      analysis:
-        primary.setupStatus === "provisional"
-          ? `⚠️ PROVISIONAL ${primary.signalLabel}\nBest-available candidate; not a confirmed setup`
-          : `🎯 ${primary.signalLabel}\nSingle-target liquidity setup`,
+      analysis: `🎯 ${primary.signalLabel}\nEntry: ${primary.entry}\nSL: ${primary.stopLoss}\nTP1: ${primary.takeProfit1}`,
       mtf,
       signal: mapSignal(primary),
       signals: [mapSignal(primary)],

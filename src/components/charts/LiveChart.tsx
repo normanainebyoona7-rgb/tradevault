@@ -24,14 +24,9 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { PAIR_GROUPS, formatPrice, pipSize } from "@/lib/pairs";
-import {
-  computeOverlays,
-  type Overlays,
-  type VolumeProfile,
-} from "@/lib/overlays";
+import { PAIR_GROUPS, formatPrice } from "@/lib/pairs";
+import { computeOverlays, type Overlays } from "@/lib/overlays";
 import type { Candle } from "@/lib/data/candles";
-import { detectSwingPoints } from "@/lib/market-structure";
 import { useSpeechSynthesis } from "@/hooks/useSpeechSynthesis";
 import {
   createVoiceState,
@@ -58,13 +53,6 @@ export type ViewerRole = "admin" | "vvip" | "vip" | "free";
 interface ChartSetup {
   pair: string;
   direction: "long" | "short";
-  fibonacci?: {
-    ret_0_5: number;
-    ret_0_618: number;
-    ext_1_272: number;
-    ext_1_618: number;
-    ext_2_0: number;
-  };
   zone?: {
     top: number;
     bottom: number;
@@ -76,13 +64,14 @@ interface ChartSetup {
   takeProfit1Price: number;
   takeProfit2Price?: number | null;
   takeProfit3Price?: number | null;
+  takeProfit4Price?: number | null;
+  fibonacci?: any;
   institutional?: any;
   notes?: string[];
   orderType?: string;
   signalLabel?: string;
   confidence?: string;
   confidenceScore?: number;
-  setupStatus?: "confirmed" | "provisional";
   simulatedOnly?: boolean;
 }
 
@@ -92,6 +81,7 @@ interface AnalysisResult {
   analysis?: string;
   signal?: any;
   signals?: any[];
+  mtf?: any;
   pair: string;
   timeframe: string;
 }
@@ -105,7 +95,6 @@ function isDark(): boolean {
 
 function palette() {
   const dark = isDark();
-
   return {
     dark,
     bg: dark ? "#0b1512" : "#ffffff",
@@ -117,24 +106,9 @@ function palette() {
 
 function numericValue(value: unknown): number | null {
   const parsed = Number(value);
-
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-// ---------------------------------------------------------------------------
-// APA horizontal-level overlay
-//
-// Reads the fields that `buildInstitutionalSignal` in src/lib/signal.ts
-// actually emits:
-//   institutional.horizontalLevel / horizontalLevelType
-//   institutional.breakOfStructure { level, index } | null
-//   institutional.liquiditySweep  { level, extreme, index } | null
-//   setup.zone.top / setup.zone.bottom
-//
-// The previous version read poiTop / poiBottom / breakLevel / m15PoolHigh /
-// m15PoolLow / hiddenStructureLevel — none of which exist on the signal —
-// so it returned [] and no structural lines were drawn.
-// ---------------------------------------------------------------------------
 function getApaLevels(setup: ChartSetup): Array<{
   price: number;
   label: string;
@@ -142,7 +116,7 @@ function getApaLevels(setup: ChartSetup): Array<{
   dashed: boolean;
 }> {
   const inst: any = setup.institutional ?? {};
-
+  const smc: any = inst.smc ?? {};
   const levels: Array<{
     price: number;
     label: string;
@@ -157,32 +131,25 @@ function getApaLevels(setup: ChartSetup): Array<{
     dashed = true,
   ) => {
     const price = numericValue(value);
-
     if (price == null) return;
-
-    if (levels.some((level) => Math.abs(level.price - price) < 0.00000001)) {
-      return;
-    }
-
+    if (levels.some((l) => Math.abs(l.price - price) < 0.00000001)) return;
     levels.push({ price, label, color, dashed });
   };
 
-  // APA horizontal reference level (the entry anchor)
-  const levelType =
-    typeof inst.horizontalLevelType === "string"
-      ? inst.horizontalLevelType.toUpperCase()
-      : "LEVEL";
-
-  add(inst.horizontalLevel, `APA ${levelType} LEVEL`, "#0d9488");
-
-  // Break of structure
+  add(inst.horizontalLevel, "APA LEVEL", "#0d9488");
   add(inst.breakOfStructure?.level, "BREAK LEVEL", "#d97706");
-
-  // Liquidity sweep — the level that was swept, and the extreme wick
+  add(
+    smc.structureM5?.aligned ? smc.structureM5?.level : null,
+    `${smc.structureM5?.kind ?? "BOS"} ${smc.structureM5?.direction ?? ""}`.trim(),
+    "#d97706",
+  );
+  add(
+    smc.structureM15?.aligned ? smc.structureM15?.level : null,
+    `${smc.structureM15?.kind ?? "BOS"} ${smc.structureM15?.direction ?? ""} (M15)`.trim(),
+    "#f59e0b",
+  );
   add(inst.liquiditySweep?.level, "SWEEP LEVEL", "#8b5cf6");
   add(inst.liquiditySweep?.extreme, "SWEEP EXTREME", "#8b5cf6");
-
-  // POI zone edges (the box is also drawn separately)
   add(setup.zone?.top, "POI HIGH", "#14b8a6");
   add(setup.zone?.bottom, "POI LOW", "#14b8a6");
 
@@ -270,6 +237,22 @@ export function LiveChart({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
 
+  const [layers, setLayers] = useState({
+    zones: true,
+    fvg: false,
+    orderBlocks: false,
+    sweeps: false,
+    smcZones: false,
+    liquidityPools: false,
+    structure: false,
+    volumeProfile: false,
+    premiumDiscount: false,
+    pivots: false,
+    sessions: false,
+  });
+  const layersRef = useRef(layers);
+  layersRef.current = layers;
+
   const {
     supported: voiceSupported,
     speak: speakVoice,
@@ -286,7 +269,6 @@ export function LiveChart({
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-
     const handleOrientationChange = async () => {
       try {
         if (isFullscreen) {
@@ -299,11 +281,8 @@ export function LiveChart({
         ) {
           (screen.orientation as any).unlock();
         }
-      } catch {
-        // Orientation locking is optional.
-      }
+      } catch {}
     };
-
     handleOrientationChange();
   }, [isFullscreen]);
 
@@ -316,17 +295,13 @@ export function LiveChart({
 
   useEffect(() => {
     setNetworkOnline(navigator.onLine);
-
     const handleOnline = () => setNetworkOnline(true);
-
     const handleOffline = () => {
       setNetworkOnline(false);
       setTickStatus("offline");
     };
-
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
-
     return () => {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
@@ -337,26 +312,17 @@ export function LiveChart({
     for (const entry of priceLinesRef.current) {
       try {
         entry.series.removePriceLine(entry.line);
-      } catch {
-        // Ignore removed chart lines.
-      }
+      } catch {}
     }
-
     priceLinesRef.current = [];
   }, []);
 
   const clearChartVisuals = useCallback(() => {
     clearPriceLines();
-
     try {
       candleSeriesRef.current?.setMarkers([]);
-    } catch {
-      // Ignore marker cleanup errors.
-    }
-
-    if (overlayRef.current) {
-      overlayRef.current.innerHTML = "";
-    }
+    } catch {}
+    if (overlayRef.current) overlayRef.current.innerHTML = "";
   }, [clearPriceLines]);
 
   const drawBoxes = useCallback(() => {
@@ -364,11 +330,11 @@ export function LiveChart({
     const chart = chartRef.current;
     const series = candleSeriesRef.current;
     const candles = candlesRef.current;
+    const ov = overlaysRef.current;
+    const L = layersRef.current;
 
     if (!host) return;
-
     host.innerHTML = "";
-
     if (!chart || !series || !candlesReadyRef.current || !candles.length) {
       return;
     }
@@ -376,6 +342,7 @@ export function LiveChart({
     const timeScale = chart.timeScale();
     const right = timeScale.width();
     const theme = palette();
+    const pairForLabels = activeSetupRef.current[0]?.pair || selectedPair;
 
     const drawHorizontalLine = (
       price: number | null | undefined,
@@ -387,15 +354,11 @@ export function LiveChart({
       widthPx = right,
     ) => {
       if (price == null || !Number.isFinite(price)) return;
-
       const yRaw = series.priceToCoordinate(price);
-
       if (yRaw == null) return;
-
       const y = yRaw as unknown as number;
 
       const line = document.createElement("div");
-
       line.style.position = "absolute";
       line.style.left = `${leftPx}px`;
       line.style.width = `${Math.max(0, widthPx)}px`;
@@ -406,18 +369,11 @@ export function LiveChart({
       } ${color}`;
       line.style.pointerEvents = "none";
       line.style.opacity = "0.9";
-
       host.appendChild(line);
 
       if (!label) return;
-
       const tag = document.createElement("span");
-
-      tag.textContent = `${label} ${formatPrice(
-        activeSetupRef.current[0]?.pair || selectedPair,
-        price,
-      )}`;
-
+      tag.textContent = `${label} ${formatPrice(pairForLabels, price)}`;
       tag.style.position = "absolute";
       tag.style.right = "6px";
       tag.style.top = `${y - 9}px`;
@@ -431,8 +387,93 @@ export function LiveChart({
       tag.style.whiteSpace = "nowrap";
       tag.style.pointerEvents = "none";
       tag.style.zIndex = "3";
-
       host.appendChild(tag);
+    };
+
+    const drawBox = (
+      top: number,
+      bottom: number,
+      left: number,
+      width: number,
+      fill: string,
+      border: string,
+      opts?: { dashed?: boolean; label?: string; labelColor?: string },
+    ) => {
+      const yTopRaw = series.priceToCoordinate(top);
+      const yBotRaw = series.priceToCoordinate(bottom);
+      if (yTopRaw == null || yBotRaw == null) return;
+      const yTop = yTopRaw as unknown as number;
+      const yBot = yBotRaw as unknown as number;
+
+      const box = document.createElement("div");
+      box.style.position = "absolute";
+      box.style.left = `${left}px`;
+      box.style.top = `${Math.min(yTop, yBot)}px`;
+      box.style.width = `${width}px`;
+      box.style.height = `${Math.max(2, Math.abs(yBot - yTop))}px`;
+      box.style.background = fill;
+      box.style.border = `1px ${opts?.dashed ? "dashed" : "solid"} ${border}`;
+      box.style.borderRadius = "2px";
+      box.style.pointerEvents = "none";
+      host.appendChild(box);
+
+      if (opts?.label) {
+        const tag = document.createElement("span");
+        tag.textContent = opts.label;
+        tag.style.position = "absolute";
+        tag.style.left = `${left + 4}px`;
+        tag.style.top = `${Math.min(yTop, yBot) + 2}px`;
+        tag.style.padding = "0 4px";
+        tag.style.fontSize = "9px";
+        tag.style.fontWeight = "800";
+        tag.style.color = opts.labelColor ?? border;
+        tag.style.background = theme.dark ? "#0b1512cc" : "#ffffffcc";
+        tag.style.borderRadius = "3px";
+        tag.style.pointerEvents = "none";
+        tag.style.zIndex = "2";
+        host.appendChild(tag);
+      }
+    };
+
+    const drawPriceMarker = (
+      price: number,
+      label: string,
+      color: string,
+      shape: "up" | "down" | "dot",
+      x: number,
+    ) => {
+      const yRaw = series.priceToCoordinate(price);
+      if (yRaw == null) return;
+      const y = yRaw as unknown as number;
+
+      const marker = document.createElement("span");
+      marker.style.position = "absolute";
+      marker.style.left = `${x}px`;
+      marker.style.top = `${y - 6}px`;
+      marker.style.color = color;
+      marker.style.fontSize = "11px";
+      marker.style.fontWeight = "900";
+      marker.style.pointerEvents = "none";
+      marker.textContent =
+        shape === "up" ? "▲" : shape === "down" ? "▼" : "●";
+      host.appendChild(marker);
+
+      if (label) {
+        const tag = document.createElement("span");
+        tag.textContent = label;
+        tag.style.position = "absolute";
+        tag.style.left = `${x + 12}px`;
+        tag.style.top = `${y - 7}px`;
+        tag.style.fontSize = "9px";
+        tag.style.fontWeight = "800";
+        tag.style.color = color;
+        tag.style.background = theme.dark ? "#0b1512cc" : "#ffffffcc";
+        tag.style.border = `1px solid ${color}`;
+        tag.style.borderRadius = "3px";
+        tag.style.padding = "0 3px";
+        tag.style.pointerEvents = "none";
+        host.appendChild(tag);
+      }
     };
 
     const drawPositionBox = (
@@ -444,9 +485,7 @@ export function LiveChart({
       border: string,
     ) => {
       if (yA == null || yB == null) return;
-
       const box = document.createElement("div");
-
       box.style.position = "absolute";
       box.style.left = `${left}px`;
       box.style.top = `${Math.min(yA, yB)}px`;
@@ -456,257 +495,267 @@ export function LiveChart({
       box.style.border = `1.5px solid ${border}`;
       box.style.borderRadius = "2px";
       box.style.pointerEvents = "none";
-
       host.appendChild(box);
     };
 
-    const addChartLegend = () => {
-      const legend = document.createElement("div");
-      legend.textContent = "VOLUME PROFILE · ORDER BLOCKS · TRENDLINES";
-      legend.style.position = "absolute";
-      legend.style.left = "8px";
-      legend.style.top = "8px";
-      legend.style.padding = "3px 6px";
-      legend.style.borderRadius = "4px";
-      legend.style.background = theme.dark ? "#0b1512d9" : "#ffffffd9";
-      legend.style.color = theme.text;
-      legend.style.fontSize = "9px";
-      legend.style.fontWeight = "700";
-      legend.style.pointerEvents = "none";
-      legend.style.zIndex = "4";
-      host.appendChild(legend);
-    };
+    // Volume Profile
+    if (L.volumeProfile && ov?.volumeProfile) {
+      const vp = ov.volumeProfile;
+      const bins = Array.isArray(vp.bins) ? vp.bins : [];
+      const maxVol = bins.reduce((m, b) => Math.max(m, b.volume), 0);
+      if (maxVol > 0) {
+        const histWidth = Math.min(140, Math.max(60, right * 0.14));
+        const prices = bins.map((b) => b.price);
+        const yTopRaw = series.priceToCoordinate(Math.max(...prices));
+        const yBotRaw = series.priceToCoordinate(Math.min(...prices));
+        const yTop = yTopRaw != null ? (yTopRaw as unknown as number) : null;
+        const yBot = yBotRaw != null ? (yBotRaw as unknown as number) : null;
 
-    const drawVolumeProfile = (profile: VolumeProfile | null | undefined) => {
-      if (!profile || right <= 0 || !profile.bins.length) return;
-
-      const bins = [...profile.bins]
-        .filter((bin) => Number.isFinite(bin.price) && bin.volume > 0)
-        .sort((a, b) => a.price - b.price);
-      const maxVolume = Math.max(...bins.map((bin) => bin.volume));
-      if (!Number.isFinite(maxVolume) || maxVolume <= 0) return;
-
-      const profileWidth = Math.min(112, right * 0.22);
-      for (let index = 0; index < bins.length; index++) {
-        const bin = bins[index];
-        const neighbor = bins[index + 1] ?? bins[index - 1];
-        const priceStep = neighbor
-          ? Math.abs(neighbor.price - bin.price)
-          : Math.abs(bin.price) * 0.0001;
-        const centerRaw = series.priceToCoordinate(bin.price);
-        const upperRaw = series.priceToCoordinate(bin.price + priceStep / 2);
-        const lowerRaw = series.priceToCoordinate(bin.price - priceStep / 2);
-        if (centerRaw == null) continue;
-
-        const center = centerRaw as unknown as number;
-        const upper = upperRaw as unknown as number | null;
-        const lower = lowerRaw as unknown as number | null;
-        const height =
-          upper == null || lower == null
-            ? 3
-            : Math.max(2, Math.abs(lower - upper));
-        const width = Math.max(1, (bin.volume / maxVolume) * profileWidth);
-        const isPoc = Math.abs(bin.price - profile.poc) <= priceStep / 2;
-        const bar = document.createElement("div");
-
-        bar.style.position = "absolute";
-        bar.style.left = `${right - width}px`;
-        bar.style.top = `${center - height / 2}px`;
-        bar.style.width = `${width}px`;
-        bar.style.height = `${height}px`;
-        bar.style.background = isPoc
-          ? "rgba(245,158,11,0.72)"
-          : bin.buyVolume >= bin.sellVolume
-            ? "rgba(20,184,166,0.48)"
-            : "rgba(244,63,94,0.48)";
-        bar.style.pointerEvents = "none";
-        bar.style.zIndex = "1";
-        host.appendChild(bar);
-      }
-
-      drawHorizontalLine(
-        profile.poc,
-        `POC${profile.timeframe ? ` ${profile.timeframe}` : ""}`,
-        "#f59e0b",
-        false,
-        2,
-      );
-      drawHorizontalLine(profile.vah, "VAH", "#0ea5e9", true, 1);
-      drawHorizontalLine(profile.val, "VAL", "#0ea5e9", true, 1);
-    };
-
-    const drawOrderBlocks = () => {
-      const orderBlocks = overlaysRef.current?.orderBlocks ?? [];
-      const activeBlocks = orderBlocks
-        .filter((block) => {
-          if (
-            !Number.isInteger(block.index) ||
-            block.index < 0 ||
-            block.index >= candles.length ||
-            !Number.isFinite(block.top) ||
-            !Number.isFinite(block.bottom)
-          ) {
-            return false;
+        if (yTop != null && yBot != null) {
+          const span = Math.max(1, Math.abs(yBot - yTop));
+          const binH = span / bins.length;
+          for (const b of bins) {
+            const yRaw = series.priceToCoordinate(b.price);
+            if (yRaw == null) continue;
+            const y = yRaw as unknown as number;
+            const w = Math.max(1, (b.volume / maxVol) * histWidth);
+            const bar = document.createElement("div");
+            bar.style.position = "absolute";
+            bar.style.right = "4px";
+            bar.style.top = `${y - binH * 0.45}px`;
+            bar.style.width = `${w}px`;
+            bar.style.height = `${Math.max(1, binH * 0.9)}px`;
+            bar.style.background =
+              b.buyVolume >= b.sellVolume
+                ? "rgba(16,185,129,0.35)"
+                : "rgba(244,63,94,0.35)";
+            bar.style.pointerEvents = "none";
+            host.appendChild(bar);
           }
-
-          const laterCandles = candles.slice(block.index + 1);
-          return block.type === "bullish"
-            ? !laterCandles.some((candle) => candle.close < block.bottom)
-            : !laterCandles.some((candle) => candle.close > block.top);
-        })
-        .slice(-5);
-
-      for (const block of activeBlocks) {
-        const xRaw = timeScale.timeToCoordinate(
-          candles[block.index].time as UTCTimestamp,
+        }
+        drawHorizontalLine(
+          vp.poc,
+          `POC (${String(vp.source ?? "unknown")})`,
+          "#eab308",
+          false,
+          2,
         );
-        const topRaw = series.priceToCoordinate(block.top);
-        const bottomRaw = series.priceToCoordinate(block.bottom);
-        if (topRaw == null || bottomRaw == null || xRaw == null) continue;
-
-        const left = Math.max(0, xRaw as unknown as number);
-        if (left >= right) continue;
-        const yTop = topRaw as unknown as number;
-        const yBottom = bottomRaw as unknown as number;
-        const bullish = block.type === "bullish";
-        const color = bullish ? "#10b981" : "#f43f5e";
-        const zone = document.createElement("div");
-
-        zone.style.position = "absolute";
-        zone.style.left = `${left}px`;
-        zone.style.top = `${Math.min(yTop, yBottom)}px`;
-        zone.style.width = `${right - left}px`;
-        zone.style.height = `${Math.max(2, Math.abs(yBottom - yTop))}px`;
-        zone.style.background = bullish
-          ? "rgba(16,185,129,0.10)"
-          : "rgba(244,63,94,0.10)";
-        zone.style.borderTop = `1px solid ${color}`;
-        zone.style.borderBottom = `1px solid ${color}`;
-        zone.style.pointerEvents = "none";
-        zone.style.zIndex = "1";
-        host.appendChild(zone);
-
-        const label = document.createElement("span");
-        label.textContent = bullish ? "BULLISH OB" : "BEARISH OB";
-        label.style.position = "absolute";
-        label.style.left = `${left + 4}px`;
-        label.style.top = `${Math.min(yTop, yBottom) + 2}px`;
-        label.style.color = color;
-        label.style.fontSize = "9px";
-        label.style.fontWeight = "800";
-        label.style.pointerEvents = "none";
-        label.style.zIndex = "2";
-        host.appendChild(label);
+        drawHorizontalLine(vp.vah, "VAH", "#eab308", true, 1);
+        drawHorizontalLine(vp.val, "VAL", "#eab308", true, 1);
       }
-    };
+    }
 
-    const drawTrendlines = () => {
-      const swings = detectSwingPoints(candles, 2);
-      const drawTrendline = (
-        kind: "high" | "low",
-        labelText: string,
-        color: string,
-        rising: boolean,
-      ) => {
-        const points = swings.filter((point) => point.kind === kind).slice(-2);
-        if (points.length < 2) return;
-
-        const [first, second] = points;
-        if (
-          (rising && second.price <= first.price) ||
-          (!rising && second.price >= first.price) ||
-          second.index <= first.index
-        ) {
-          return;
-        }
-
-        const lastIndex = candles.length - 1;
-        if (lastIndex <= second.index) return;
-        const slope =
-          (second.price - first.price) / (second.index - first.index);
-        const projectedPrice =
-          second.price + slope * (lastIndex - second.index);
-        const endXRaw = timeScale.timeToCoordinate(
-          candles[lastIndex].time as UTCTimestamp,
+    // S&D zones
+    if (L.zones && ov?.sdZones?.length) {
+      for (const z of ov.sdZones) {
+        drawBox(
+          z.top,
+          z.bottom,
+          0,
+          right,
+          z.type === "demand"
+            ? "rgba(16,185,129,0.08)"
+            : "rgba(244,63,94,0.08)",
+          z.type === "demand" ? "#059669" : "#e11d48",
+          { dashed: true, label: `S&D ${z.type.toUpperCase()} (M5)` },
         );
-        const endYRaw = series.priceToCoordinate(projectedPrice);
-        if (endYRaw == null) return;
-
-        let start = first;
-        let startXRaw = timeScale.timeToCoordinate(
-          first.time as UTCTimestamp,
+      }
+    }
+    const m15Zones = (analysis as any)?.mtf?.m15Zones;
+    if (L.zones && Array.isArray(m15Zones) && m15Zones.length) {
+      for (const z of m15Zones) {
+        drawBox(
+          z.top,
+          z.bottom,
+          0,
+          right,
+          z.type === "demand"
+            ? "rgba(16,185,129,0.05)"
+            : "rgba(244,63,94,0.05)",
+          z.type === "demand" ? "#047857" : "#be123c",
+          { dashed: true, label: `S&D ${z.type.toUpperCase()} (M15)` },
         );
-        let startYRaw = series.priceToCoordinate(first.price);
-        if (startXRaw == null || startYRaw == null) {
-          start = second;
-          startXRaw = timeScale.timeToCoordinate(
-            second.time as UTCTimestamp,
-          );
-          startYRaw = series.priceToCoordinate(second.price);
-        }
-        if (startXRaw == null || startYRaw == null) return;
+      }
+    }
 
-        const startX = startXRaw as unknown as number;
-        const startY = startYRaw as unknown as number;
-        const endX =
-          endXRaw == null ? right : (endXRaw as unknown as number);
-        const endY = endYRaw as unknown as number;
-        const line = document.createElement("div");
-        const length = Math.hypot(endX - startX, endY - startY);
+    // FVG
+    if (L.fvg && ov?.fvgs?.length) {
+      for (const f of ov.fvgs as any[]) {
+        const top = Math.max(f.top ?? f.high ?? 0, f.bottom ?? f.low ?? 0);
+        const bottom = Math.min(f.top ?? f.high ?? 0, f.bottom ?? f.low ?? 0);
+        if (!Number.isFinite(top) || !Number.isFinite(bottom) || top === bottom)
+          continue;
+        const bull = (f.direction ?? f.type ?? "bullish") === "bullish";
+        drawBox(
+          top,
+          bottom,
+          0,
+          right,
+          bull ? "rgba(34,197,94,0.10)" : "rgba(239,68,68,0.10)",
+          bull ? "#16a34a" : "#dc2626",
+          { dashed: false, label: `FVG ${bull ? "Bull" : "Bear"}` },
+        );
+      }
+    }
 
-        line.style.position = "absolute";
-        line.style.left = `${startX}px`;
-        line.style.top = `${startY}px`;
-        line.style.width = `${length}px`;
-        line.style.height = "0";
-        line.style.borderTop = `2px dashed ${color}`;
-        line.style.transform = `rotate(${Math.atan2(
-          endY - startY,
-          endX - startX,
-        )}rad)`;
-        line.style.transformOrigin = "0 0";
-        line.style.pointerEvents = "none";
-        line.style.opacity = "0.85";
-        line.style.zIndex = "2";
-        host.appendChild(line);
+    // OB
+    if (L.orderBlocks && ov?.orderBlocks?.length) {
+      for (const o of ov.orderBlocks as any[]) {
+        const top = Math.max(o.top ?? o.high ?? 0, o.bottom ?? o.low ?? 0);
+        const bottom = Math.min(o.top ?? o.high ?? 0, o.bottom ?? o.low ?? 0);
+        if (!Number.isFinite(top) || !Number.isFinite(bottom) || top === bottom)
+          continue;
+        const bull = (o.direction ?? o.type ?? "bullish") === "bullish";
+        drawBox(
+          top,
+          bottom,
+          0,
+          right,
+          bull ? "rgba(59,130,246,0.10)" : "rgba(249,115,22,0.10)",
+          bull ? "#2563eb" : "#ea580c",
+          { dashed: false, label: `OB ${bull ? "Bull" : "Bear"}` },
+        );
+      }
+    }
 
-        const label = document.createElement("span");
-        label.textContent = labelText;
-        label.style.position = "absolute";
-        label.style.left = `${Math.min(right - 100, Math.max(0, endX - 92))}px`;
-        label.style.top = `${endY - 14}px`;
-        label.style.color = color;
-        label.style.fontSize = "9px";
-        label.style.fontWeight = "800";
-        label.style.pointerEvents = "none";
-        label.style.zIndex = "3";
-        host.appendChild(label);
-      };
+    // SMC zones
+    if (L.smcZones && ov?.smcSupplyDemand?.length) {
+      for (const z of ov.smcSupplyDemand as any[]) {
+        const top = Math.max(z.top ?? z.high ?? 0, z.bottom ?? z.low ?? 0);
+        const bottom = Math.min(z.top ?? z.high ?? 0, z.bottom ?? z.low ?? 0);
+        if (!Number.isFinite(top) || !Number.isFinite(bottom) || top === bottom)
+          continue;
+        const isSupply = (z.type ?? z.kind ?? "supply") === "supply";
+        drawBox(top, bottom, 0, right, "rgba(168,85,247,0.08)", "#a855f7", {
+          dashed: true,
+          label: `SMC ${isSupply ? "Supply" : "Demand"}`,
+        });
+      }
+    }
 
-      drawTrendline("low", "RISING SUPPORT", "#8b5cf6", true);
-      drawTrendline("high", "FALLING RESISTANCE", "#f97316", false);
-    };
+    // Sweeps
+    if (L.sweeps && ov?.liquiditySweeps?.length) {
+      for (const s of ov.liquiditySweeps as any[]) {
+        const level = Number(s.level ?? s.price ?? 0);
+        if (!Number.isFinite(level) || level <= 0) continue;
+        const side = s.side ?? s.kind ?? "";
+        const isBuySide = side === "buy_side" || side === "high";
+        drawPriceMarker(
+          level,
+          `${isBuySide ? "BSL" : "SSL"} sweep${s.reclaimed ? " ✓" : ""}`,
+          "#8b5cf6",
+          isBuySide ? "down" : "up",
+          Math.max(0, right - 200),
+        );
+      }
+    }
 
-    addChartLegend();
-    drawTrendlines();
-    drawOrderBlocks();
-    drawVolumeProfile(overlaysRef.current?.volumeProfile);
+    // Pools
+    if (L.liquidityPools && ov?.liquidityZones?.length) {
+      for (const z of ov.liquidityZones as any[]) {
+        const price =
+          typeof z.price === "number"
+            ? z.price
+            : typeof z.top === "number" && typeof z.bottom === "number"
+              ? (z.top + z.bottom) / 2
+              : typeof z.top === "number"
+                ? z.top
+                : typeof z.bottom === "number"
+                  ? z.bottom
+                  : null;
+        if (price == null || !Number.isFinite(price)) continue;
+        const kind = (z.side ?? z.kind ?? z.type ?? "")
+          .toString()
+          .toLowerCase();
+        const isBsl =
+          kind.includes("buy") ||
+          kind.includes("high") ||
+          kind === "bsl";
+        drawHorizontalLine(
+          price,
+          isBsl ? "BSL pool" : "SSL pool",
+          "#7c3aed",
+          true,
+          1,
+        );
+      }
+    }
 
+    // BOS/CHoCH
+    if (L.structure && ov?.structure?.events?.length) {
+      for (const ev of ov.structure.events) {
+        const level = Number(ev.level ?? 0);
+        if (!Number.isFinite(level) || level <= 0) continue;
+        const isBull = ev.direction === "bullish";
+        drawHorizontalLine(
+          level,
+          `${ev.type} ${isBull ? "Bull" : "Bear"}`,
+          isBull ? "#0ea5e9" : "#f97316",
+          true,
+          1,
+        );
+      }
+    }
+
+    // Premium / Discount
+    if (L.premiumDiscount && ov?.premiumDiscount) {
+      const pd = ov.premiumDiscount;
+      drawBox(
+        pd.rangeHigh,
+        pd.rangeLow,
+        0,
+        right,
+        "rgba(148,163,184,0.06)",
+        "rgba(148,163,184,0.40)",
+        { dashed: false },
+      );
+      drawHorizontalLine(pd.equilibrium, "EQ 50%", "#94a3b8", true, 1);
+      drawHorizontalLine(pd.oteHigh, "OTE high", "#22d3ee", true, 1);
+      drawHorizontalLine(pd.oteLow, "OTE low", "#22d3ee", true, 1);
+    }
+
+    // Pivots
+    if (L.pivots && ov?.pivots) {
+      const p = ov.pivots;
+      const rows: Array<[string, number, string]> = [
+        ["PP", p.pp, "#f59e0b"],
+        ["R1", p.r1, "#dc2626"],
+        ["R2", p.r2, "#dc2626"],
+        ["R3", p.r3, "#dc2626"],
+        ["S1", p.s1, "#16a34a"],
+        ["S2", p.s2, "#16a34a"],
+        ["S3", p.s3, "#16a34a"],
+      ];
+      for (const [label, price, color] of rows) {
+        drawHorizontalLine(price, `Pivot ${label}`, color, true, 1);
+      }
+    }
+
+    // Sessions
+    if (L.sessions && ov?.sessions?.length) {
+      for (const s of ov.sessions) {
+        drawBox(
+          s.high,
+          s.low,
+          0,
+          right,
+          s.name === "london"
+            ? "rgba(59,130,246,0.06)"
+            : s.name === "ny"
+              ? "rgba(251,146,60,0.06)"
+              : "rgba(148,163,184,0.05)",
+          "rgba(148,163,184,0.35)",
+          { dashed: true, label: `Session ${s.name.toUpperCase()}` },
+        );
+      }
+    }
+
+    // Signal setup + Fib + Entry/SL/TPs
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
-
       const isLong = setup.direction === "long";
-      const entryColor = isLong
-        ? theme.dark
-          ? "#34d399"
-          : "#047857"
-        : theme.dark
-          ? "#fb7185"
-          : "#be123c";
 
       const levels = getApaLevels(setup);
-
-      // Draw APA horizontal structure and liquidity levels.
       for (const level of levels) {
         drawHorizontalLine(
           level.price,
@@ -717,93 +766,63 @@ export function LiveChart({
         );
       }
 
-      // Draw the APA point-of-interest area.
       if (
         setup.zone &&
         Number.isFinite(setup.zone.top) &&
         Number.isFinite(setup.zone.bottom)
       ) {
-        const yTopRaw = series.priceToCoordinate(setup.zone.top);
-        const yBottomRaw = series.priceToCoordinate(setup.zone.bottom);
-
-        if (yTopRaw != null && yBottomRaw != null) {
-          const yTop = yTopRaw as unknown as number;
-          const yBottom = yBottomRaw as unknown as number;
-
-          const box = document.createElement("div");
-
-          box.style.position = "absolute";
-          box.style.left = "0";
-          box.style.width = `${right}px`;
-          box.style.top = `${Math.min(yTop, yBottom)}px`;
-          box.style.height = `${Math.max(
-            2,
-            Math.abs(yBottom - yTop),
-          )}px`;
-          box.style.background = isLong
+        drawBox(
+          setup.zone.top,
+          setup.zone.bottom,
+          0,
+          right,
+          isLong
             ? "rgba(16,185,129,0.12)"
-            : "rgba(244,63,94,0.12)";
-          box.style.border = `1px dashed ${
-            isLong ? "#059669" : "#e11d48"
-          }`;
-          box.style.pointerEvents = "none";
+            : "rgba(244,63,94,0.12)",
+          isLong ? "#059669" : "#e11d48",
+          { dashed: true, label: `POI ${isLong ? "Demand" : "Supply"}` },
+        );
+      }
 
-          host.appendChild(box);
+      const fib = setup.fibonacci;
+      if (fib) {
+        const fibRows: Array<[string, any, string]> = [
+          ["Fib 0.5", fib.ret_0_5, "#94a3b8"],
+          ["Fib 0.618", fib.ret_0_618, "#94a3b8"],
+          ["Fib 1.272", fib.ext_1_272, "#0d9488"],
+          ["Fib 1.618", fib.ext_1_618, "#0d9488"],
+          ["Fib 2.0", fib.ext_2_0, "#0284c7"],
+          ["Fib 2.618", fib.ext_2_618, "#0284c7"],
+        ];
+        for (const [label, price, color] of fibRows) {
+          if (typeof price === "number") {
+            drawHorizontalLine(price, label, color, true, 1);
+          }
         }
       }
 
-      const targetLevels = [
-        {
-          price: setup.takeProfit1Price,
-          label: "TP",
-          color: "#0d9488",
-        },
-        {
-          price: setup.takeProfit2Price,
-          label: "TP2",
-          color: "#0d9488",
-        },
-        {
-          price: setup.takeProfit3Price,
-          label: "TP3",
-          color: "#0284c7",
-        },
-      ]
-        .filter(
-          (level) =>
-            typeof level.price === "number" && Number.isFinite(level.price),
-        )
-        .filter(
-          (level, index, levels) =>
-            levels.findIndex((candidate) => candidate.price === level.price) ===
-            index,
-        );
-      const furthestTarget = targetLevels[targetLevels.length - 1]?.price;
+      const tp1 = setup.takeProfit1Price;
+      const tp2 = setup.takeProfit2Price ?? tp1;
+      const tp3 = setup.takeProfit3Price ?? tp2;
+      const tp4 = setup.takeProfit4Price ?? tp3;
 
       const yEntryRaw = series.priceToCoordinate(setup.entryPrice);
       const ySLRaw = series.priceToCoordinate(setup.stopLossPrice);
-      const yTargetRaw =
-        furthestTarget == null
-          ? null
-          : series.priceToCoordinate(furthestTarget);
+      const yTP3Raw = series.priceToCoordinate(tp3);
 
       const yEntry =
         yEntryRaw == null ? null : (yEntryRaw as unknown as number);
-
-      const ySL =
-        ySLRaw == null ? null : (ySLRaw as unknown as number);
-
-      const yTarget =
-        yTargetRaw == null ? null : (yTargetRaw as unknown as number);
+      const ySL = ySLRaw == null ? null : (ySLRaw as unknown as number);
+      const yTP3 = yTP3Raw == null ? null : (yTP3Raw as unknown as number);
 
       if (yEntry != null && ySL != null) {
         const boxLeft = Math.max(0, right * 0.42);
         const boxWidth = Math.max(90, right * 0.42);
 
-        if (yTarget != null) {
+        if (yTP3 != null) {
           drawPositionBox(
             yEntry,
-            yTarget,
+            yTP3,
             boxLeft,
             boxWidth,
             isLong
@@ -822,50 +841,24 @@ export function LiveChart({
           "#64748b",
         );
 
-        if (setup.fibonacci) {
-          drawHorizontalLine(
-            setup.fibonacci.ret_0_5,
-            "Fib 0.5 retracement",
-            "#8b5cf6",
-            true,
-            1,
-          );
-          drawHorizontalLine(
-            setup.fibonacci.ret_0_618,
-            "Fib 0.618 retracement",
-            "#a78bfa",
-            true,
-            1,
-          );
-        }
-
         drawHorizontalLine(
           setup.entryPrice,
-          `${isLong ? "BUY LIMIT" : "SELL LIMIT"}${
-            setup.setupStatus === "provisional" ? " · PROVISIONAL" : ""
-          }`,
-          entryColor,
+          isLong ? "BUY LIMIT" : "SELL LIMIT",
+          "#111827",
           false,
           2,
           boxLeft,
           boxWidth,
         );
-
-        for (const target of targetLevels) {
-          drawHorizontalLine(
-            target.price,
-            target.label,
-            target.color,
-            true,
-            1,
-            boxLeft,
-            boxWidth,
-          );
+        drawHorizontalLine(tp1, "TP1", "#0d9488", true, 1, boxLeft, boxWidth);
+        drawHorizontalLine(tp2, "TP2", "#0d9488", true, 1, boxLeft, boxWidth);
+        drawHorizontalLine(tp3, "TP3", "#0284c7", true, 1, boxLeft, boxWidth);
+        if (tp4 !== tp3) {
+          drawHorizontalLine(tp4, "TP4", "#0284c7", true, 1, boxLeft, boxWidth);
         }
-
         drawHorizontalLine(
           setup.stopLossPrice,
-          "SIM SL",
+          "SL",
           "#dc2626",
           true,
           1,
@@ -874,19 +867,15 @@ export function LiveChart({
         );
       }
     }
-  }, [selectedPair]);
+  }, [selectedPair, analysis]);
 
   useEffect(() => {
     if (!containerRef.current) return;
-
     const theme = palette();
 
     const chart = createChart(containerRef.current, {
       layout: {
-        background: {
-          type: ColorType.Solid,
-          color: theme.bg,
-        },
+        background: { type: ColorType.Solid, color: theme.bg },
         textColor: theme.text,
         fontFamily:
           "var(--font-inter), ui-sans-serif, system-ui, sans-serif",
@@ -895,9 +884,7 @@ export function LiveChart({
         vertLines: { color: theme.grid },
         horzLines: { color: theme.grid },
       },
-      crosshair: {
-        mode: CrosshairMode.Normal,
-      },
+      crosshair: { mode: CrosshairMode.Normal },
       width: containerRef.current.clientWidth,
       height: containerRef.current.clientHeight || 480,
       timeScale: {
@@ -905,9 +892,7 @@ export function LiveChart({
         secondsVisible: false,
         borderColor: theme.border,
       },
-      rightPriceScale: {
-        borderColor: theme.border,
-      },
+      rightPriceScale: { borderColor: theme.border },
     });
 
     const candleSeries = chart.addCandlestickSeries({
@@ -936,38 +921,26 @@ export function LiveChart({
           height: containerRef.current.clientHeight,
         });
       }
-
       drawBoxes();
     });
-
     resizeObserver.observe(containerRef.current);
 
     const themeObserver = new MutationObserver(() => {
       const next = palette();
-
       chart.applyOptions({
         layout: {
-          background: {
-            type: ColorType.Solid,
-            color: next.bg,
-          },
+          background: { type: ColorType.Solid, color: next.bg },
           textColor: next.text,
         },
         grid: {
           vertLines: { color: next.grid },
           horzLines: { color: next.grid },
         },
-        rightPriceScale: {
-          borderColor: next.border,
-        },
-        timeScale: {
-          borderColor: next.border,
-        },
+        rightPriceScale: { borderColor: next.border },
+        timeScale: { borderColor: next.border },
       } as any);
-
       drawBoxes();
     });
-
     themeObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ["class"],
@@ -977,7 +950,6 @@ export function LiveChart({
       resizeObserver.disconnect();
       themeObserver.disconnect();
       chart.remove();
-
       candlesReadyRef.current = false;
       chartRef.current = null;
       candleSeriesRef.current = null;
@@ -986,38 +958,32 @@ export function LiveChart({
   }, [drawBoxes]);
 
   useEffect(() => {
-    let cancelled = false;
+    drawBoxes();
+  }, [layers, drawBoxes]);
 
+  useEffect(() => {
+    let cancelled = false;
     const load = async (fit: boolean) => {
       const series = candleSeriesRef.current;
-
       if (!series) return;
 
       if (fit) {
         analysisControllerRef.current?.abort();
         analysisControllerRef.current = null;
-
         analysisSequenceRef.current += 1;
-
         setAnalyzing(false);
         setTickStatus("connecting");
         setLastTickAt(null);
-
         setLoading(true);
         setError(null);
         setAnalysis(null);
         setAnalyzeError(null);
-
         activeSetupRef.current = [];
         candlesReadyRef.current = false;
-
         clearChartVisuals();
-
         candlesRef.current = [];
         overlaysRef.current = null;
-
         series.setData([]);
-
         setCandleCount(0);
         setLastPrice(null);
         setPrevClose(null);
@@ -1030,24 +996,17 @@ export function LiveChart({
           )}&tf=${timeframe}&overlays=1`,
           { cache: "no-store" },
         );
-
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
-
         if (cancelled) return;
 
         const candles: Candle[] = json.candles ?? [];
-
         if (candles.length === 0) {
           if (fit) {
             setError("No candle data returned");
             setCandleCount(0);
             setLoading(false);
           }
-
           return;
         }
 
@@ -1055,9 +1014,7 @@ export function LiveChart({
           json.overlays ?? computeOverlays(selectedPair, candles);
 
         candlesReadyRef.current = false;
-
         clearChartVisuals();
-
         candlesRef.current = candles;
         overlaysRef.current = ov;
 
@@ -1071,32 +1028,21 @@ export function LiveChart({
           })),
         );
 
-        if (fit) {
-          chartRef.current?.timeScale().fitContent();
-        }
+        if (fit) chartRef.current?.timeScale().fitContent();
 
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
             if (cancelled) return;
-
             candlesReadyRef.current = true;
-
             drawBoxes();
-
             lastOverlayAtRef.current = Date.now();
-
             setLastPrice(candles[candles.length - 1].close);
-
             setPrevClose(
-              candles.length > 1
-                ? candles[candles.length - 2].close
-                : null,
+              candles.length > 1 ? candles[candles.length - 2].close : null,
             );
-
             setCandleCount(candles.length);
             setLastUpdate(new Date());
             setLoading(false);
-
             onDataLoadedRef.current?.({
               pair: selectedPair,
               timeframe,
@@ -1107,9 +1053,7 @@ export function LiveChart({
       } catch (e: any) {
         if (!cancelled && fit) {
           candlesReadyRef.current = false;
-
           clearChartVisuals();
-
           setError(e?.message || "Failed to load candles");
           setCandleCount(0);
           setLoading(false);
@@ -1118,46 +1062,28 @@ export function LiveChart({
     };
 
     load(true);
-
     const reload = setInterval(() => load(false), 120000);
-
     return () => {
       cancelled = true;
       clearInterval(reload);
     };
-  }, [
-    selectedPair,
-    timeframe,
-    drawBoxes,
-    clearChartVisuals,
-  ]);
+  }, [selectedPair, timeframe, drawBoxes, clearChartVisuals]);
 
   const runAnalyze = useCallback(
     async (silent: boolean) => {
       if (analyzing || loading || error || candleCount === 0) return;
-
       if (!silent && !feedFresh) return;
 
       analysisControllerRef.current?.abort();
-
       const controller = new AbortController();
-
       const sequence = ++analysisSequenceRef.current;
-
       analysisControllerRef.current = controller;
 
       const pair = selectedPair;
       const tf = timeframe;
 
-      const timeout = setTimeout(
-        () => controller.abort(),
-        45000,
-      );
-
-      if (!silent) {
-        setAnalyzing(true);
-      }
-
+      const timeout = setTimeout(() => controller.abort(), 45000);
+      if (!silent) setAnalyzing(true);
       setAnalyzeError(null);
 
       const showResult = (data: any) => {
@@ -1171,14 +1097,11 @@ export function LiveChart({
               : [];
 
         activeSetupRef.current = returnedSignals
-          .filter((signal: any) =>
-            Number.isFinite(signal?.entryPrice),
-          )
+          .filter((signal: any) => Number.isFinite(signal?.entryPrice))
           .map((signal: any) => {
             const direction =
               signal.direction === "short" ? "short" : "long";
-
-            const normalized = {
+            return {
               ...signal,
               pair,
               direction,
@@ -1187,8 +1110,6 @@ export function LiveChart({
                 direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
               simulatedOnly: true,
             };
-
-            return normalized;
           });
 
         drawBoxes();
@@ -1200,6 +1121,7 @@ export function LiveChart({
             analysis: data.analysis,
             signal: data.signal,
             signals: returnedSignals,
+            mtf: data.mtf,
             pair,
             timeframe: tf,
           });
@@ -1210,7 +1132,6 @@ export function LiveChart({
             data.signal ?? null,
             data.message ?? "",
           );
-
           speakVoice(narration.message, { rate: 1.05 });
         }
       };
@@ -1218,19 +1139,12 @@ export function LiveChart({
       try {
         const res = await fetch("/api/analyze-chart", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
+          headers: { "Content-Type": "application/json" },
           signal: controller.signal,
-          body: JSON.stringify({
-            pair,
-            timeframe: tf,
-            autoSave: silent,
-          }),
+          body: JSON.stringify({ pair, timeframe: tf, autoSave: silent }),
         });
 
         const responseText = await res.text();
-
         const data = responseText
           ? (() => {
               try {
@@ -1251,51 +1165,42 @@ export function LiveChart({
                 `Analysis failed (HTTP ${res.status}).`,
             );
           }
-
           return;
         }
-
         if (!data) {
           if (!silent) {
             setAnalyzeError(
               "The analysis service returned an invalid response.",
             );
           }
-
           return;
         }
 
         if (data.status === "neutral") {
           setAnalyzeError(null);
-
           if (!silent) {
             activeSetupRef.current = [];
-
             drawBoxes();
-
             setAnalysis({
               status: "neutral",
               message: data.message,
               analysis: data.analysis,
               signal: null,
               signals: [],
+              mtf: data.mtf,
               pair,
               timeframe: tf,
             });
           }
-
           if (voiceEnabledRef.current && voiceSupported && !silent) {
             const narration = generateAnalysisNarration(
               null,
               data.message ?? "No valid APA setup.",
             );
-
             speakVoice(narration.message, { rate: 1.05 });
           }
-
           return;
         }
-
         if (data.status !== "signal") {
           if (!silent) {
             setAnalyzeError(
@@ -1303,14 +1208,11 @@ export function LiveChart({
                 "The analysis service returned an invalid response.",
             );
           }
-
           return;
         }
-
         showResult(data);
       } catch (e: any) {
         if (sequence !== analysisSequenceRef.current) return;
-
         if (!silent) {
           setAnalyzeError(
             e?.name === "AbortError"
@@ -1320,13 +1222,9 @@ export function LiveChart({
         }
       } finally {
         clearTimeout(timeout);
-
         if (sequence === analysisSequenceRef.current) {
           analysisControllerRef.current = null;
-
-          if (!silent) {
-            setAnalyzing(false);
-          }
+          if (!silent) setAnalyzing(false);
         }
       }
     },
@@ -1352,7 +1250,6 @@ export function LiveChart({
     (price: number, source: string) => {
       const series = candleSeriesRef.current;
       const candles = candlesRef.current;
-
       if (
         !series ||
         candles.length === 0 ||
@@ -1363,35 +1260,26 @@ export function LiveChart({
       }
 
       const last = candles[candles.length - 1];
-
-      if (
-        last.close > 0 &&
-        Math.abs(price - last.close) / last.close > 0.02
-      ) {
+      if (last.close > 0 && Math.abs(price - last.close) / last.close > 0.02) {
         setTickStatus("stale");
         return false;
       }
 
       const bucket = TF_SECONDS[timeframe] ?? 3600;
-
       const now = Math.floor(Date.now() / 1000);
-
       const barTime = Math.floor(now / bucket) * bucket;
-
       const lastBucket = Math.floor(last.time / bucket) * bucket;
 
       if (lastBucket > barTime) {
         setTickStatus("stale");
         return false;
       }
-
       if (now - last.time >= bucket * 3) {
         setTickStatus("stale");
         return false;
       }
 
       const startedNewBar = barTime > lastBucket;
-
       let bar: Candle;
 
       if (startedNewBar) {
@@ -1404,18 +1292,13 @@ export function LiveChart({
           volume: 0,
           is_green: price >= last.close,
         };
-
         candles.push(bar);
-
-        if (candles.length > 400) {
-          candles.shift();
-        }
+        if (candles.length > 400) candles.shift();
       } else {
         last.close = price;
         last.high = Math.max(last.high, price);
         last.low = Math.min(last.low, price);
         last.is_green = last.close >= last.open;
-
         bar = last;
       }
 
@@ -1433,28 +1316,16 @@ export function LiveChart({
       }
 
       const nowMs = Date.now();
-
-      if (
-        startedNewBar ||
-        nowMs - lastOverlayAtRef.current >= 1000
-      ) {
-        const ov = computeOverlays(selectedPair, candles);
-
-        overlaysRef.current = ov;
-
+      if (startedNewBar || nowMs - lastOverlayAtRef.current >= 1000) {
+        overlaysRef.current = computeOverlays(selectedPair, candles);
         lastOverlayAtRef.current = nowMs;
-
         drawBoxes();
       }
 
       setLastPrice(price);
-
       setPrevClose(
-        candles.length > 1
-          ? candles[candles.length - 2].close
-          : bar.open,
+        candles.length > 1 ? candles[candles.length - 2].close : bar.open,
       );
-
       setTickSource(source);
       setTickStatus("live");
       setLastTickAt(new Date(nowMs));
@@ -1463,7 +1334,6 @@ export function LiveChart({
 
       if (voiceEnabledRef.current && voiceSupported) {
         const setup = activeSetupRef.current[0] ?? null;
-
         const event = evaluateVoiceTriggers({
           pair: selectedPair,
           price,
@@ -1474,16 +1344,11 @@ export function LiveChart({
           feedFresh: true,
           currentTime: nowMs,
         });
-
-        if (event) {
-          speakVoice(event.message, { rate: 1.05 });
-        }
+        if (event) speakVoice(event.message, { rate: 1.05 });
       }
 
       if (startedNewBar && autoAnalyzeOnCloseRef.current) {
-        setTimeout(() => {
-          runAnalyze(true);
-        }, 1500);
+        setTimeout(() => runAnalyze(true), 1500);
       }
 
       return true;
@@ -1504,49 +1369,29 @@ export function LiveChart({
 
     const poll = async () => {
       if (stopped || inFlight || document.hidden) return;
-
       if (!online || !navigator.onLine) {
         setTickStatus("offline");
         return;
       }
 
       inFlight = true;
-
       const controller = new AbortController();
-
-      const timeout = setTimeout(
-        () => controller.abort(),
-        7000,
-      );
+      const timeout = setTimeout(() => controller.abort(), 7000);
 
       try {
         const res = await fetch(
           `/api/tick?pair=${encodeURIComponent(selectedPair)}`,
-          {
-            cache: "no-store",
-            signal: controller.signal,
-          },
+          { cache: "no-store", signal: controller.signal },
         );
-
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
-
         if (stopped || json?.pair !== selectedPair) return;
 
         const price = Number(json.price);
-
         const fetchedAge = Date.now() - Number(json.fetchedAt);
-
         const sourceAge =
-          json.time != null
-            ? Date.now() - Number(json.time) * 1000
-            : 0;
-
-        const maxSourceAge =
-          json.source === "yahoo" ? 120_000 : 15_000;
+          json.time != null ? Date.now() - Number(json.time) * 1000 : 0;
+        const maxSourceAge = json.source === "yahoo" ? 120_000 : 15_000;
 
         if (
           !Number.isFinite(price) ||
@@ -1558,12 +1403,9 @@ export function LiveChart({
           setTickStatus("stale");
           return;
         }
-
         applyTick(price, json.source ?? "—");
       } catch {
-        if (!stopped) {
-          setTickStatus("stale");
-        }
+        if (!stopped) setTickStatus("stale");
       } finally {
         clearTimeout(timeout);
         inFlight = false;
@@ -1571,9 +1413,7 @@ export function LiveChart({
     };
 
     poll();
-
     const interval = setInterval(poll, TICK_INTERVAL_MS);
-
     return () => {
       stopped = true;
       clearInterval(interval);
@@ -1582,90 +1422,35 @@ export function LiveChart({
 
   const captureCanvas = useCallback((): HTMLCanvasElement | null => {
     const chart = chartRef.current;
-    const chartContainer = containerRef.current;
+    if (!chart) return null;
 
-    if (!chart || !chartContainer) return null;
-
-    const chartRect = chartContainer.getBoundingClientRect();
-    if (chartRect.width <= 0 || chartRect.height <= 0) return null;
-
-    let main: HTMLCanvasElement;
-    try {
-      chart.resize(chartRect.width * 2, chartRect.height * 2, true);
-      main = chart.takeScreenshot();
-    } finally {
-      chart.resize(chartRect.width, chartRect.height, true);
-    }
-
-    const theme = palette();
-    const scale = main.width / chartRect.width;
-    const headerHeight = Math.round(68 * scale);
-    const footerHeight = Math.round(88 * scale);
+    const main = chart.takeScreenshot();
     const canvas = document.createElement("canvas");
     canvas.width = main.width;
-    canvas.height = main.height + headerHeight + footerHeight;
-
+    canvas.height = main.height;
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
 
-    ctx.fillStyle = theme.bg;
+    ctx.fillStyle = palette().bg;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = theme.dark ? "#10231e" : "#f8fafc";
-    ctx.fillRect(0, 0, canvas.width, headerHeight);
-
-    const signal = analysis?.signals?.[0] ?? analysis?.signal ?? null;
-    const direction = signal?.direction === "short" ? "SELL LIMIT" : "BUY LIMIT";
-    const directionColor =
-      signal?.direction === "short"
-        ? theme.dark
-          ? "#fb7185"
-          : "#be123c"
-        : theme.dark
-          ? "#34d399"
-          : "#047857";
-
-    ctx.textBaseline = "middle";
-    ctx.textAlign = "left";
-    ctx.fillStyle = theme.dark ? "#e2efe9" : "#0f172a";
-    ctx.font = `700 ${18 * scale}px sans-serif`;
-    ctx.fillText("TRADEVAULT", 22 * scale, 24 * scale);
-    ctx.fillStyle = theme.text;
-    ctx.font = `600 ${11 * scale}px sans-serif`;
-    ctx.fillText(
-      `${selectedPair}  ·  ${timeframe}  ·  ${new Date().toLocaleString()}`,
-      22 * scale,
-      48 * scale,
-    );
-
-    if (signal) {
-      ctx.textAlign = "right";
-      ctx.fillStyle = directionColor;
-      ctx.font = `800 ${14 * scale}px sans-serif`;
-      ctx.fillText(direction, canvas.width - 22 * scale, 34 * scale);
-      ctx.textAlign = "left";
-    }
-
-    ctx.drawImage(main, 0, headerHeight);
+    ctx.drawImage(main, 0, 0);
 
     const overlayHost = overlayRef.current;
     if (overlayHost) {
       const hostRect = overlayHost.getBoundingClientRect();
-
       if (hostRect.width > 0 && hostRect.height > 0) {
         const scaleX = main.width / hostRect.width;
         const scaleY = main.height / hostRect.height;
-
         ctx.save();
         ctx.beginPath();
-        ctx.rect(0, headerHeight, main.width, main.height);
+        ctx.rect(0, 0, main.width, main.height);
         ctx.clip();
 
         for (const el of Array.from(overlayHost.children)) {
           const rect = el.getBoundingClientRect();
           const style = getComputedStyle(el);
           const x = (rect.left - hostRect.left) * scaleX;
-          const y =
-            (rect.top - hostRect.top) * scaleY + headerHeight;
+          const y = (rect.top - hostRect.top) * scaleY;
           const width = rect.width * scaleX;
           const height = rect.height * scaleY;
 
@@ -1677,19 +1462,14 @@ export function LiveChart({
               ctx.fillStyle = style.backgroundColor;
               ctx.fillRect(x, y, width, height);
             }
-
-            const borderWidth = Math.max(
+            const bw = Math.max(
               1,
               Number.parseFloat(style.borderTopWidth || "0") * scaleX,
             );
-
-            if (
-              style.borderTopStyle &&
-              style.borderTopStyle !== "none"
-            ) {
+            if (style.borderTopStyle && style.borderTopStyle !== "none") {
               ctx.strokeStyle =
                 style.borderTopColor || style.color || "#fff";
-              ctx.lineWidth = borderWidth;
+              ctx.lineWidth = bw;
               ctx.setLineDash(
                 style.borderTopStyle === "dashed"
                   ? [4 * scaleX, 4 * scaleX]
@@ -1698,7 +1478,6 @@ export function LiveChart({
               ctx.strokeRect(x, y, width, height);
               ctx.setLineDash([]);
             }
-
             const textContent = el.textContent || "";
             if (textContent) {
               const fontSize =
@@ -1714,141 +1493,42 @@ export function LiveChart({
             }
           }
         }
-
         ctx.restore();
       }
     }
-
-    const footerTop = headerHeight + main.height;
-    ctx.fillStyle = theme.dark ? "#10231e" : "#f8fafc";
-    ctx.fillRect(0, footerTop, canvas.width, footerHeight);
-    ctx.strokeStyle = theme.border;
-    ctx.lineWidth = Math.max(1, scale);
-    ctx.beginPath();
-    ctx.moveTo(0, footerTop);
-    ctx.lineTo(canvas.width, footerTop);
-    ctx.stroke();
-
-    if (signal) {
-      const levels: Array<{
-        label: string;
-        value: unknown;
-        ratio?: string;
-        color: string;
-      }> = [
-        { label: "ENTRY", value: signal.entryPrice, color: theme.text },
-        { label: "STOP LOSS", value: signal.stopLossPrice, color: directionColor },
-        {
-          label: "TP",
-          value: signal.takeProfit1Price,
-          ratio: signal.riskReward?.[0],
-          color: "#0d9488",
-        },
-      ];
-      if (typeof signal.takeProfit2Price === "number" && signal.takeProfit2Price > 0) {
-        levels.push({
-          label: "TP2",
-          value: signal.takeProfit2Price,
-          ratio: signal.riskReward?.[1],
-          color: "#0d9488",
-        });
-      }
-      if (typeof signal.takeProfit3Price === "number" && signal.takeProfit3Price > 0) {
-        levels.push({
-          label: "TP3",
-          value: signal.takeProfit3Price,
-          ratio: signal.riskReward?.[2],
-          color: "#0284c7",
-        });
-      }
-      const columnWidth = canvas.width / levels.length;
-
-      for (const [index, level] of levels.entries()) {
-        const x = (index + 0.5) * columnWidth;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillStyle = theme.text;
-        ctx.font = `700 ${10 * scale}px sans-serif`;
-        ctx.fillText(level.label, x, footerTop + 20 * scale);
-
-        ctx.fillStyle = level.color;
-        ctx.font = `700 ${14 * scale}px sans-serif`;
-        const price =
-          typeof level.value === "number"
-            ? formatPrice(selectedPair, level.value)
-            : "—";
-        ctx.fillText(price, x, footerTop + 43 * scale);
-
-        if (level.ratio) {
-          ctx.fillStyle = theme.text;
-          ctx.font = `600 ${9 * scale}px sans-serif`;
-          ctx.fillText(`R:R ${level.ratio}`, x, footerTop + 64 * scale);
-        }
-      }
-      ctx.textAlign = "left";
-    } else {
-      ctx.fillStyle = theme.text;
-      ctx.font = `600 ${11 * scale}px sans-serif`;
-      ctx.textBaseline = "middle";
-      ctx.fillText(
-        "Analysis only · No signal levels available",
-        22 * scale,
-        footerTop + 34 * scale,
-      );
-    }
-
     return canvas;
-  }, [analysis, selectedPair, timeframe]);
+  }, []);
 
   const handleScreenshot = async () => {
     setActionError(null);
-
     try {
       const canvas = captureCanvas();
-
       if (!canvas) {
-        setActionError(
-          "Could not capture the chart. Please try again.",
-        );
-
+        setActionError("Could not capture the chart. Please try again.");
         return;
       }
-
       const filename = `${selectedPair.replace(
         "/",
         "",
       )}-${timeframe}-${Date.now()}.png`;
-
       const dataUrl = canvas.toDataURL("image/png");
-
       if (onSaveSnapshot) {
         await onSaveSnapshot(dataUrl, filename);
         return;
       }
-
       const link = document.createElement("a");
-
       link.download = filename;
       link.href = dataUrl;
-
       link.click();
     } catch {
-      setActionError(
-        "Could not save the screenshot. Please try again.",
-      );
+      setActionError("Could not save the screenshot. Please try again.");
     }
   };
 
   const change =
-    lastPrice != null && prevClose != null
-      ? lastPrice - prevClose
-      : null;
-
+    lastPrice != null && prevClose != null ? lastPrice - prevClose : null;
   const changePct =
-    change != null && prevClose
-      ? (change / prevClose) * 100
-      : null;
-
+    change != null && prevClose ? (change / prevClose) * 100 : null;
   const feedLabel =
     !online || !networkOnline
       ? "Offline"
@@ -1859,13 +1539,11 @@ export function LiveChart({
           : "Stale";
 
   const s = analysis?.signal;
-
   const signals = analysis?.signals?.length
     ? analysis.signals
     : s
       ? [s]
       : [];
-
   const isLong = s?.direction === "long";
   const isShort = s?.direction === "short";
 
@@ -1925,7 +1603,6 @@ export function LiveChart({
           ) : (
             <Maximize2 className="h-3.5 w-3.5" />
           )}
-
           {isFullscreen ? "Exit" : "Fullscreen"}
         </button>
 
@@ -1940,7 +1617,6 @@ export function LiveChart({
                     : "bg-warning"
               }`}
             />
-
             <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
               {error
                 ? "Offline"
@@ -1962,7 +1638,6 @@ export function LiveChart({
                 ? formatPrice(selectedPair, lastPrice)
                 : "—"}
             </div>
-
             <div className="flex items-center justify-end gap-1 text-[11px] text-muted-foreground">
               {change != null &&
                 (change >= 0 ? (
@@ -1970,7 +1645,6 @@ export function LiveChart({
                 ) : (
                   <TrendingDown className="h-3 w-3" />
                 ))}
-
               {changePct != null && (
                 <span className="tabular-nums">
                   {changePct >= 0 ? "+" : ""}
@@ -1982,18 +1656,13 @@ export function LiveChart({
         </div>
       </div>
 
-      <div
-        className={`relative flex-1 ${
-          isFullscreen ? "min-h-0" : ""
-        }`}
-      >
+      <div className={`relative flex-1 ${isFullscreen ? "min-h-0" : ""}`}>
         <div
           ref={containerRef}
           className={`relative w-full ${
             isFullscreen ? "h-full" : "h-[380px] md:h-[480px]"
           }`}
         />
-
         <div
           ref={overlayRef}
           className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
@@ -2005,7 +1674,6 @@ export function LiveChart({
             Loading candles…
           </div>
         )}
-
         {error && (
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-card/80 text-sm font-medium text-destructive">
             {error}
@@ -2034,7 +1702,6 @@ export function LiveChart({
           ) : (
             <ScanSearch className="h-4 w-4" />
           )}
-
           {analyzing ? "Analyzing APA…" : "Analyze APA Setup"}
         </button>
 
@@ -2044,7 +1711,6 @@ export function LiveChart({
               onClick={() => {
                 setVoiceEnabled((v) => {
                   const next = !v;
-
                   if (next) {
                     speakVoice(
                       `TradeVault APA analysis assistant activated with ${voiceGender} voice. I will analyze when a new candle closes and announce the analysis result.`,
@@ -2053,7 +1719,6 @@ export function LiveChart({
                   } else {
                     stopVoice();
                   }
-
                   return next;
                 });
               }}
@@ -2068,7 +1733,6 @@ export function LiveChart({
               ) : (
                 <VolumeX className="h-4 w-4" />
               )}
-
               <span
                 className={`h-2 w-2 rounded-full ${
                   voiceEnabled
@@ -2078,7 +1742,6 @@ export function LiveChart({
                     : "bg-muted-foreground"
                 }`}
               />
-
               {voiceEnabled
                 ? voiceSpeaking
                   ? "Speaking…"
@@ -2098,7 +1761,6 @@ export function LiveChart({
                 >
                   ♀ Female
                 </button>
-
                 <button
                   onClick={() => setVoiceGender("male")}
                   className={`px-2.5 py-1.5 text-xs font-semibold transition ${
@@ -2114,12 +1776,46 @@ export function LiveChart({
           </>
         )}
 
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background px-2 py-1.5 text-[11px] font-semibold text-foreground">
+          {(
+            [
+              ["zones", "Zones"],
+              ["fvg", "FVG"],
+              ["orderBlocks", "OB"],
+              ["sweeps", "Sweeps"],
+              ["smcZones", "SMC"],
+              ["liquidityPools", "Pools"],
+              ["structure", "BOS/CHoCH"],
+              ["volumeProfile", "VP"],
+              ["premiumDiscount", "P/D"],
+              ["pivots", "Pivots"],
+              ["sessions", "Sessions"],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() =>
+                setLayers((prev) => ({ ...prev, [key]: !prev[key] }))
+              }
+              className={`rounded px-1.5 py-0.5 transition ${
+                layers[key]
+                  ? "bg-primary text-primary-foreground"
+                  : "bg-muted text-muted-foreground hover:text-foreground"
+              }`}
+              title={`Toggle ${label} on chart`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         <button
           onClick={handleScreenshot}
           className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm font-semibold text-foreground transition hover:bg-accent"
         >
           <Camera className="h-4 w-4" />
-          HD screenshot
+          Screenshot
         </button>
 
         {lastUpdate && (
@@ -2130,8 +1826,9 @@ export function LiveChart({
         )}
       </div>
 
-      <div className="border-t border-border bg-muted/40 px-4 py-2 text-[11px] text-muted-foreground">
-        Analysis only · No orders are placed from this chart. Target levels are estimates, not guarantees.
+      <div className="border-t border-border bg-amber-500/5 px-4 py-2 text-[11px] text-muted-foreground">
+        APA analysis preview only. Entries, stop loss and targets are simulated
+        levels, not executed orders or guaranteed outcomes.
       </div>
 
       {actionError && (
@@ -2153,14 +1850,12 @@ export function LiveChart({
               <h3 className="text-sm font-bold text-foreground">
                 {analysis.pair} · {analysis.timeframe} · APA
               </h3>
-
               <p className="text-xs text-muted-foreground">
                 {signals.length > 1
                   ? `${signals.length} proposed setups`
                   : s?.signalLabel || analysis.message || "No setup"}
               </p>
             </div>
-
             <div
               className={`rounded-full px-3 py-1 text-xs font-bold ${
                 isLong
@@ -2178,7 +1873,6 @@ export function LiveChart({
                     ? "SELL LIMIT"
                     : "NO SETUP"}
             </div>
-
             <button
               onClick={() => {
                 activeSetupRef.current = [];
@@ -2197,7 +1891,6 @@ export function LiveChart({
                 <span className="h-2 w-2 rounded-full bg-amber-500" />
                 No confirmed setup
               </div>
-
               <p className="text-foreground">
                 {analysis.message ||
                   "No valid APA setup is available in the current data."}
@@ -2209,7 +1902,6 @@ export function LiveChart({
             signals.map((signal: any) => {
               const direction =
                 signal.direction === "short" ? "short" : "long";
-
               const label =
                 direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
 
@@ -2218,45 +1910,50 @@ export function LiveChart({
                 value: any;
                 tone: string;
                 suffix?: string;
-                riskReward?: string;
               }> = [
                 {
-                  label: "Entry",
+                  label: "Simulated entry",
                   value: signal.entryPrice,
                   tone: "text-foreground",
                 },
                 {
-                  label: "Stop loss",
+                  label: "Simulated stop loss",
                   value: signal.stopLossPrice,
                   tone: "text-rose-600 dark:text-rose-400",
                 },
-                ...(signal.takeProfit1Price != null && signal.takeProfit1Price > 0
+                ...(signal.takeProfit1Price != null
                   ? [
                       {
-                        label: "TP",
+                        label: "TP1 · structure",
                         value: signal.takeProfit1Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
-                        riskReward: signal.riskReward?.[0],
                       },
                     ]
                   : []),
-                ...(signal.takeProfit2Price != null && signal.takeProfit2Price > 0
+                ...(signal.takeProfit2Price != null
                   ? [
                       {
-                        label: "TP2",
+                        label: "TP2 · liquidity",
                         value: signal.takeProfit2Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
-                        riskReward: signal.riskReward?.[1],
                       },
                     ]
                   : []),
-                ...(signal.takeProfit3Price != null && signal.takeProfit3Price > 0
+                ...(signal.takeProfit3Price != null
                   ? [
                       {
-                        label: "TP3",
+                        label: "TP3 · extension",
                         value: signal.takeProfit3Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
-                        riskReward: signal.riskReward?.[2],
+                      },
+                    ]
+                  : []),
+                ...(signal.takeProfit4Price != null
+                  ? [
+                      {
+                        label: "TP4 · extension",
+                        value: signal.takeProfit4Price,
+                        tone: "text-emerald-600 dark:text-emerald-400",
                       },
                     ]
                   : []),
@@ -2270,10 +1967,7 @@ export function LiveChart({
 
               return (
                 <div
-                  key={
-                    signal.setupId ||
-                    `${label}-${signal.entryPrice}`
-                  }
+                  key={signal.setupId || `${label}-${signal.entryPrice}`}
                   className="mb-3 rounded-xl border border-border bg-card p-3"
                 >
                   <div className="mb-2 flex items-center justify-between gap-2">
@@ -2286,39 +1980,12 @@ export function LiveChart({
                     >
                       {label}
                     </span>
-
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
-                        signal.setupStatus === "provisional"
-                          ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
-                          : signal.confidence === "HIGH"
-                          ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-                          : signal.confidence === "MEDIUM"
-                            ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
-                            : "bg-rose-500/10 text-rose-700 dark:text-rose-400"
-                      }`}
-                    >
-                      {signal.setupStatus === "provisional"
-                        ? "PROVISIONAL · NOT CONFIRMED"
-                        : `${signal.confidence || "LOW"} · ${signal.confidenceScore ?? 0}/100`}
-                    </span>
+                    {signal.institutional?.pattern && (
+                      <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-muted-foreground">
+                        APA · {signal.institutional.pattern}
+                      </span>
+                    )}
                   </div>
-
-                  <p className="mb-2 text-[10px] text-muted-foreground">
-                    {signal.setupStatus === "provisional"
-                      ? "Best-available candidate because no confirmed setup passed. Review levels and risk; this is not a probability or a guaranteed trade."
-                      : `Heuristic confluence score, not a probability.${
-                          signal.confidence === "LOW"
-                            ? " Low-confluence fallback; review the evidence before acting."
-                            : ""
-                        }`}
-                  </p>
-
-                  {signal.institutional?.pattern && (
-                    <span className="mb-2 inline-flex rounded-full bg-muted px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-muted-foreground">
-                      APA · {signal.institutional.pattern}
-                    </span>
-                  )}
 
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     {rows.map((item) => (
@@ -2329,7 +1996,6 @@ export function LiveChart({
                         <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                           {item.label}
                         </div>
-
                         <div
                           className={`text-sm font-bold tabular-nums ${item.tone}`}
                         >
@@ -2342,31 +2008,24 @@ export function LiveChart({
                                   Number(item.value),
                                 )}
                         </div>
-                        {item.riskReward && (
-                          <div className="text-[10px] text-muted-foreground">
-                            R:R {item.riskReward}
-                          </div>
-                        )}
                       </div>
                     ))}
                   </div>
 
                   {signal.notes && signal.notes.length > 0 && (
                     <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
-                      {signal.notes.map(
-                        (note: string, i: number) => (
-                          <li
-                            key={i}
-                            className="truncate"
-                            title={note}
-                          >
-                            · {note}
-                          </li>
-                        ),
-                      )}
+                      {signal.notes.map((note: string, i: number) => (
+                        <li key={i} className="truncate" title={note}>
+                          · {note}
+                        </li>
+                      ))}
                     </ul>
                   )}
 
+                  <div className="mt-3 rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-[11px] text-muted-foreground">
+                    Simulation only. This proposal does not place or manage
+                    an order.
+                  </div>
                 </div>
               );
             })}
