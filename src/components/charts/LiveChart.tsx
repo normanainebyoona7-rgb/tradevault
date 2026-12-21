@@ -14,9 +14,13 @@ import {
 import {
   Activity,
   Loader2,
+  Maximize2,
+  Minimize2,
   ScanSearch,
   TrendingDown,
   TrendingUp,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { PAIR_GROUPS, formatPrice } from "@/lib/pairs";
@@ -162,6 +166,9 @@ export function LiveChart({
 
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
 
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState(false);
+
   const [layers, setLayers] = useState({
     zones: true,
     fvg: false,
@@ -178,8 +185,12 @@ export function LiveChart({
   const layersRef = useRef(layers);
   layersRef.current = layers;
 
-  const { supported: voiceSupported, speak: speakVoice } =
-    useSpeechSynthesis("female");
+  const {
+    supported: voiceSupported,
+    speak: speakVoice,
+    stop: stopVoice,
+    speaking: voiceSpeaking,
+  } = useSpeechSynthesis("female");
 
   const feedFresh =
     online &&
@@ -202,6 +213,26 @@ export function LiveChart({
       window.removeEventListener("offline", handleOffline);
     };
   }, []);
+
+  // Body scroll lock + ESC to exit fullscreen
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    if (isFullscreen) {
+      document.body.style.overflow = "hidden";
+    } else {
+      document.body.style.overflow = "";
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && isFullscreen) setIsFullscreen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (typeof document !== "undefined") {
+        document.body.style.overflow = "";
+      }
+    };
+  }, [isFullscreen]);
 
   const clearPriceLines = useCallback(() => {
     for (const entry of priceLinesRef.current) {
@@ -467,7 +498,7 @@ export function LiveChart({
         const boxLeft = Math.max(0, right * 0.55);
         const boxWidth = Math.max(90, right * 0.42);
 
-        // RISK zone: Entry → SL (red)
+        // RISK zone (Entry → SL) — red
         drawPositionBox(
           entryP,
           slP,
@@ -477,7 +508,7 @@ export function LiveChart({
           "#f43f5e",
         );
 
-        // PROFIT zone: Entry → TP4 (cyan, spans the ENTIRE profit range)
+        // PROFIT zone (Entry → TP4) — cyan, spans the full range
         drawPositionBox(
           entryP,
           tp4,
@@ -638,6 +669,21 @@ export function LiveChart({
       priceLinesRef.current = [];
     };
   }, []);
+
+  // Resize chart when fullscreen toggles
+  useEffect(() => {
+    const chart = chartRef.current;
+    const host = containerRef.current;
+    if (!chart || !host) return;
+    const id = setTimeout(() => {
+      chart.applyOptions({
+        width: host.clientWidth,
+        height: host.clientHeight,
+      });
+      drawBoxesRef.current();
+    }, 50);
+    return () => clearTimeout(id);
+  }, [isFullscreen]);
 
   useEffect(() => {
     drawBoxesRef.current();
@@ -952,7 +998,7 @@ export function LiveChart({
         setAnalysis(data);
         drawBoxesRef.current();
 
-        if (voiceSupported) {
+        if (voiceEnabled && voiceSupported) {
           const dir = sig?.direction === "short" ? "short" : "long";
           speakVoice(
             `${sig?.signalLabel ?? dir} at ${formatPrice(pair, sig?.entryPrice ?? 0)}. Stop loss ${formatPrice(pair, sig?.stopLossPrice ?? 0)}. TP1 ${formatPrice(pair, sig?.takeProfit1Price ?? 0)}, TP2 ${formatPrice(pair, sig?.takeProfit2Price ?? 0)}, TP3 ${formatPrice(pair, sig?.takeProfit3Price ?? 0)}, TP4 ${formatPrice(pair, sig?.takeProfit4Price ?? 0)}.`,
@@ -979,6 +1025,7 @@ export function LiveChart({
     candleCount,
     selectedPair,
     timeframe,
+    voiceEnabled,
     voiceSupported,
     speakVoice,
   ]);
@@ -999,10 +1046,14 @@ export function LiveChart({
   const s = analysis?.signal;
   const isLong = s?.direction === "long";
 
+  const wrapperClass = isFullscreen
+    ? "fixed inset-0 z-[100] flex flex-col overflow-hidden bg-card rounded-none border-0"
+    : "overflow-hidden bg-card shadow-card rounded-2xl border border-border";
+
   return (
-    <div className="overflow-hidden bg-card shadow-card rounded-2xl border border-border">
+    <div className={wrapperClass}>
       {/* Header toolbar */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface/60 px-3 py-3">
+      <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface/60 px-3 py-3 shrink-0">
         <select
           value={selectedPair}
           onChange={(e) => {
@@ -1040,6 +1091,55 @@ export function LiveChart({
             </button>
           ))}
         </div>
+
+        {/* FULLSCREEN TOGGLE */}
+        <button
+          onClick={() => setIsFullscreen((v) => !v)}
+          title={isFullscreen ? "Exit fullscreen (Esc)" : "Fullscreen"}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs font-semibold text-foreground hover:bg-accent"
+        >
+          {isFullscreen ? (
+            <Minimize2 className="h-3.5 w-3.5" />
+          ) : (
+            <Maximize2 className="h-3.5 w-3.5" />
+          )}
+          {isFullscreen ? "Exit" : "Fullscreen"}
+        </button>
+
+        {/* AI SPEAK TOGGLE */}
+        {voiceSupported && (
+          <button
+            onClick={() => {
+              setVoiceEnabled((v) => {
+                const next = !v;
+                if (!next) stopVoice();
+                return next;
+              });
+            }}
+            title={voiceEnabled ? "AI speech ON — click to mute" : "AI speech OFF — click to enable"}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+              voiceEnabled
+                ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                : "border-border text-foreground hover:bg-accent"
+            }`}
+          >
+            {voiceEnabled ? (
+              <Volume2 className="h-3.5 w-3.5" />
+            ) : (
+              <VolumeX className="h-3.5 w-3.5" />
+            )}
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                voiceEnabled
+                  ? voiceSpeaking
+                    ? "bg-emerald-500 animate-pulse"
+                    : "bg-emerald-500"
+                  : "bg-muted-foreground"
+              }`}
+            />
+            {voiceEnabled ? "AI ON" : "AI OFF"}
+          </button>
+        )}
 
         <div className="ml-auto flex items-center gap-3">
           <div className="flex items-center gap-1.5">
@@ -1080,10 +1180,16 @@ export function LiveChart({
       </div>
 
       {/* Chart area */}
-      <div className="relative">
+      <div
+        className={`relative ${
+          isFullscreen ? "flex-1 min-h-0" : ""
+        }`}
+      >
         <div
           ref={containerRef}
-          className="relative w-full h-[380px] md:h-[480px]"
+          className={`relative w-full ${
+            isFullscreen ? "h-full" : "h-[380px] md:h-[480px]"
+          }`}
         />
         <div
           ref={overlayRef}
@@ -1103,7 +1209,7 @@ export function LiveChart({
       </div>
 
       {/* Bottom toolbar */}
-      <div className="flex flex-wrap items-center gap-2 border-t border-border bg-surface/60 px-3 py-3">
+      <div className="flex flex-wrap items-center gap-2 border-t border-border bg-surface/60 px-3 py-3 shrink-0">
         <button
           onClick={handleAnalyze}
           disabled={
@@ -1160,14 +1266,14 @@ export function LiveChart({
         )}
       </div>
 
-      {analyzeError && (
-        <div className="border-t border-destructive/30 bg-destructive/5 px-4 py-3 text-sm font-medium text-destructive">
+      {analyzeError && !isFullscreen && (
+        <div className="border-t border-destructive/30 bg-destructive/5 px-4 py-3 text-sm font-medium text-destructive shrink-0">
           {analyzeError}
         </div>
       )}
 
       {/* Analysis Card — LONG + SHORT */}
-      {analysis && s && (
+      {analysis && s && !isFullscreen && (
         <div className="max-h-[500px] overflow-y-auto border-t border-border bg-background px-4 py-4">
           <div className="mb-3 flex items-start justify-between gap-2">
             <div>
