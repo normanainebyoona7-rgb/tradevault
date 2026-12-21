@@ -1,9 +1,4 @@
 // src/app/api/analyze-chart/route.ts
-// POST /api/analyze-chart
-// - timeframe from body, default "15m"
-// - builds MTF context (4H bias / 15m setup / 5m trigger) and calls buildInstitutionalSignal
-// - always returns a signal when candles exist
-
 import { NextResponse } from "next/server";
 import type { Candle } from "@/lib/data/candles";
 import { getCandles } from "@/lib/data/candles";

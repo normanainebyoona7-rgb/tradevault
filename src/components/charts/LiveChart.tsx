@@ -53,12 +53,7 @@ export type ViewerRole = "admin" | "vvip" | "vip" | "free";
 interface ChartSetup {
   pair: string;
   direction: "long" | "short";
-  zone?: {
-    top: number;
-    bottom: number;
-    formedAt: number;
-    type?: string;
-  };
+  zone?: { top: number; bottom: number; formedAt: number; type?: string };
   entryPrice: number;
   stopLossPrice: number;
   takeProfit1Price: number;
@@ -116,7 +111,6 @@ function getApaLevels(setup: ChartSetup): Array<{
   dashed: boolean;
 }> {
   const inst: any = setup.institutional ?? {};
-  const smc: any = inst.smc ?? {};
   const levels: Array<{
     price: number;
     label: string;
@@ -255,25 +249,6 @@ export function LiveChart({
     voiceEnabledRef.current = voiceEnabled;
     autoAnalyzeOnCloseRef.current = voiceEnabled;
   }, [voiceEnabled]);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const handleOrientationChange = async () => {
-      try {
-        if (isFullscreen) {
-          if (screen.orientation && (screen.orientation as any).lock) {
-            await (screen.orientation as any).lock("landscape");
-          }
-        } else if (
-          screen.orientation &&
-          (screen.orientation as any).unlock
-        ) {
-          (screen.orientation as any).unlock();
-        }
-      } catch {}
-    };
-    handleOrientationChange();
-  }, [isFullscreen]);
 
   const feedFresh =
     online &&
@@ -462,22 +437,6 @@ export function LiveChart({
         );
       }
     }
-    const m15Zones = (analysis as any)?.mtf?.m15Zones;
-    if (L.zones && Array.isArray(m15Zones) && m15Zones.length) {
-      for (const z of m15Zones) {
-        drawBox(
-          z.top,
-          z.bottom,
-          0,
-          right,
-          z.type === "demand"
-            ? "rgba(16,185,129,0.05)"
-            : "rgba(244,63,94,0.05)",
-          z.type === "demand" ? "#047857" : "#be123c",
-          { dashed: true, label: `S&D ${z.type.toUpperCase()} (M15)` },
-        );
-      }
-    }
 
     // FVG
     if (L.fvg && ov?.fvgs?.length) {
@@ -519,7 +478,7 @@ export function LiveChart({
       }
     }
 
-    // Signal setup boxes
+    // Signal setup + Fibonacci + Entry/SL/TPs
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
@@ -549,6 +508,25 @@ export function LiveChart({
           isLong ? "#059669" : "#e11d48",
           { dashed: true, label: `POI ${isLong ? "Demand" : "Supply"}` },
         );
+      }
+
+      // Fibonacci ladder
+      const fib = setup.fibonacci;
+      if (fib) {
+        const fibRows: Array<[string, any, string]> = [
+          ["Fib 0.5", fib.ret_0_5, "#94a3b8"],
+          ["Fib 0.618", fib.ret_0_618, "#94a3b8"],
+          ["Fib 1.272", fib.ext_1_272, "#0d9488"],
+          ["Fib 1.618", fib.ext_1_618, "#0d9488"],
+          ["Fib 2.0", fib.ext_2_0, "#0284c7"],
+          ["Fib 2.618", fib.ext_2_618, "#0284c7"],
+          ["Fib 4.236", fib.ext_4_236, "#7c3aed"],
+        ];
+        for (const [label, price, color] of fibRows) {
+          if (typeof price === "number" && Number.isFinite(price)) {
+            drawHorizontalLine(price, label, color, true, 1);
+          }
+        }
       }
 
       const tp1 = setup.takeProfit1Price;
@@ -598,10 +576,14 @@ export function LiveChart({
           boxLeft,
           boxWidth,
         );
-        drawHorizontalLine(tp1, "TP1", "#0d9488", true, 1, boxLeft, boxWidth);
-        if (tp2 != null) drawHorizontalLine(tp2, "TP2", "#0d9488", true, 1);
-        if (tp3 != null) drawHorizontalLine(tp3, "TP3", "#0284c7", true, 1);
-        if (tp4 != null) drawHorizontalLine(tp4, "TP4", "#0284c7", true, 1);
+        if (tp1 != null)
+          drawHorizontalLine(tp1, "TP1 (1.272)", "#0d9488", true, 1, boxLeft, boxWidth);
+        if (tp2 != null)
+          drawHorizontalLine(tp2, "TP2 (1.618)", "#0d9488", true, 1, boxLeft, boxWidth);
+        if (tp3 != null)
+          drawHorizontalLine(tp3, "TP3 (2.618)", "#0284c7", true, 1, boxLeft, boxWidth);
+        if (tp4 != null)
+          drawHorizontalLine(tp4, "TP4 (4.236)", "#7c3aed", true, 1, boxLeft, boxWidth);
         drawHorizontalLine(
           setup.stopLossPrice,
           "SL",
@@ -991,6 +973,7 @@ export function LiveChart({
                 takeProfit4Price: sig.takeProfit4Price,
                 signalLabel: sig.signalLabel,
                 zone: sig.zone,
+                fibonacci: sig.fibonacci,
                 institutional: sig.institutional,
               },
             ]
@@ -1202,15 +1185,15 @@ export function LiveChart({
       )}
 
       {/* Analysis Card */}
-      {analysis && (
+      {analysis && s && (
         <div className="max-h-[500px] overflow-y-auto border-t border-border bg-background px-4 py-4">
           <div className="mb-3 flex items-start justify-between gap-2">
             <div>
               <h3 className="text-sm font-bold text-foreground">
-                {analysis.pair} · {analysis.timeframe} · PA + SMC
+                {analysis.pair} · {analysis.timeframe} · PA + SMC + Fib
               </h3>
               <p className="text-xs text-muted-foreground">
-                {s?.signalLabel || analysis.message || "No setup"}
+                {s.signalLabel || analysis.message || "No setup"}
               </p>
             </div>
             <button
@@ -1225,69 +1208,87 @@ export function LiveChart({
             </button>
           </div>
 
-          {s && (
-            <div className="rounded-xl border border-border bg-card p-3">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <span
-                  className={`text-sm font-extrabold ${
-                    isLong
-                      ? "text-emerald-600 dark:text-emerald-400"
-                      : "text-rose-600 dark:text-rose-400"
-                  }`}
-                >
-                  {s.signalLabel}
-                </span>
-                <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-bold uppercase">
-                  {s.confidence || "MEDIUM"}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                <div className="rounded-lg border border-border bg-background px-3 py-2">
-                  <div className="text-[10px] font-semibold uppercase text-muted-foreground">
-                    Entry
-                  </div>
-                  <div className="text-sm font-bold tabular-nums">
-                    {formatPrice(analysis.pair, s.entryPrice)}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-border bg-background px-3 py-2">
-                  <div className="text-[10px] font-semibold uppercase text-muted-foreground">
-                    Stop Loss
-                  </div>
-                  <div className="text-sm font-bold tabular-nums text-rose-600">
-                    {formatPrice(analysis.pair, s.stopLossPrice)}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-border bg-background px-3 py-2">
-                  <div className="text-[10px] font-semibold uppercase text-muted-foreground">
-                    TP1
-                  </div>
-                  <div className="text-sm font-bold tabular-nums text-emerald-600">
-                    {formatPrice(analysis.pair, s.takeProfit1Price)}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-border bg-background px-3 py-2">
-                  <div className="text-[10px] font-semibold uppercase text-muted-foreground">
-                    Risk
-                  </div>
-                  <div className="text-sm font-bold tabular-nums">
-                    {s.riskPips} pips
-                  </div>
-                </div>
-              </div>
-
-              {s.notes && s.notes.length > 0 && (
-                <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
-                  {s.notes.map((note: string, i: number) => (
-                    <li key={i} className="truncate" title={note}>
-                      · {note}
-                    </li>
-                  ))}
-                </ul>
-              )}
+          <div className="rounded-xl border border-border bg-card p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span
+                className={`text-sm font-extrabold ${
+                  isLong
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-rose-600 dark:text-rose-400"
+                }`}
+              >
+                {s.signalLabel}
+              </span>
+              <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-bold uppercase">
+                {s.confidence || "MEDIUM"}
+              </span>
             </div>
-          )}
+
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              <div className="rounded-lg border border-border bg-background px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase text-muted-foreground">
+                  Entry
+                </div>
+                <div className="text-sm font-bold tabular-nums">
+                  {formatPrice(analysis.pair, s.entryPrice)}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border bg-background px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase text-muted-foreground">
+                  Stop Loss
+                </div>
+                <div className="text-sm font-bold tabular-nums text-rose-600">
+                  {formatPrice(analysis.pair, s.stopLossPrice)}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border bg-background px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase text-muted-foreground">
+                  TP1 (1.272 Fib)
+                </div>
+                <div className="text-sm font-bold tabular-nums text-emerald-600">
+                  {formatPrice(analysis.pair, s.takeProfit1Price)}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border bg-background px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase text-muted-foreground">
+                  TP2 (1.618 Fib)
+                </div>
+                <div className="text-sm font-bold tabular-nums text-emerald-600">
+                  {s.takeProfit2Price != null
+                    ? formatPrice(analysis.pair, s.takeProfit2Price)
+                    : "—"}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border bg-background px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase text-muted-foreground">
+                  TP3 (2.618 Fib)
+                </div>
+                <div className="text-sm font-bold tabular-nums text-cyan-600">
+                  {s.takeProfit3Price != null
+                    ? formatPrice(analysis.pair, s.takeProfit3Price)
+                    : "—"}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border bg-background px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase text-muted-foreground">
+                  Risk
+                </div>
+                <div className="text-sm font-bold tabular-nums">
+                  {s.riskPips} pips
+                </div>
+              </div>
+            </div>
+
+            {s.notes && s.notes.length > 0 && (
+              <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
+                {s.notes.map((note: string, i: number) => (
+                  <li key={i} className="truncate" title={note}>
+                    · {note}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -1,5 +1,4 @@
 // src/app/api/scanner/run/route.ts
-
 import { NextResponse } from "next/server";
 import {
   getCandlesWithSource,
@@ -136,11 +135,7 @@ export async function GET() {
           successful++;
         } catch (err) {
           skipped++;
-
-          console.error(
-            `[scanner] failed ${pair} ${timeframe}:`,
-            err,
-          );
+          console.error(`[scanner] failed ${pair} ${timeframe}:`, err);
         }
       }
     }
@@ -155,17 +150,10 @@ export async function GET() {
     });
   } catch (error: unknown) {
     const message =
-      error instanceof Error
-        ? error.message
-        : "Scanner failed";
-
+      error instanceof Error ? error.message : "Scanner failed";
     console.error("[scanner] fatal:", error);
-
     return NextResponse.json(
-      {
-        ok: false,
-        error: message,
-      },
+      { ok: false, error: message },
       { status: 500 },
     );
   }
