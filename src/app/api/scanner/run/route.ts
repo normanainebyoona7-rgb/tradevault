@@ -90,8 +90,11 @@ export async function GET() {
           const overlays = computeOverlays(pair, candles);
           const m15Overlays =
             m15.length >= 20 ? computeOverlays(pair, m15) : undefined;
-          const m5Overlays =
-            m5.length >= 20 ? computeOverlays(pair, m5) : undefined;
+
+          // compute m5Overlays for consistency but not passed to the signal input
+          // (m5 candles are only used as "m5" source; the entry timeframe candles
+          //  are the "candles" passed below)
+          void (m5.length >= 20 ? computeOverlays(pair, m5) : undefined);
 
           const mtf: MTFContext = {
             h4Structure,
@@ -120,9 +123,11 @@ export async function GET() {
             mtf,
             h4Candles: h4,
             m15Candles: m15,
-            m5Candles: m5,
             m15Overlays,
-            m5Overlays,
+            // >>> FIX: removed `m5Candles: m5` and `m5Overlays` — not fields
+            // on InstitutionalSignalInput. `candles` + `overlays` ARE the
+            // entry-timeframe (M5 when timeframe=5m) data.
+            // <<<
           });
 
           results.push({
