@@ -1,18 +1,17 @@
 // src/lib/signal.ts
-// Pure Price Action + SMC Multi-Timeframe Engine with Fibonacci Trend TPs
-// - Bias: 4H structure
-// - Setup/Context: 15m structure, FVG, OB, Liquidity
-// - Trigger/Entry: 5m Liquidity Sweep + MSS, or live 5m micro price action
-// - SL: behind swept 5m swing extreme / micro structure
-// - TP1 = 1.272 Fib extension
-// - TP2 = 1.618 Fib extension (Golden Ratio)
-// - TP3 = 2.618 Fib extension (Full Trend Extension)
-// - TP4 = 4.236 Fib extension (Extended Run)
+// Pair-aware PA + SMC MTF engine (4H bias / 15m setup / 5m trigger)
+// - Correct pip size, price decimals, SL buffer, SL floor, min entry distance per asset class
+// - FX majors/minors: 5-digit pip (0.0001; 0.01 for JPY)
+// - XAU/USD (Gold): 2-dec, $0.10 pip, gold-tuned SL buffer ($2.50 / 1.2×ATR5), floor ($4.00 / 1.0×ATR5)
+// - XAG/USD (Silver): 3-dec, $0.01 pip, silver-tuned SL
+// - Oil / indices / crypto: asset-class SL buffer + floor
+// - TP1=1.272, TP2=1.618, TP3=2.618, TP4=4.236 Fib extensions
+// - Order type = LIMIT (pullback) or STOP (breakout) on correct side of live price
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
 import type { VerifiedPrice } from "@/lib/analysis";
-import { pipSize, priceDecimals } from "@/lib/pairs";
+import { priceDecimals } from "@/lib/pairs";
 import { detectMarketStructure, detectSwingPoints } from "@/lib/market-structure";
 import type { SupplyDemandZone } from "@/lib/zone-strategy";
 
@@ -115,6 +114,162 @@ export interface InstitutionalSignalResult {
   notes: string[];
 }
 
+// ===== PAIR / ASSET CLASS CONFIG ===========================================
+
+type AssetClass = "fx" | "jpy" | "gold" | "silver" | "oil" | "index" | "crypto" | "unknown";
+
+interface PairSpec {
+  cls: AssetClass;
+  pipSize: number;         // value of 1 pip for risk calc
+  decimals: number;        // rounding
+  slFloorAtrMul: number;   // minimum SL distance = this * ATR5
+  slFloorAbs: number;      // minimum SL distance = this absolute value
+  slBufferAtrMul: number;  // SL buffer beyond swept extreme = this * ATR5
+  slBufferAbs: number;     // SL buffer beyond swept extreme = this absolute value
+  maxEntryAtrMul: number;  // max entry distance from current price = this * ATR5
+  maxEntryAbs: number;     // max entry distance = this absolute value
+}
+
+function classifyPair(pair: string): PairSpec {
+  const p = pair.toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+  // Gold
+  if (p.includes("XAU")) {
+    return {
+      cls: "gold",
+      pipSize: 0.1,
+      decimals: 2,
+      slFloorAtrMul: 1.0,
+      slFloorAbs: 4.0,
+      slBufferAtrMul: 1.2,
+      slBufferAbs: 2.5,
+      maxEntryAtrMul: 0.45,
+      maxEntryAbs: 1.5,
+    };
+  }
+
+  // Silver
+  if (p.includes("XAG")) {
+    return {
+      cls: "silver",
+      pipSize: 0.01,
+      decimals: 3,
+      slFloorAtrMul: 0.8,
+      slFloorAbs: 0.15,
+      slBufferAtrMul: 1.0,
+      slBufferAbs: 0.10,
+      maxEntryAtrMul: 0.45,
+      maxEntryAbs: 0.20,
+    };
+  }
+
+  // Oil
+  if (p.includes("USOIL") || p.includes("UKOIL") || p.includes("WTI") || p.includes("BRENT")) {
+    return {
+      cls: "oil",
+      pipSize: 0.01,
+      decimals: 2,
+      slFloorAtrMul: 0.8,
+      slFloorAbs: 0.15,
+      slBufferAtrMul: 1.0,
+      slBufferAbs: 0.10,
+      maxEntryAtrMul: 0.45,
+      maxEntryAbs: 0.20,
+    };
+  }
+
+  // Indices
+  if (
+    p.includes("US30") ||
+    p.includes("NAS100") ||
+    p.includes("SPX500") ||
+    p.includes("GER40") ||
+    p.includes("UK100") ||
+    p.includes("JP225") ||
+    p.includes("US500") ||
+    p.includes("USTEC")
+  ) {
+    return {
+      cls: "index",
+      pipSize: 1,
+      decimals: 2,
+      slFloorAtrMul: 0.8,
+      slFloorAbs: 30,
+      slBufferAtrMul: 1.0,
+      slBufferAbs: 20,
+      maxEntryAtrMul: 0.45,
+      maxEntryAbs: 50,
+    };
+  }
+
+  // Crypto
+  if (p.includes("BTC") || p.includes("ETH")) {
+    return {
+      cls: "crypto",
+      pipSize: 1,
+      decimals: 2,
+      slFloorAtrMul: 0.8,
+      slFloorAbs: 80,
+      slBufferAtrMul: 1.0,
+      slBufferAbs: 50,
+      maxEntryAtrMul: 0.45,
+      maxEntryAbs: 100,
+    };
+  }
+
+  // JPY pairs (USD/JPY, EUR/JPY, GBP/JPY, etc.)
+  if (p.includes("JPY")) {
+    return {
+      cls: "jpy",
+      pipSize: 0.01,
+      decimals: 3,
+      slFloorAtrMul: 0.35,
+      slFloorAbs: 0.02, // 2 pips
+      slBufferAtrMul: 0.2,
+      slBufferAbs: 0.015, // 1.5 pips
+      maxEntryAtrMul: 0.45,
+      maxEntryAbs: 0.20, // 20 pips
+    };
+  }
+
+  // FX majors / minors — 5-digit pricing
+  if (
+    p.length === 6 &&
+    !/[0-9]/.test(p) &&
+    p !== "XAUUSD" &&
+    p !== "XAGUSD"
+  ) {
+    return {
+      cls: "fx",
+      pipSize: 0.0001,
+      decimals: 5,
+      slFloorAtrMul: 0.35,
+      slFloorAbs: 0.0002, // 2 pips
+      slBufferAtrMul: 0.2,
+      slBufferAbs: 0.00015, // 1.5 pips
+      maxEntryAtrMul: 0.45,
+      maxEntryAbs: 0.0020, // 20 pips
+    };
+  }
+
+  // Unknown — fallback to FX 5-digit
+  return {
+    cls: "unknown",
+    pipSize: 0.0001,
+    decimals: 5,
+    slFloorAtrMul: 0.35,
+    slFloorAbs: 0.0002,
+    slBufferAtrMul: 0.2,
+    slBufferAbs: 0.00015,
+    maxEntryAtrMul: 0.45,
+    maxEntryAbs: 0.0020,
+  };
+}
+
+function roundToPair(spec: PairSpec, v: number): number {
+  return Number(v.toFixed(spec.decimals));
+}
+
 // ===== UTILS ===============================================================
 
 function calcATR(candles: Candle[], period = 14): number {
@@ -129,10 +284,6 @@ function calcATR(candles: Candle[], period = 14): number {
     );
   }
   return total / period;
-}
-
-function roundTo(pair: string, v: number): number {
-  return Number(v.toFixed(priceDecimals(pair)));
 }
 
 function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
@@ -205,6 +356,7 @@ function detectSweepAndMSS(
   direction: SignalDirection,
   atr5: number,
   currentPrice: number,
+  spec: PairSpec,
 ): SweepMSSResult {
   const empty: SweepMSSResult = {
     found: false,
@@ -305,7 +457,9 @@ function detectSweepAndMSS(
   }
 
   const mssClose = m5[mssCandleIdx].close;
-  const maxDist = atr5 * 0.45;
+
+  // Entry distance from current price — use asset-class cap
+  const maxDist = Math.max(atr5 * spec.maxEntryAtrMul, spec.maxEntryAbs);
   let entry: number;
 
   if (direction === "long") {
@@ -326,7 +480,8 @@ function detectSweepAndMSS(
     if (entry - currentPrice > maxDist) entry = currentPrice + maxDist * 0.5;
   }
 
-  const slBuffer = Math.max(atr5 * 0.2, pipSize("EUR/USD") * 2);
+  // SL buffer beyond the swept extreme — asset-class-aware
+  const slBuffer = Math.max(atr5 * spec.slBufferAtrMul, spec.slBufferAbs);
   const stopLoss =
     direction === "long" ? sweptExtreme - slBuffer : sweptExtreme + slBuffer;
 
@@ -340,7 +495,7 @@ function detectSweepAndMSS(
     mssLevel,
     mssCandleIndex: mssCandleIdx,
     notes: [
-      `5m SMC: swept ${direction === "long" ? "low" : "high"} @ ${sweptLevel.toFixed(5)} → extreme ${sweptExtreme.toFixed(5)} → MSS close @ ${mssClose.toFixed(5)}`,
+      `5m SMC: swept ${direction === "long" ? "low" : "high"} @ ${roundToPair(spec, sweptLevel)} → extreme ${roundToPair(spec, sweptExtreme)} → MSS close @ ${roundToPair(spec, mssClose)}`,
     ],
   };
 }
@@ -352,23 +507,27 @@ function buildNearbyEntry(
   direction: SignalDirection,
   currentPrice: number,
   atr5: number,
+  spec: PairSpec,
 ): { entry: number; stopLoss: number; note: string } {
   const last = m5[m5.length - 1];
   const prev = m5[m5.length - 2] ?? last;
   const microLow = Math.min(last.low, prev.low);
   const microHigh = Math.max(last.high, prev.high);
 
+  const pullbackStep = Math.max(atr5 * 0.15, spec.maxEntryAbs * 0.25);
+  const slBuffer = Math.max(atr5 * spec.slBufferAtrMul, spec.slBufferAbs);
+
   if (direction === "long") {
-    const entry = currentPrice - atr5 * 0.15;
-    const sl = Math.min(microLow, entry) - atr5 * 0.25;
+    const entry = currentPrice - pullbackStep;
+    const sl = Math.min(microLow, entry) - slBuffer;
     return {
       entry,
       stopLoss: sl,
       note: "5m live PA micro-pullback (no full sweep+MSS yet)",
     };
   }
-  const entry = currentPrice + atr5 * 0.15;
-  const sl = Math.max(microHigh, entry) + atr5 * 0.25;
+  const entry = currentPrice + pullbackStep;
+  const sl = Math.max(microHigh, entry) + slBuffer;
   return {
     entry,
     stopLoss: sl,
@@ -376,7 +535,7 @@ function buildNearbyEntry(
   };
 }
 
-// ===== FIBONACCI TREND TARGETS (COMMON 1.272 / 1.618 / 2.618 / 4.236) ======
+// ===== FIBONACCI TREND TARGETS (1.272 / 1.618 / 2.618 / 4.236) ============
 
 function buildTrendFibonacci(
   candles: Candle[],
@@ -385,7 +544,6 @@ function buildTrendFibonacci(
   stopLoss: number,
   minTpDistance: number,
 ): FibonacciData {
-  // Use the last major impulsive swing leg in the trade direction as the Fib anchor.
   const swings = detectSwingPoints(candles.slice(-60), 2);
   const dirSign = direction === "long" ? 1 : -1;
 
@@ -393,7 +551,6 @@ function buildTrendFibonacci(
   let swingEnd = 0;
 
   if (direction === "long") {
-    // Impulse leg: most recent higher low → most recent higher high
     const lowSwings = swings
       .filter((s) => s.kind === "low")
       .sort((a, b) => b.index - a.index);
@@ -407,13 +564,10 @@ function buildTrendFibonacci(
       highSwings.find((h) => startSwing && h.index > startSwing.index) ??
       highSwings[0];
     swingStart =
-      startSwing?.price ??
-      Math.min(...candles.slice(-40).map((c) => c.low));
+      startSwing?.price ?? Math.min(...candles.slice(-40).map((c) => c.low));
     swingEnd =
-      endSwing?.price ??
-      Math.max(...candles.slice(-40).map((c) => c.high));
+      endSwing?.price ?? Math.max(...candles.slice(-40).map((c) => c.high));
   } else {
-    // Impulse leg: most recent lower high → most recent lower low
     const highSwings = swings
       .filter((s) => s.kind === "high")
       .sort((a, b) => b.index - a.index);
@@ -427,33 +581,27 @@ function buildTrendFibonacci(
       lowSwings.find((l) => startSwing && l.index > startSwing.index) ??
       lowSwings[0];
     swingStart =
-      startSwing?.price ??
-      Math.max(...candles.slice(-40).map((c) => c.high));
+      startSwing?.price ?? Math.max(...candles.slice(-40).map((c) => c.high));
     swingEnd =
-      endSwing?.price ??
-      Math.min(...candles.slice(-40).map((c) => c.low));
+      endSwing?.price ?? Math.min(...candles.slice(-40).map((c) => c.low));
   }
 
-  // Ensure swing has correct direction & non-zero range
   if (direction === "long" && swingEnd <= swingStart) {
-    swingEnd = swingStart + Math.max(Math.abs(entry - stopLoss) * 2, minTpDistance * 2);
+    swingEnd =
+      swingStart + Math.max(Math.abs(entry - stopLoss) * 2, minTpDistance * 2);
   }
   if (direction === "short" && swingEnd >= swingStart) {
-    swingEnd = swingStart - Math.max(Math.abs(entry - stopLoss) * 2, minTpDistance * 2);
+    swingEnd =
+      swingStart - Math.max(Math.abs(entry - stopLoss) * 2, minTpDistance * 2);
   }
 
-  const range = Math.abs(swingEnd - swingStart) || Math.abs(entry - stopLoss) * 2;
+  const range =
+    Math.abs(swingEnd - swingStart) || Math.abs(entry - stopLoss) * 2;
 
-  // Retracements (for chart reference)
   const ret_0_5 = swingEnd - dirSign * range * 0.5;
   const ret_0_618 = swingEnd - dirSign * range * 0.618;
 
-  // Standard Fibonacci EXTENSIONS anchored at swingStart in trade direction:
-  // ext_X = swingStart + dirSign * range * X
-  // Also ensure each extension is beyond entry in the trade direction.
-  const anchorStart = Math.min(swingStart, entry) === entry ? swingStart : swingStart;
-  const extRaw = (ratio: number) =>
-    swingStart + dirSign * range * ratio;
+  const extRaw = (ratio: number) => swingStart + dirSign * range * ratio;
 
   const ensureBeyond = (raw: number, minRatio: number) => {
     const fallback = entry + dirSign * Math.max(range * minRatio, minTpDistance);
@@ -467,11 +615,11 @@ function buildTrendFibonacci(
   const ext_2_618 = ensureBeyond(extRaw(2.618), 2.618);
   const ext_4_236 = ensureBeyond(extRaw(4.236), 4.236);
 
-  // Order guard: make sure TP1 < TP2 < TP3 < TP4 for longs (reverse for shorts)
   const ordered = (vals: number[]) => {
-    const sorted = direction === "long"
-      ? [...vals].sort((a, b) => a - b)
-      : [...vals].sort((a, b) => b - a);
+    const sorted =
+      direction === "long"
+        ? [...vals].sort((a, b) => a - b)
+        : [...vals].sort((a, b) => b - a);
     return sorted;
   };
   const [tp1, tp2, tp3, tp4] = ordered([
@@ -507,6 +655,7 @@ export function buildInstitutionalSignal(
 ): InstitutionalSignalResult {
   const { currentPrice, pair, mtf } = input;
   const mode: SniperMode = input.sniperMode ?? "scoring";
+  const spec = classifyPair(pair);
 
   const m5 =
     input.m5Candles && input.m5Candles.length >= 20
@@ -523,7 +672,11 @@ export function buildInstitutionalSignal(
   const h4 = input.h4Candles && input.h4Candles.length >= 20 ? input.h4Candles : [];
 
   if (!m5.length && !m15.length) {
-    return { setup: null, reason: "Not enough candles (need 5m or 15m).", notes: [] };
+    return {
+      setup: null,
+      reason: "Not enough candles (need 5m or 15m).",
+      notes: [],
+    };
   }
   if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
     return { setup: null, reason: "Current price is not valid.", notes: [] };
@@ -548,7 +701,9 @@ export function buildInstitutionalSignal(
 
   const h4Dir = directionFromTrend(h4Trend);
   const m15Trend = m15.length
-    ? String((mtf?.m15Structure ?? detectMarketStructure(m15)).trend ?? "neutral")
+    ? String(
+        (mtf?.m15Structure ?? detectMarketStructure(m15)).trend ?? "neutral",
+      )
     : "neutral";
   const m15Dir = directionFromTrend(m15Trend);
 
@@ -575,7 +730,7 @@ export function buildInstitutionalSignal(
 
   // -------- ENTRY & SL --------
   const sweepMSS = m5.length
-    ? detectSweepAndMSS(m5, direction, atr5 || refAtr, currentPrice)
+    ? detectSweepAndMSS(m5, direction, atr5 || refAtr, currentPrice, spec)
     : null;
 
   let entryE: number;
@@ -584,7 +739,12 @@ export function buildInstitutionalSignal(
   let slBasis: "swept-extreme" | "micro-structure" = "micro-structure";
   const warnings: string[] = [];
 
-  if (sweepMSS && sweepMSS.found && sweepMSS.entry != null && sweepMSS.stopLoss != null) {
+  if (
+    sweepMSS &&
+    sweepMSS.found &&
+    sweepMSS.entry != null &&
+    sweepMSS.stopLoss != null
+  ) {
     entryE = sweepMSS.entry;
     stopLossE = sweepMSS.stopLoss;
     entryLevel = "sweep-mss";
@@ -595,6 +755,7 @@ export function buildInstitutionalSignal(
       direction,
       currentPrice,
       atr5 || refAtr,
+      spec,
     );
     entryE = nearby.entry;
     stopLossE = nearby.stopLoss;
@@ -603,10 +764,16 @@ export function buildInstitutionalSignal(
     warnings.push(`ℹ️ ${nearby.note}`);
   }
 
-  const slFloor = (atr5 || refAtr) * 0.35;
+  // SL floor — asset-class-aware so Exness MT5 never rejects the SL
+  const slFloor = Math.max(
+    (atr5 || refAtr) * spec.slFloorAtrMul,
+    spec.slFloorAbs,
+  );
   if (Math.abs(entryE - stopLossE) < slFloor) {
     stopLossE = direction === "long" ? entryE - slFloor : entryE + slFloor;
-    warnings.push("⚠️ SL widened to 0.35×ATR(5m) floor");
+    warnings.push(
+      `⚠️ SL widened to floor (${roundToPair(spec, slFloor)} = max(${spec.slFloorAtrMul}×ATR5, ${spec.slFloorAbs}))`,
+    );
   }
 
   if (
@@ -617,7 +784,7 @@ export function buildInstitutionalSignal(
     slBasis = "micro-structure";
   }
 
-  // -------- ORDER TYPE --------
+  // -------- ORDER TYPE (correct side of live price) --------
   let orderType: OrderType;
   let signalLabel: SignalLabel;
   if (isLimitSideCorrect(direction, entryE, currentPrice)) {
@@ -628,7 +795,9 @@ export function buildInstitutionalSignal(
     signalLabel = direction === "long" ? "BUY STOP" : "SELL STOP";
   } else {
     entryE =
-      direction === "long" ? currentPrice - refAtr * 0.1 : currentPrice + refAtr * 0.1;
+      direction === "long"
+        ? currentPrice - Math.max(refAtr * 0.1, spec.slFloorAbs)
+        : currentPrice + Math.max(refAtr * 0.1, spec.slFloorAbs);
     orderType = "limit";
     signalLabel = direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
   }
@@ -636,18 +805,24 @@ export function buildInstitutionalSignal(
   // -------- TARGETS: Fibonacci trend extensions --------
   const risk = Math.abs(entryE - stopLossE);
   const minTpDist = Math.max((atr5 || refAtr) * 0.4, risk * 0.8);
-  // Anchor Fib leg on 15m when available (the setup timeframe), else 5m
-  const fibCandles = m15.length >= 30 ? m15 : m5.length >= 30 ? m5 : input.candles;
-  const fib = buildTrendFibonacci(fibCandles, direction, entryE, stopLossE, minTpDist);
+  const fibCandles =
+    m15.length >= 30 ? m15 : m5.length >= 30 ? m5 : input.candles;
+  const fib = buildTrendFibonacci(
+    fibCandles,
+    direction,
+    entryE,
+    stopLossE,
+    minTpDist,
+  );
 
-  // Final targets from fib
   const tp1 = fib.tp1;
   const tp2 = fib.tp2;
   const tp3 = fib.tp3;
   const tp4 = fib.tp4;
 
-  const toPips = (p: number) => Math.round(Math.abs(p - entryE) / pipSize(pair));
-  const riskPips = Math.max(1, Math.round(risk / pipSize(pair)));
+  const toPips = (p: number) =>
+    Math.round(Math.abs(p - entryE) / spec.pipSize);
+  const riskPips = Math.max(1, Math.round(risk / spec.pipSize));
   const rewardPips: [number, number, number, number] = [
     toPips(tp1),
     toPips(tp2),
@@ -693,7 +868,9 @@ export function buildInstitutionalSignal(
   else confidence = "WEAK";
 
   if (confidence === "WEAK") {
-    warnings.push("⚠️ WEAK — no 5m sweep+MSS yet, using live 5m price-action micro-entry");
+    warnings.push(
+      "⚠️ WEAK — no 5m sweep+MSS yet, using live 5m price-action micro-entry",
+    );
   }
   if (directionSource !== "H4") {
     warnings.push(`ℹ️ Bias source: ${directionSource}`);
@@ -706,19 +883,26 @@ export function buildInstitutionalSignal(
 
   const slNote =
     slBasis === "swept-extreme"
-      ? "5m swept extreme ± 0.2×ATR(5m)"
-      : "5m micro swing ± 0.25×ATR(5m)";
+      ? `5m swept extreme ± max(${spec.slBufferAtrMul}×ATR5, ${spec.slBufferAbs})`
+      : `5m micro swing ± max(${spec.slBufferAtrMul}×ATR5, ${spec.slBufferAbs})`;
 
   const lastTimeCandle = m5.length
     ? m5[m5.length - 1]
     : input.candles[input.candles.length - 1];
 
   // Live micro POI box near entry
-  const microZoneHalf = (atr5 || refAtr) * 0.35;
+  const microZoneHalf = Math.max(
+    (atr5 || refAtr) * 0.35,
+    spec.slFloorAbs,
+  );
   const microZone: SupplyDemandZone = {
     type: direction === "long" ? "demand" : "supply",
-    top: entryE + (direction === "long" ? microZoneHalf * 0.4 : microZoneHalf),
-    bottom: entryE - (direction === "long" ? microZoneHalf : microZoneHalf * 0.4),
+    top:
+      entryE +
+      (direction === "long" ? microZoneHalf * 0.4 : microZoneHalf),
+    bottom:
+      entryE -
+      (direction === "long" ? microZoneHalf : microZoneHalf * 0.4),
     index: 0,
     formedAt: lastTimeCandle.time,
     swingHigh: entryE + microZoneHalf,
@@ -735,47 +919,51 @@ export function buildInstitutionalSignal(
       direction,
       orderType,
       signalLabel,
-      entry: roundTo(pair, entryE),
-      stopLoss: roundTo(pair, stopLossE),
-      takeProfit1: roundTo(pair, tp1),
-      takeProfit2: roundTo(pair, tp2),
-      takeProfit3: roundTo(pair, tp3),
-      takeProfit4: roundTo(pair, tp4),
+      entry: roundToPair(spec, entryE),
+      stopLoss: roundToPair(spec, stopLossE),
+      takeProfit1: roundToPair(spec, tp1),
+      takeProfit2: roundToPair(spec, tp2),
+      takeProfit3: roundToPair(spec, tp3),
+      takeProfit4: roundToPair(spec, tp4),
       riskPips,
       rewardPips,
       riskReward,
       confidence,
       score,
       notes: [
+        `Asset class: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals}`,
         `Bias: 4H ${h4Trend.toUpperCase()} (${directionSource}) · M15 ${m15Trend.toUpperCase()}${m15Aligned ? " ✓" : " ✗"} · Session ${session}${sessionGood ? " ✓" : " ✗"}`,
-        `Entry: ${roundTo(pair, entryE)} · ${signalLabel} · ${entryNote}`,
+        `Entry: ${roundToPair(spec, entryE)} · ${signalLabel} · ${entryNote}`,
         ...(sweepMSS?.notes ?? []),
-        `SL: ${roundTo(pair, stopLossE)} (${slNote})`,
-        `Fib anchors: ${roundTo(pair, fib.swingStart)} → ${roundTo(pair, fib.swingEnd)} (range ${roundTo(pair, fib.range)})`,
-        `TP1: ${roundTo(pair, tp1)} (1.272 ext) · TP2: ${roundTo(pair, tp2)} (1.618 ext) · TP3: ${roundTo(pair, tp3)} (2.618 ext) · TP4: ${roundTo(pair, tp4)} (4.236 ext)`,
+        `SL: ${roundToPair(spec, stopLossE)} (${slNote})`,
+        `Fib anchors: ${roundToPair(spec, fib.swingStart)} → ${roundToPair(spec, fib.swingEnd)} (range ${roundToPair(spec, fib.range)})`,
+        `TP1: ${roundToPair(spec, tp1)} (1.272 ext) · TP2: ${roundToPair(spec, tp2)} (1.618 ext) · TP3: ${roundToPair(spec, tp3)} (2.618 ext) · TP4: ${roundToPair(spec, tp4)} (4.236 ext)`,
         `R:R → TP1 ${riskReward[0]} · TP2 ${riskReward[1]} · TP3 ${riskReward[2]} · TP4 ${riskReward[3]}`,
         ...warnings,
       ],
       zone: microZone,
       fibonacci: {
         ...fib,
-        swingStart: roundTo(pair, fib.swingStart),
-        swingEnd: roundTo(pair, fib.swingEnd),
-        range: roundTo(pair, fib.range),
-        ret_0_5: roundTo(pair, fib.ret_0_5),
-        ret_0_618: roundTo(pair, fib.ret_0_618),
-        ext_1_272: roundTo(pair, fib.ext_1_272),
-        ext_1_618: roundTo(pair, fib.ext_1_618),
-        ext_2_0: roundTo(pair, fib.ext_2_0),
-        ext_2_618: roundTo(pair, fib.ext_2_618),
-        ext_4_236: roundTo(pair, fib.ext_4_236),
-        tp1: roundTo(pair, tp1),
-        tp2: roundTo(pair, tp2),
-        tp3: roundTo(pair, tp3),
-        tp4: roundTo(pair, tp4),
+        swingStart: roundToPair(spec, fib.swingStart),
+        swingEnd: roundToPair(spec, fib.swingEnd),
+        range: roundToPair(spec, fib.range),
+        ret_0_5: roundToPair(spec, fib.ret_0_5),
+        ret_0_618: roundToPair(spec, fib.ret_0_618),
+        ext_1_272: roundToPair(spec, fib.ext_1_272),
+        ext_1_618: roundToPair(spec, fib.ext_1_618),
+        ext_2_0: roundToPair(spec, fib.ext_2_0),
+        ext_2_618: roundToPair(spec, fib.ext_2_618),
+        ext_4_236: roundToPair(spec, fib.ext_4_236),
+        tp1: roundToPair(spec, tp1),
+        tp2: roundToPair(spec, tp2),
+        tp3: roundToPair(spec, tp3),
+        tp4: roundToPair(spec, tp4),
       },
       setupStatus: "ready",
       institutional: {
+        assetClass: spec.cls,
+        pipSize: spec.pipSize,
+        decimals: spec.decimals,
         analysisTimeframe: "4H",
         setupTimeframe: "15m",
         entryTimeframe: "5m",
@@ -809,7 +997,7 @@ export function buildInstitutionalSignal(
         },
       },
     },
-    reason: `SMC PA + Fib MTF: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundTo(pair, entryE)} · TP1 ${roundTo(pair, tp1)} / TP2 ${roundTo(pair, tp2)} / TP3 ${roundTo(pair, tp3)} · ${confidence} (${score}/100)`,
+    reason: `PA+SMC+Fib [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} · TP1 ${roundToPair(spec, tp1)} / TP2 ${roundToPair(spec, tp2)} / TP3 ${roundToPair(spec, tp3)} · ${confidence} (${score}/100)`,
     notes: warnings,
   };
 }
