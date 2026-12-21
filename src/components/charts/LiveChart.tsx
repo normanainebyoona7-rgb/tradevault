@@ -28,11 +28,6 @@ import { PAIR_GROUPS, formatPrice } from "@/lib/pairs";
 import { computeOverlays, type Overlays } from "@/lib/overlays";
 import type { Candle } from "@/lib/data/candles";
 import { useSpeechSynthesis } from "@/hooks/useSpeechSynthesis";
-import {
-  createVoiceState,
-  evaluateVoiceTriggers,
-  generateAnalysisNarration,
-} from "@/lib/voice/co-pilot";
 
 const TIMEFRAMES = ["5m", "15m", "1H", "4H", "1D"];
 
@@ -104,41 +99,6 @@ function numericValue(value: unknown): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-function getApaLevels(setup: ChartSetup): Array<{
-  price: number;
-  label: string;
-  color: string;
-  dashed: boolean;
-}> {
-  const inst: any = setup.institutional ?? {};
-  const levels: Array<{
-    price: number;
-    label: string;
-    color: string;
-    dashed: boolean;
-  }> = [];
-
-  const add = (
-    value: unknown,
-    label: string,
-    color: string,
-    dashed = true,
-  ) => {
-    const price = numericValue(value);
-    if (price == null) return;
-    if (levels.some((l) => Math.abs(l.price - price) < 0.00000001)) return;
-    levels.push({ price, label, color, dashed });
-  };
-
-  add(inst.sweepMSS?.sweptLevel, "SWEPT LIQ", "#8b5cf6");
-  add(inst.sweepMSS?.sweptExtreme, "SWEEP EXTREME", "#8b5cf6");
-  add(inst.sweepMSS?.mssLevel, "MSS LEVEL", "#f59e0b");
-  add(setup.zone?.top, "POI HIGH", "#14b8a6");
-  add(setup.zone?.bottom, "POI LOW", "#14b8a6");
-
-  return levels;
-}
-
 export function LiveChart({
   onPairChange,
   onTimeframeChange,
@@ -179,10 +139,6 @@ export function LiveChart({
   const overlaysRef = useRef<Overlays | null>(null);
   const activeSetupRef = useRef<ChartSetup[]>([]);
 
-  const voiceStateRef = useRef(createVoiceState());
-  const voiceEnabledRef = useRef(false);
-  const autoAnalyzeOnCloseRef = useRef(false);
-
   const onDataLoadedRef = useRef(onDataLoaded);
   onDataLoadedRef.current = onDataLoaded;
 
@@ -215,10 +171,6 @@ export function LiveChart({
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
 
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [voiceEnabled, setVoiceEnabled] = useState(false);
 
   const [layers, setLayers] = useState({
     zones: true,
@@ -239,16 +191,8 @@ export function LiveChart({
   const {
     supported: voiceSupported,
     speak: speakVoice,
-    stop: stopVoice,
-    speaking: voiceSpeaking,
     gender: voiceGender,
-    setGender: setVoiceGender,
   } = useSpeechSynthesis("female");
-
-  useEffect(() => {
-    voiceEnabledRef.current = voiceEnabled;
-    autoAnalyzeOnCloseRef.current = voiceEnabled;
-  }, [voiceEnabled]);
 
   const feedFresh =
     online &&
@@ -305,8 +249,26 @@ export function LiveChart({
 
     const timeScale = chart.timeScale();
     const right = timeScale.width();
+    const chartHeight = chart.options().height || 480;
     const theme = palette();
     const pairForLabels = activeSetupRef.current[0]?.pair || selectedPair;
+
+    // Track placed label y positions so tags never overlap
+    const placedTags: number[] = [];
+    const pickTagY = (yCenter: number, minGap = 14): number => {
+      let y = yCenter - 9;
+      let tries = 0;
+      while (tries < 12) {
+        const conflict = placedTags.some((py) => Math.abs(py - y) < minGap);
+        if (!conflict) break;
+        y += minGap;
+        tries++;
+      }
+      // Clamp inside chart
+      y = Math.max(2, Math.min(chartHeight - 16, y));
+      placedTags.push(y);
+      return y;
+    };
 
     const drawHorizontalLine = (
       price: number | null | undefined,
@@ -316,6 +278,8 @@ export function LiveChart({
       width = 1,
       leftPx = 0,
       widthPx = right,
+      textAlign: "right" | "left" = "right",
+      forceTag = true,
     ) => {
       if (price == null || !Number.isFinite(price)) return;
       const yRaw = series.priceToCoordinate(price);
@@ -332,18 +296,16 @@ export function LiveChart({
         dashed ? "dashed" : "solid"
       } ${color}`;
       line.style.pointerEvents = "none";
-      line.style.opacity = "0.9";
+      line.style.opacity = "0.95";
       host.appendChild(line);
 
-      if (!label) return;
+      if (!label || !forceTag) return;
       const tag = document.createElement("span");
       tag.textContent = `${label} ${formatPrice(pairForLabels, price)}`;
       tag.style.position = "absolute";
-      tag.style.right = "6px";
-      tag.style.top = `${y - 9}px`;
       tag.style.padding = "1px 6px";
       tag.style.borderRadius = "4px";
-      tag.style.background = theme.dark ? "#0b1512e6" : "#ffffffe6";
+      tag.style.background = theme.dark ? "#0b1512f0" : "#fffffff0";
       tag.style.border = `1px solid ${color}`;
       tag.style.color = color;
       tag.style.fontSize = "9px";
@@ -351,6 +313,12 @@ export function LiveChart({
       tag.style.whiteSpace = "nowrap";
       tag.style.pointerEvents = "none";
       tag.style.zIndex = "3";
+      tag.style.top = `${pickTagY(y)}px`;
+      if (textAlign === "right") {
+        tag.style.right = "6px";
+      } else {
+        tag.style.left = `${leftPx + 6}px`;
+      }
       host.appendChild(tag);
     };
 
@@ -478,22 +446,12 @@ export function LiveChart({
       }
     }
 
-    // Signal setup + Fibonacci + Entry/SL/TPs
+    // ===== SIGNAL POSITION VISUAL (LONG + SHORT) =====
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
 
-      const levels = getApaLevels(setup);
-      for (const level of levels) {
-        drawHorizontalLine(
-          level.price,
-          level.label,
-          level.color,
-          level.dashed,
-          1,
-        );
-      }
-
+      // POI / micro zone
       if (
         setup.zone &&
         Number.isFinite(setup.zone.top) &&
@@ -510,25 +468,7 @@ export function LiveChart({
         );
       }
 
-      // Fibonacci ladder
-      const fib = setup.fibonacci;
-      if (fib) {
-        const fibRows: Array<[string, any, string]> = [
-          ["Fib 0.5", fib.ret_0_5, "#94a3b8"],
-          ["Fib 0.618", fib.ret_0_618, "#94a3b8"],
-          ["Fib 1.272", fib.ext_1_272, "#0d9488"],
-          ["Fib 1.618", fib.ext_1_618, "#0d9488"],
-          ["Fib 2.0", fib.ext_2_0, "#0284c7"],
-          ["Fib 2.618", fib.ext_2_618, "#0284c7"],
-          ["Fib 4.236", fib.ext_4_236, "#7c3aed"],
-        ];
-        for (const [label, price, color] of fibRows) {
-          if (typeof price === "number" && Number.isFinite(price)) {
-            drawHorizontalLine(price, label, color, true, 1);
-          }
-        }
-      }
-
+      // ====== Position zone (entry→TP1 = profit, entry→SL = risk) ======
       const tp1 = setup.takeProfit1Price;
       const tp2 = setup.takeProfit2Price;
       const tp3 = setup.takeProfit3Price;
@@ -537,61 +477,127 @@ export function LiveChart({
       const yEntryRaw = series.priceToCoordinate(setup.entryPrice);
       const ySLRaw = series.priceToCoordinate(setup.stopLossPrice);
       const yTP1Raw = series.priceToCoordinate(tp1);
+      const yTP2Raw =
+        tp2 != null ? series.priceToCoordinate(tp2) : null;
+      const yTP3Raw =
+        tp3 != null ? series.priceToCoordinate(tp3) : null;
+      const yTP4Raw =
+        tp4 != null ? series.priceToCoordinate(tp4) : null;
 
       const yEntry =
         yEntryRaw == null ? null : (yEntryRaw as unknown as number);
       const ySL = ySLRaw == null ? null : (ySLRaw as unknown as number);
       const yTP1 = yTP1Raw == null ? null : (yTP1Raw as unknown as number);
+      const yTP2 = yTP2Raw == null ? null : (yTP2Raw as unknown as number);
+      const yTP3 = yTP3Raw == null ? null : (yTP3Raw as unknown as number);
+      const yTP4 = yTP4Raw == null ? null : (yTP4Raw as unknown as number);
 
       if (yEntry != null && ySL != null) {
-        const boxLeft = Math.max(0, right * 0.42);
+        // Position box is on the right third of the chart
+        const boxLeft = Math.max(0, right * 0.55);
         const boxWidth = Math.max(90, right * 0.42);
 
+        // Profit zone (entry → TP1) — cyan/green always
         if (yTP1 != null) {
           drawPositionBox(
             yEntry,
             yTP1,
             boxLeft,
             boxWidth,
-            isLong ? "rgba(56,189,248,0.15)" : "rgba(244,63,94,0.15)",
-            isLong ? "#0ea5e9" : "#e11d48",
+            "rgba(56,189,248,0.18)",
+            "#0ea5e9",
           );
         }
-
+        // Risk zone (entry → SL) — red always
         drawPositionBox(
           yEntry,
           ySL,
           boxLeft,
           boxWidth,
-          "rgba(148,163,184,0.20)",
-          "#64748b",
+          "rgba(244,63,94,0.18)",
+          "#f43f5e",
         );
 
+        // Entry line (thick, dark)
         drawHorizontalLine(
           setup.entryPrice,
           setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT"),
-          "#111827",
+          isLong ? "#0ea5e9" : "#f43f5e",
           false,
-          2,
+          2.5,
           boxLeft,
           boxWidth,
+          "left",
+          true,
         );
-        if (tp1 != null)
-          drawHorizontalLine(tp1, "TP1 (1.272)", "#0d9488", true, 1, boxLeft, boxWidth);
-        if (tp2 != null)
-          drawHorizontalLine(tp2, "TP2 (1.618)", "#0d9488", true, 1, boxLeft, boxWidth);
-        if (tp3 != null)
-          drawHorizontalLine(tp3, "TP3 (2.618)", "#0284c7", true, 1, boxLeft, boxWidth);
-        if (tp4 != null)
-          drawHorizontalLine(tp4, "TP4 (4.236)", "#7c3aed", true, 1, boxLeft, boxWidth);
+
+        // TP1
+        if (tp1 != null) {
+          drawHorizontalLine(
+            tp1,
+            "TP1",
+            "#0d9488",
+            true,
+            1.5,
+            boxLeft,
+            boxWidth,
+            "left",
+            true,
+          );
+        }
+        // TP2
+        if (tp2 != null) {
+          drawHorizontalLine(
+            tp2,
+            "TP2",
+            "#10b981",
+            true,
+            1.5,
+            boxLeft,
+            boxWidth,
+            "left",
+            true,
+          );
+        }
+        // TP3
+        if (tp3 != null) {
+          drawHorizontalLine(
+            tp3,
+            "TP3",
+            "#22c55e",
+            true,
+            1.5,
+            boxLeft,
+            boxWidth,
+            "left",
+            true,
+          );
+        }
+        // TP4
+        if (tp4 != null) {
+          drawHorizontalLine(
+            tp4,
+            "TP4",
+            "#16a34a",
+            true,
+            1,
+            boxLeft,
+            boxWidth,
+            "left",
+            true,
+          );
+        }
+        // SL
         drawHorizontalLine(
           setup.stopLossPrice,
           "SL",
           "#dc2626",
           true,
-          1,
+          1.5,
           boxLeft,
           boxWidth,
+          "left",
+          true,
         );
       }
     }
@@ -980,6 +986,14 @@ export function LiveChart({
           : [];
         setAnalysis(data);
         drawBoxesRef.current();
+
+        if (voiceSupported) {
+          const dir = sig?.direction === "short" ? "short" : "long";
+          speakVoice(
+            `${sig?.signalLabel ?? dir} at ${formatPrice(pair, sig?.entryPrice ?? 0)}. Stop loss ${formatPrice(pair, sig?.stopLossPrice ?? 0)}. TP1 ${formatPrice(pair, sig?.takeProfit1Price ?? 0)}, TP2 ${formatPrice(pair, sig?.takeProfit2Price ?? 0)}, TP3 ${formatPrice(pair, sig?.takeProfit3Price ?? 0)}.`,
+            { rate: 1.05 },
+          );
+        }
       } else {
         setAnalyzeError(data.message || "No setup found.");
       }
@@ -993,7 +1007,7 @@ export function LiveChart({
         setAnalyzing(false);
       }
     }
-  }, [analyzing, loading, error, candleCount, selectedPair, timeframe]);
+  }, [analyzing, loading, error, candleCount, selectedPair, timeframe, voiceSupported, speakVoice]);
 
   const change =
     lastPrice != null && prevClose != null ? lastPrice - prevClose : null;
@@ -1129,14 +1143,6 @@ export function LiveChart({
           {analyzing ? "Analyzing PA+SMC…" : "Analyze APA Setup"}
         </button>
 
-        <button
-          onClick={() => setVoiceEnabled((v) => !v)}
-          className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm font-semibold text-foreground"
-        >
-          {voiceEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
-          {voiceEnabled ? "AI ON" : "AI OFF"}
-        </button>
-
         <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background px-2 py-1.5 text-[11px] font-semibold text-foreground">
           {(
             [
@@ -1184,7 +1190,7 @@ export function LiveChart({
         </div>
       )}
 
-      {/* Analysis Card */}
+      {/* Analysis Card — LONG + SHORT */}
       {analysis && s && (
         <div className="max-h-[500px] overflow-y-auto border-t border-border bg-background px-4 py-4">
           <div className="mb-3 flex items-start justify-between gap-2">
@@ -1208,7 +1214,13 @@ export function LiveChart({
             </button>
           </div>
 
-          <div className="rounded-xl border border-border bg-card p-3">
+          <div
+            className={`rounded-xl border p-3 ${
+              isLong
+                ? "border-emerald-500/40 bg-emerald-500/5"
+                : "border-rose-500/40 bg-rose-500/5"
+            }`}
+          >
             <div className="mb-2 flex items-center justify-between gap-2">
               <span
                 className={`text-sm font-extrabold ${
@@ -1217,7 +1229,7 @@ export function LiveChart({
                     : "text-rose-600 dark:text-rose-400"
                 }`}
               >
-                {s.signalLabel}
+                {isLong ? "▲ LONG" : "▼ SHORT"} · {s.signalLabel}
               </span>
               <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-bold uppercase">
                 {s.confidence || "MEDIUM"}
@@ -1243,7 +1255,7 @@ export function LiveChart({
               </div>
               <div className="rounded-lg border border-border bg-background px-3 py-2">
                 <div className="text-[10px] font-semibold uppercase text-muted-foreground">
-                  TP1 (1.272 Fib)
+                  TP1 · 1.272 Fib
                 </div>
                 <div className="text-sm font-bold tabular-nums text-emerald-600">
                   {formatPrice(analysis.pair, s.takeProfit1Price)}
@@ -1251,7 +1263,7 @@ export function LiveChart({
               </div>
               <div className="rounded-lg border border-border bg-background px-3 py-2">
                 <div className="text-[10px] font-semibold uppercase text-muted-foreground">
-                  TP2 (1.618 Fib)
+                  TP2 · 1.618 Fib
                 </div>
                 <div className="text-sm font-bold tabular-nums text-emerald-600">
                   {s.takeProfit2Price != null
@@ -1261,11 +1273,21 @@ export function LiveChart({
               </div>
               <div className="rounded-lg border border-border bg-background px-3 py-2">
                 <div className="text-[10px] font-semibold uppercase text-muted-foreground">
-                  TP3 (2.618 Fib)
+                  TP3 · 2.618 Fib
                 </div>
                 <div className="text-sm font-bold tabular-nums text-cyan-600">
                   {s.takeProfit3Price != null
                     ? formatPrice(analysis.pair, s.takeProfit3Price)
+                    : "—"}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border bg-background px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase text-muted-foreground">
+                  TP4 · 4.236 Fib
+                </div>
+                <div className="text-sm font-bold tabular-nums text-purple-600">
+                  {s.takeProfit4Price != null
+                    ? formatPrice(analysis.pair, s.takeProfit4Price)
                     : "—"}
                 </div>
               </div>
