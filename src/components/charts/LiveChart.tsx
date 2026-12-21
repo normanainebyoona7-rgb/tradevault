@@ -178,10 +178,8 @@ export function LiveChart({
   const layersRef = useRef(layers);
   layersRef.current = layers;
 
-  const {
-    supported: voiceSupported,
-    speak: speakVoice,
-  } = useSpeechSynthesis("female");
+  const { supported: voiceSupported, speak: speakVoice } =
+    useSpeechSynthesis("female");
 
   const feedFresh =
     online &&
@@ -383,7 +381,6 @@ export function LiveChart({
       host.appendChild(box);
     };
 
-    // S&D zones
     if (L.zones && ov?.sdZones?.length) {
       for (const z of ov.sdZones) {
         drawBox(
@@ -400,7 +397,6 @@ export function LiveChart({
       }
     }
 
-    // FVG
     if (L.fvg && ov?.fvgs?.length) {
       for (const f of ov.fvgs as any[]) {
         const top = Math.max(f.top ?? f.high ?? 0, f.bottom ?? f.low ?? 0);
@@ -420,7 +416,6 @@ export function LiveChart({
       }
     }
 
-    // OB
     if (L.orderBlocks && ov?.orderBlocks?.length) {
       for (const o of ov.orderBlocks as any[]) {
         const top = Math.max(o.top ?? o.high ?? 0, o.bottom ?? o.low ?? 0);
@@ -445,7 +440,6 @@ export function LiveChart({
       if (!Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
 
-      // POI / micro zone
       if (
         setup.zone &&
         Number.isFinite(setup.zone.top) &&
@@ -473,7 +467,7 @@ export function LiveChart({
         const boxLeft = Math.max(0, right * 0.55);
         const boxWidth = Math.max(90, right * 0.42);
 
-        // 1) RISK zone: Entry → SL (red)
+        // RISK zone: Entry → SL (red)
         drawPositionBox(
           entryP,
           slP,
@@ -483,7 +477,7 @@ export function LiveChart({
           "#f43f5e",
         );
 
-        // 2) PROFIT zone: Entry → TP4 (cyan, spans the ENTIRE profit range)
+        // PROFIT zone: Entry → TP4 (cyan, spans the ENTIRE profit range)
         drawPositionBox(
           entryP,
           tp4,
@@ -493,7 +487,7 @@ export function LiveChart({
           "#0ea5e9",
         );
 
-        // Entry line (thick, direction colour)
+        // Entry line
         drawHorizontalLine(
           entryP,
           setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT"),
@@ -506,7 +500,6 @@ export function LiveChart({
           true,
         );
 
-        // TP lines inside the profit box
         if (tp1 != null) {
           drawHorizontalLine(
             tp1,
@@ -560,7 +553,6 @@ export function LiveChart({
           );
         }
 
-        // SL line
         drawHorizontalLine(
           slP,
           "SL",
@@ -980,7 +972,16 @@ export function LiveChart({
         setAnalyzing(false);
       }
     }
-  }, [analyzing, loading, error, candleCount, selectedPair, timeframe, voiceSupported, speakVoice]);
+  }, [
+    analyzing,
+    loading,
+    error,
+    candleCount,
+    selectedPair,
+    timeframe,
+    voiceSupported,
+    speakVoice,
+  ]);
 
   const change =
     lastPrice != null && prevClose != null ? lastPrice - prevClose : null;
@@ -1105,7 +1106,9 @@ export function LiveChart({
       <div className="flex flex-wrap items-center gap-2 border-t border-border bg-surface/60 px-3 py-3">
         <button
           onClick={handleAnalyze}
-          disabled={!feedFresh || analyzing || loading || !!error || candleCount === 0}
+          disabled={
+            !feedFresh || analyzing || loading || !!error || candleCount === 0
+          }
           className="inline-flex items-center gap-2 rounded-lg bg-brand-gradient px-4 py-2 text-sm font-semibold text-white shadow-glow transition hover:opacity-95 disabled:opacity-60"
         >
           {analyzing ? (
