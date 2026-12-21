@@ -210,7 +210,7 @@ export function LiveChart({
   onTimeframeChangeRef.current = onTimeframeChange;
 
   const [selectedPair, setSelectedPair] = useState(initialPair || "EUR/USD");
-  const [timeframe, setTimeframe] = useState(initialTimeframe || "5m");
+  const [timeframe, setTimeframe] = useState(initialTimeframe || "15m");
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -802,27 +802,24 @@ export function LiveChart({
       }
 
       const tp1 = setup.takeProfit1Price;
-      const tp2 = setup.takeProfit2Price ?? tp1;
-      const tp3 = setup.takeProfit3Price ?? tp2;
-      const tp4 = setup.takeProfit4Price ?? tp3;
 
       const yEntryRaw = series.priceToCoordinate(setup.entryPrice);
       const ySLRaw = series.priceToCoordinate(setup.stopLossPrice);
-      const yTP3Raw = series.priceToCoordinate(tp3);
+      const yTP1Raw = series.priceToCoordinate(tp1);
 
       const yEntry =
         yEntryRaw == null ? null : (yEntryRaw as unknown as number);
       const ySL = ySLRaw == null ? null : (ySLRaw as unknown as number);
-      const yTP3 = yTP3Raw == null ? null : (yTP3Raw as unknown as number);
+      const yTP1 = yTP1Raw == null ? null : (yTP1Raw as unknown as number);
 
       if (yEntry != null && ySL != null) {
         const boxLeft = Math.max(0, right * 0.42);
         const boxWidth = Math.max(90, right * 0.42);
 
-        if (yTP3 != null) {
+        if (yTP1 != null) {
           drawPositionBox(
             yEntry,
-            yTP3,
+            yTP1,
             boxLeft,
             boxWidth,
             isLong
@@ -843,7 +840,7 @@ export function LiveChart({
 
         drawHorizontalLine(
           setup.entryPrice,
-          isLong ? "BUY LIMIT" : "SELL LIMIT",
+          setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT"),
           "#111827",
           false,
           2,
@@ -851,11 +848,6 @@ export function LiveChart({
           boxWidth,
         );
         drawHorizontalLine(tp1, "TP1", "#0d9488", true, 1, boxLeft, boxWidth);
-        drawHorizontalLine(tp2, "TP2", "#0d9488", true, 1, boxLeft, boxWidth);
-        drawHorizontalLine(tp3, "TP3", "#0284c7", true, 1, boxLeft, boxWidth);
-        if (tp4 !== tp3) {
-          drawHorizontalLine(tp4, "TP4", "#0284c7", true, 1, boxLeft, boxWidth);
-        }
         drawHorizontalLine(
           setup.stopLossPrice,
           "SL",
@@ -1106,13 +1098,20 @@ export function LiveChart({
           .map((signal: any) => {
             const direction =
               signal.direction === "short" ? "short" : "long";
+            // Preserve the engine's signalLabel if present — only fall back
+            // to direction-derived label when it's missing.
+            const signalLabel =
+              typeof signal.signalLabel === "string" && signal.signalLabel
+                ? signal.signalLabel
+                : direction === "long"
+                  ? "BUY LIMIT"
+                  : "SELL LIMIT";
             return {
               ...signal,
               pair,
               direction,
               orderType: "limit",
-              signalLabel:
-                direction === "long" ? "BUY LIMIT" : "SELL LIMIT",
+              signalLabel,
               simulatedOnly: true,
             };
           });
@@ -1870,11 +1869,7 @@ export function LiveChart({
             >
               {signals.length > 1
                 ? `${signals.length} SETUPS`
-                : s?.direction === "long"
-                  ? "BUY LIMIT"
-                  : s?.direction === "short"
-                    ? "SELL LIMIT"
-                    : "NO SETUP"}
+                : s?.signalLabel || "NO SETUP"}
             </div>
             <button
               onClick={() => {
@@ -1906,7 +1901,17 @@ export function LiveChart({
               const direction =
                 signal.direction === "short" ? "short" : "long";
               const label =
-                direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
+                signal.signalLabel ||
+                (direction === "long" ? "BUY LIMIT" : "SELL LIMIT");
+
+              const conf = String(signal.confidence || "MEDIUM").toUpperCase();
+              const confClass =
+                conf === "HIGH"
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  : conf === "WEAK"
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                    : "border-border bg-muted text-muted-foreground";
+              const confPrefix = conf === "WEAK" ? "⚠️ " : "";
 
               const rows: Array<{
                 label: string;
@@ -1927,35 +1932,8 @@ export function LiveChart({
                 ...(signal.takeProfit1Price != null
                   ? [
                       {
-                        label: "TP1 · structure",
+                        label: "TP1 · next liquidity",
                         value: signal.takeProfit1Price,
-                        tone: "text-emerald-600 dark:text-emerald-400",
-                      },
-                    ]
-                  : []),
-                ...(signal.takeProfit2Price != null
-                  ? [
-                      {
-                        label: "TP2 · liquidity",
-                        value: signal.takeProfit2Price,
-                        tone: "text-emerald-600 dark:text-emerald-400",
-                      },
-                    ]
-                  : []),
-                ...(signal.takeProfit3Price != null
-                  ? [
-                      {
-                        label: "TP3 · extension",
-                        value: signal.takeProfit3Price,
-                        tone: "text-emerald-600 dark:text-emerald-400",
-                      },
-                    ]
-                  : []),
-                ...(signal.takeProfit4Price != null
-                  ? [
-                      {
-                        label: "TP4 · extension",
-                        value: signal.takeProfit4Price,
                         tone: "text-emerald-600 dark:text-emerald-400",
                       },
                     ]
@@ -1982,6 +1960,13 @@ export function LiveChart({
                       }`}
                     >
                       {label}
+                    </span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${confClass}`}
+                      title={`Signal confidence: ${conf}`}
+                    >
+                      {confPrefix}
+                      {conf}
                     </span>
                     {signal.institutional?.pattern && (
                       <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-muted-foreground">
