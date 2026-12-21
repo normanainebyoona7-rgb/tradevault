@@ -1,10 +1,13 @@
 // src/lib/signal.ts
-// MTF institutional signal engine
-// - Correct-side entries: BUY LIMIT / SELL LIMIT (pullback) or BUY STOP / SELL STOP (breakout)
-// - SL behind M5 (entry-timeframe) liquidity, 0.5×ATR(M5) buffer, 0.75×ATR(M5) floor
-// - TP1 = 1.5R, TP2 = 2.5R, TP3 = 4.0R, TP4 = 4.0R (R = |entry - SL|)
-// - Always returns a signal when candles exist (WEAK fallback if no structural zone)
-// - SMC / VP / Fibonacci remain scoring-only factors
+// SMC + price-action + MTF signal engine — 4H bias / 15m setup / 5m trigger
+// - Direction from 4H structure (USD strength as tie-breaker only)
+// - Setup zones/FVG/OB read from 15m
+// - Entry trigger: 5m liquidity sweep + market structure shift (MSS)
+//   → entry at MSS close (close to price), SL at swept extreme ± 0.3×ATR(5m)
+// - Fallback: 15m zone edge closest to price (never midpoint far away)
+// - TPs at next opposing liquidity: TP1 = 5m swing, TP2 = 15m swing, TP3/TP4 = 4H swing
+// - Order type chosen by side: LIMIT (pullback) or STOP (breakout)
+// - Always returns a signal when candles exist (WEAK fallback if nothing structural)
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -78,15 +81,6 @@ export interface MTFContext {
   fvgs?: any[];
   orderBlocks?: any[];
   liquiditySweeps?: any[];
-  h1OrderBlocks?: any[];
-  h4OrderBlocks?: any[];
-  d1OrderBlocks?: any[];
-  h1Fvgs?: any[];
-  h4Fvgs?: any[];
-  d1Fvgs?: any[];
-  h1LiquiditySweeps?: any[];
-  h4LiquiditySweeps?: any[];
-  d1LiquiditySweeps?: any[];
   usdStrength?: UsdStrength;
   m15StructureFull?: any;
   m15PremiumDiscount?: any;
@@ -140,27 +134,248 @@ function roundTo(pair: string, v: number): number {
   return Number(v.toFixed(priceDecimals(pair)));
 }
 
-function syntheticZone(
+function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
+  const hour = new Date().getUTCHours();
+  if (hour >= 12 && hour < 16) return "overlap";
+  if (hour >= 7 && hour < 10) return "london";
+  if (hour >= 17 && hour < 21) return "ny";
+  if (hour >= 0 && hour < 7) return "asian";
+  return "other";
+}
+
+function pairHasUsd(pair: string): "base" | "quote" | null {
+  const [base, quote] = pair.split("/");
+  if (quote === "USD") return "quote";
+  if (base === "USD") return "base";
+  return null;
+}
+
+function directionFromUsdStrength(
+  pair: string,
+  bias: UsdStrength["bias"],
+): SignalDirection | null {
+  if (bias === "mixed") return null;
+  const role = pairHasUsd(pair);
+  if (!role) return null;
+  if (bias === "usd-strong") return role === "quote" ? "short" : "long";
+  return role === "quote" ? "long" : "short";
+}
+
+function directionFromTrend(trend: string): SignalDirection | null {
+  if (trend === "bullish") return "long";
+  if (trend === "bearish") return "short";
+  return null;
+}
+
+function isLimitSideCorrect(
   direction: SignalDirection,
   entry: number,
-  atr: number,
-  lastCandle: Candle,
-): SupplyDemandZone {
-  const half = atr * 0.75;
-  const top = direction === "long" ? entry + half * 0.5 : entry + half;
-  const bottom = direction === "long" ? entry - half : entry - half * 0.5;
-  return {
-    type: direction === "long" ? "demand" : "supply",
-    top,
-    bottom,
-    index: 0,
-    formedAt: lastCandle?.time ?? 0,
-    swingHigh: top,
-    swingLow: bottom,
-    distanceToPrice: 0,
-    atZone: true,
-  } as SupplyDemandZone;
+  currentPrice: number,
+): boolean {
+  if (!Number.isFinite(entry) || !Number.isFinite(currentPrice)) return false;
+  return direction === "long" ? entry < currentPrice : entry > currentPrice;
 }
+
+function isStopSideCorrect(
+  direction: SignalDirection,
+  entry: number,
+  currentPrice: number,
+): boolean {
+  if (!Number.isFinite(entry) || !Number.isFinite(currentPrice)) return false;
+  return direction === "long" ? entry > currentPrice : entry < currentPrice;
+}
+
+// ===== M5 SWEEP + MSS DETECTOR =============================================
+
+interface SweepMSSResult {
+  found: boolean;
+  entry: number | null;
+  stopLoss: number | null;
+  sweptExtreme: number | null;
+  sweptKind: "low" | "high" | null;
+  mssCandleIndex: number | null;
+  notes: string[];
+}
+
+function detectSweepAndMSS(
+  m5: Candle[],
+  direction: SignalDirection,
+  atr5: number,
+): SweepMSSResult {
+  const empty: SweepMSSResult = {
+    found: false,
+    entry: null,
+    stopLoss: null,
+    sweptExtreme: null,
+    sweptKind: null,
+    mssCandleIndex: null,
+    notes: [],
+  };
+  if (!m5 || m5.length < 25 || !Number.isFinite(atr5) || atr5 <= 0) return empty;
+
+  const swings = detectSwingPoints(m5.slice(-40), 2);
+  if (!swings.length) return empty;
+
+  const oppositeKind = direction === "long" ? "low" : "high";
+  const oppositeSwing = swings
+    .filter((s) => s.kind === oppositeKind)
+    .sort((a, b) => b.index - a.index)
+    .find((s) => m5.length - s.index <= 40);
+
+  if (!oppositeSwing) return empty;
+
+  const swingPrice = oppositeSwing.price;
+  const swingIndexInM5 = m5.length - 40 + oppositeSwing.index;
+  const fromIndex = Math.max(0, swingIndexInM5);
+
+  let sweepCandleIdx: number | null = null;
+  let sweptExtreme: number | null = null;
+
+  for (let i = fromIndex + 1; i < m5.length; i++) {
+    const c = m5[i];
+    if (direction === "long") {
+      if (c.low < swingPrice && c.close > swingPrice) {
+        sweepCandleIdx = i;
+        sweptExtreme = c.low;
+        break;
+      }
+    } else {
+      if (c.high > swingPrice && c.close < swingPrice) {
+        sweepCandleIdx = i;
+        sweptExtreme = c.high;
+        break;
+      }
+    }
+  }
+
+  if (sweepCandleIdx == null || sweptExtreme == null) return empty;
+
+  const mssKind = direction === "long" ? "high" : "low";
+  const mssSwing = swings
+    .filter((s) => s.kind === mssKind)
+    .sort((a, b) => b.index - a.index)
+    .find((s) => {
+      const idx = m5.length - 40 + s.index;
+      return idx > sweepCandleIdx! - 2;
+    });
+
+  if (!mssSwing) return empty;
+
+  let mssCandleIdx: number | null = null;
+  for (let i = sweepCandleIdx + 1; i < m5.length; i++) {
+    const c = m5[i];
+    if (direction === "long" && c.close > mssSwing.price) {
+      mssCandleIdx = i;
+      break;
+    }
+    if (direction === "short" && c.close < mssSwing.price) {
+      mssCandleIdx = i;
+      break;
+    }
+  }
+
+  if (mssCandleIdx == null) return empty;
+
+  const mssCandle = m5[mssCandleIdx];
+  const lastCandle = m5[m5.length - 1];
+  const mssClose = mssCandle.close;
+
+  let entry: number;
+  if (direction === "long") {
+    entry = Math.min(mssClose, lastCandle.close);
+    if (lastCandle.close - mssClose > atr5 * 0.5) entry = lastCandle.close;
+  } else {
+    entry = Math.max(mssClose, lastCandle.close);
+    if (mssClose - lastCandle.close > atr5 * 0.5) entry = lastCandle.close;
+  }
+
+  const slBuffer = atr5 * 0.3;
+  const stopLoss =
+    direction === "long" ? sweptExtreme - slBuffer : sweptExtreme + slBuffer;
+
+  return {
+    found: true,
+    entry,
+    stopLoss,
+    sweptExtreme,
+    sweptKind: direction === "long" ? "low" : "high",
+    mssCandleIndex: mssCandleIdx,
+    notes: [
+      `5m sweep + MSS: swept ${direction === "long" ? "swing low" : "swing high"} @ ${swingPrice.toFixed(5)}, MSS close @ ${mssClose.toFixed(5)}, entry @ ${entry.toFixed(5)}`,
+    ],
+  };
+}
+
+// ===== NEXT LIQUIDITY TARGET ===============================================
+
+function findNextOpposingSwing(
+  candles: Candle[],
+  direction: SignalDirection,
+  entry: number,
+  minDistance: number,
+): number | null {
+  if (!candles || candles.length < 5) return null;
+  const swings = detectSwingPoints(candles, 2);
+  const wantKind = direction === "long" ? "high" : "low";
+  const candidates = swings
+    .filter((s) => s.kind === wantKind)
+    .map((s) => s.price)
+    .filter((p) =>
+      direction === "long" ? p > entry + minDistance : p < entry - minDistance,
+    )
+    .sort((a, b) => Math.abs(a - entry) - Math.abs(b - entry));
+  return candidates[0] ?? null;
+}
+
+function findNextLiquidityLevel(
+  pools: any[],
+  direction: SignalDirection,
+  entry: number,
+  minDistance: number,
+): number | null {
+  let best: number | null = null;
+  for (const z of pools) {
+    const p =
+      typeof z.price === "number"
+        ? z.price
+        : typeof z.top === "number" && typeof z.bottom === "number"
+          ? (z.top + z.bottom) / 2
+          : null;
+    if (p == null || !Number.isFinite(p)) continue;
+    const ok =
+      direction === "long" ? p > entry + minDistance : p < entry - minDistance;
+    if (!ok) continue;
+    if (best == null || Math.abs(p - entry) < Math.abs(best - entry)) best = p;
+  }
+  return best;
+}
+
+// ===== ZONE FALLBACK =======================================================
+
+function zoneEntryClosestToPrice(
+  zone: SupplyDemandZone,
+  direction: SignalDirection,
+  currentPrice: number,
+  atr: number,
+): { entry: number; level: "edge-near" | "mid" } {
+  const isLong = direction === "long";
+  const nearEdge = isLong ? zone.bottom : zone.top;
+  const mid = (zone.top + zone.bottom) / 2;
+
+  if (isLong) {
+    if (mid < currentPrice && currentPrice - mid <= atr * 1.5) {
+      return { entry: mid, level: "mid" };
+    }
+    return { entry: Math.min(nearEdge, currentPrice - atr * 0.15), level: "edge-near" };
+  } else {
+    if (mid > currentPrice && mid - currentPrice <= atr * 1.5) {
+      return { entry: mid, level: "mid" };
+    }
+    return { entry: Math.max(nearEdge, currentPrice + atr * 0.15), level: "edge-near" };
+  }
+}
+
+// ===== FIBONACCI (display-only) =============================================
 
 function buildTrendFibonacci(
   candles: Candle[],
@@ -207,246 +422,22 @@ function buildTrendFibonacci(
   const risk = Math.abs(entry - stopLoss) || 1;
   const dirSign = direction === "long" ? 1 : -1;
 
-  const ret_0_5 = swingEnd - dirSign * range * 0.5;
-  const ret_0_618 = swingEnd - dirSign * range * 0.618;
-  const ext_1_272 = swingStart + dirSign * range * 1.272;
-  const ext_1_618 = swingStart + dirSign * range * 1.618;
-  const ext_2_0 = swingStart + dirSign * range * 2.0;
-  const ext_2_618 = swingStart + dirSign * range * 2.618;
-
-  // Fixed R-multiple TPs (1.5R / 2.5R / 4R / 4R)
-  const tp1 = entry + dirSign * risk * 1.5;
-  const tp2 = entry + dirSign * risk * 2.5;
-  const tp3 = entry + dirSign * risk * 4.0;
-  const tp4 = entry + dirSign * risk * 4.0;
-
   return {
     swingStart,
     swingEnd,
     range,
     direction,
-    ret_0_5,
-    ret_0_618,
-    ext_1_272,
-    ext_1_618,
-    ext_2_0,
-    ext_2_618,
-    tp1,
-    tp2,
-    tp3,
-    tp4,
+    ret_0_5: swingEnd - dirSign * range * 0.5,
+    ret_0_618: swingEnd - dirSign * range * 0.618,
+    ext_1_272: swingStart + dirSign * range * 1.272,
+    ext_1_618: swingStart + dirSign * range * 1.618,
+    ext_2_0: swingStart + dirSign * range * 2.0,
+    ext_2_618: swingStart + dirSign * range * 2.618,
+    tp1: entry + dirSign * risk * 1.5,
+    tp2: entry + dirSign * risk * 2.5,
+    tp3: entry + dirSign * risk * 4.0,
+    tp4: entry + dirSign * risk * 4.0,
   };
-}
-
-function getCandleConfirmation(
-  entryCandles: Candle[],
-  direction: SignalDirection,
-  entry: number,
-  atr: number,
-): { confirmed: boolean; strong: boolean; type: string } {
-  if (!entryCandles || entryCandles.length < 2) {
-    return { confirmed: false, strong: false, type: "insufficient candles" };
-  }
-  const last = entryCandles[entryCandles.length - 1];
-  const prev = entryCandles[entryCandles.length - 2];
-  const range = last.high - last.low;
-  if (range <= 0) return { confirmed: false, strong: false, type: "doji" };
-
-  const body = Math.abs(last.close - last.open);
-  const lowerWick = Math.min(last.open, last.close) - last.low;
-  const upperWick = last.high - Math.max(last.open, last.close);
-  const isGreen = last.close > last.open;
-  const isRed = last.close < last.open;
-
-  if (direction === "long") {
-    const strongPin = lowerWick >= body * 2 && lowerWick >= range * 0.5;
-    const engulfing =
-      isGreen && prev.close < prev.open && last.close > prev.open && last.open < prev.close;
-    const closeTop25 = (last.close - last.low) / range >= 0.75;
-    const nearEntry = last.low <= entry + atr * 0.5;
-    if (nearEntry && (strongPin || engulfing)) {
-      return {
-        confirmed: true,
-        strong: strongPin || (engulfing && closeTop25),
-        type: strongPin ? "bullish pin bar" : "bullish engulfing",
-      };
-    }
-  } else {
-    const strongPin = upperWick >= body * 2 && upperWick >= range * 0.5;
-    const engulfing =
-      isRed && prev.close > prev.open && last.close < prev.open && last.open > prev.close;
-    const closeBottom25 = (last.close - last.low) / range <= 0.25;
-    const nearEntry = last.high >= entry - atr * 0.5;
-    if (nearEntry && (strongPin || engulfing)) {
-      return {
-        confirmed: true,
-        strong: strongPin || (engulfing && closeBottom25),
-        type: strongPin ? "bearish pin bar" : "bearish engulfing",
-      };
-    }
-  }
-
-  return { confirmed: false, strong: false, type: "no rejection at zone" };
-}
-
-function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
-  const hour = new Date().getUTCHours();
-  if (hour >= 12 && hour < 16) return "overlap";
-  if (hour >= 7 && hour < 10) return "london";
-  if (hour >= 17 && hour < 21) return "ny";
-  if (hour >= 0 && hour < 7) return "asian";
-  return "other";
-}
-
-function pairHasUsd(pair: string): "base" | "quote" | null {
-  const [base, quote] = pair.split("/");
-  if (quote === "USD") return "quote";
-  if (base === "USD") return "base";
-  return null;
-}
-
-function directionFromUsdStrength(
-  pair: string,
-  bias: UsdStrength["bias"],
-): SignalDirection | null {
-  if (bias === "mixed") return null;
-  const role = pairHasUsd(pair);
-  if (!role) return null;
-  if (bias === "usd-strong") {
-    return role === "quote" ? "short" : "long";
-  }
-  return role === "quote" ? "long" : "short";
-}
-
-interface StructureSummary {
-  aligned: boolean;
-  kind: "BOS" | "CHoCH" | "none";
-  direction: "bullish" | "bearish" | "none";
-  level: number | null;
-  ageCandles: number | null;
-}
-
-function summarizeStructure(
-  structure: any,
-  direction: SignalDirection,
-  candleCount: number,
-  maxAgeCandles = 30,
-): StructureSummary {
-  if (!structure || !Array.isArray(structure.events) || structure.events.length === 0) {
-    return { aligned: false, kind: "none", direction: "none", level: null, ageCandles: null };
-  }
-  const sorted = [...structure.events].sort(
-    (a: any, b: any) => (b.index ?? 0) - (a.index ?? 0),
-  );
-  const recent = sorted.find(
-    (e: any) => typeof e.index === "number" && candleCount - e.index <= maxAgeCandles,
-  );
-  if (!recent) {
-    return { aligned: false, kind: "none", direction: "none", level: null, ageCandles: null };
-  }
-  const eventDir = recent.direction === "bullish" ? "long" : "short";
-  return {
-    aligned: eventDir === direction,
-    kind: recent.type ?? "BOS",
-    direction: recent.direction ?? "none",
-    level: typeof recent.level === "number" ? recent.level : null,
-    ageCandles: typeof recent.index === "number" ? candleCount - recent.index : null,
-  };
-}
-
-interface VpSummary {
-  hasRealVolume: boolean;
-  hvnNearEntry: boolean;
-  lvnClearToTp1: boolean;
-  secondNodePrice: number | null;
-}
-
-function summarizeVolumeProfile(
-  vp: any,
-  entry: number,
-  tp1: number,
-  atr: number,
-): VpSummary {
-  if (!vp || !Array.isArray(vp.bins) || vp.bins.length === 0) {
-    return { hasRealVolume: false, hvnNearEntry: false, lvnClearToTp1: false, secondNodePrice: null };
-  }
-  const src = String(vp.source ?? "");
-  const hasRealVolume =
-    src === "feed-volume" || src === "ohlcv-estimate" || src === "bar-count-proxy";
-  const bins: { price: number; volume: number }[] = vp.bins;
-  const maxVol = Math.max(...bins.map((b) => b.volume));
-  if (!Number.isFinite(maxVol) || maxVol <= 0) {
-    return { hasRealVolume, hvnNearEntry: false, lvnClearToTp1: false, secondNodePrice: null };
-  }
-  const pocPrice = typeof vp.poc === "number" ? vp.poc : 0;
-  const withoutPoc = bins.filter(
-    (b) => Math.abs(b.price - pocPrice) > (atr * 0.05 || 1e-9),
-  );
-  const sortedByVol = [...withoutPoc].sort((a, b) => b.volume - a.volume);
-  const second = sortedByVol[0] ?? null;
-  const secondNodePrice = second?.price ?? null;
-
-  const nearEntry = (price: number) => Math.abs(price - entry) <= atr * 0.75;
-  const hvnNearEntry =
-    nearEntry(pocPrice) || (secondNodePrice != null && nearEntry(secondNodePrice));
-
-  const lo = Math.min(entry, tp1);
-  const hi = Math.max(entry, tp1);
-  const between = bins.filter((b) => b.price >= lo && b.price <= hi);
-  const lvnClearToTp1 = between.every((b) => b.volume < maxVol * 0.5);
-
-  return { hasRealVolume, hvnNearEntry, lvnClearToTp1, secondNodePrice };
-}
-
-// ===== ZONE ENTRY HELPERS ===================================================
-
-interface ZoneCandidate {
-  zone: SupplyDemandZone;
-  source: "5m" | "15m" | "h1" | "fvg" | "ob" | "pool" | "synthetic";
-  entry: number;
-  isCorrectSide: boolean;
-}
-
-function zoneEntryForDirection(
-  zone: SupplyDemandZone,
-  direction: SignalDirection,
-  currentPrice: number,
-  poc: number | null,
-  atr: number,
-): { entry: number; level: "poc" | "mid" | "edge-fallback" } {
-  const isLong = direction === "long";
-  const edge = isLong ? zone.top : zone.bottom;
-  const mid = (zone.top + zone.bottom) / 2;
-  const reachable = isLong ? mid < currentPrice : mid > currentPrice;
-
-  if (poc != null && poc >= zone.bottom && poc <= zone.top) {
-    return { entry: poc, level: "poc" };
-  }
-  if (reachable) {
-    return { entry: mid, level: "mid" };
-  }
-  const pulled = isLong
-    ? Math.max(zone.bottom, Math.min(edge, currentPrice - atr * 0.25))
-    : Math.min(zone.top, Math.max(edge, currentPrice + atr * 0.25));
-  return { entry: pulled, level: "edge-fallback" };
-}
-
-function isLimitSideCorrect(
-  direction: SignalDirection,
-  entry: number,
-  currentPrice: number,
-): boolean {
-  if (!Number.isFinite(entry) || !Number.isFinite(currentPrice)) return false;
-  return direction === "long" ? entry < currentPrice : entry > currentPrice;
-}
-
-function isStopSideCorrect(
-  direction: SignalDirection,
-  entry: number,
-  currentPrice: number,
-): boolean {
-  if (!Number.isFinite(entry) || !Number.isFinite(currentPrice)) return false;
-  return direction === "long" ? entry > currentPrice : entry < currentPrice;
 }
 
 // ===== MAIN =================================================================
@@ -454,41 +445,38 @@ function isStopSideCorrect(
 export function buildInstitutionalSignal(
   input: InstitutionalSignalInput,
 ): InstitutionalSignalResult {
-  const { candles, currentPrice, pair, mtf } = input;
+  const { currentPrice, pair, mtf } = input;
   const mode: SniperMode = input.sniperMode ?? "scoring";
 
-  if (!candles || candles.length < 20) {
-    return { setup: null, reason: "Not enough candles.", notes: [] };
+  const m5 =
+    input.m5Candles && input.m5Candles.length >= 20
+      ? input.m5Candles
+      : input.timeframe === "5m"
+        ? input.candles
+        : [];
+  const m15 =
+    input.m15Candles && input.m15Candles.length >= 20
+      ? input.m15Candles
+      : input.timeframe === "15m"
+        ? input.candles
+        : [];
+  const h4 = input.h4Candles && input.h4Candles.length >= 20 ? input.h4Candles : [];
+
+  if (!m5.length && !m15.length) {
+    return { setup: null, reason: "Not enough candles (need 5m or 15m).", notes: [] };
   }
   if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
     return { setup: null, reason: "Current price is not valid.", notes: [] };
   }
 
-  const atr = calcATR(candles, 14);
-  const lastCandle = candles[candles.length - 1];
-
-  // -------- TRENDS: D1 → H4 → H1 --------
-  let d1Trend = "neutral";
+  // -------- 4H BIAS --------
   let h4Trend = "neutral";
-  let h1Trend = "neutral";
-
-  if (input.d1Candles && input.d1Candles.length >= 20) {
-    d1Trend = String(
-      (mtf?.d1Structure ?? detectMarketStructure(input.d1Candles)).trend ?? "neutral",
-    );
-  }
-  if (input.h4Candles && input.h4Candles.length >= 20) {
+  if (h4.length) {
     h4Trend = String(
-      (mtf?.h4Structure ?? detectMarketStructure(input.h4Candles)).trend ?? "neutral",
-    );
-  }
-  if (input.h1Candles && input.h1Candles.length >= 20) {
-    h1Trend = String(
-      (mtf?.h1Structure ?? detectMarketStructure(input.h1Candles)).trend ?? "neutral",
+      (mtf?.h4Structure ?? detectMarketStructure(h4)).trend ?? "neutral",
     );
   }
 
-  // -------- USD STRENGTH --------
   const usdStrength = mtf?.usdStrength ?? null;
   const usdRole = pairHasUsd(pair);
   const usdDirection = usdStrength
@@ -496,334 +484,217 @@ export function buildInstitutionalSignal(
     : null;
 
   let direction: SignalDirection;
-  let directionSource: "usd-strength" | "H1" | "H4" | "D1" | "momentum";
+  let directionSource: "H4" | "usd-strength" | "M5-momentum";
 
-  if (usdDirection) {
+  const h4Dir = directionFromTrend(h4Trend);
+  if (h4Dir) {
+    direction = h4Dir;
+    directionSource = "H4";
+  } else if (usdDirection) {
     direction = usdDirection;
     directionSource = "usd-strength";
   } else {
-    direction =
-      h1Trend === "bearish"
-        ? "short"
-        : h1Trend === "bullish"
-          ? "long"
-          : h4Trend === "bearish"
-            ? "short"
-            : h4Trend === "bullish"
-              ? "long"
-              : d1Trend === "bearish"
-                ? "short"
-                : d1Trend === "bullish"
-                  ? "long"
-                  : lastCandle.close >= lastCandle.open
-                    ? "long"
-                    : "short";
-    directionSource =
-      h1Trend !== "neutral"
-        ? "H1"
-        : h4Trend !== "neutral"
-          ? "H4"
-          : d1Trend !== "neutral"
-            ? "D1"
-            : "momentum";
+    const ref = m5.length ? m5 : m15;
+    const last = ref[ref.length - 1];
+    direction = last.close >= last.open ? "long" : "short";
+    directionSource = "M5-momentum";
   }
 
-  const targetZoneType: "demand" | "supply" =
-    direction === "long" ? "demand" : "supply";
+  // -------- ATRs --------
+  const atr5 = m5.length ? calcATR(m5, 14) : 0;
+  const atr15 = m15.length ? calcATR(m15, 14) : 0;
+  const refAtr = atr5 || atr15 || calcATR(input.candles, 14);
 
-  // -------- M15 trend --------
-  let m15Trend = "unknown";
-  if (mtf?.m15Structure?.trend) {
-    m15Trend = String(mtf.m15Structure.trend);
-  } else if (input.m15Candles && input.m15Candles.length >= 20) {
-    m15Trend = String(detectMarketStructure(input.m15Candles).trend ?? "neutral");
-  }
-  const m15Aligned =
-    (direction === "long" && m15Trend === "bullish") ||
-    (direction === "short" && m15Trend === "bearish");
+  const sweepMSS = m5.length ? detectSweepAndMSS(m5, direction, atr5 || refAtr) : null;
 
-  const vp = input.overlays?.volumeProfile ?? null;
-  const poc = vp?.poc ?? null;
-  const vah = vp?.vah ?? null;
-  const val = vp?.val ?? null;
-
-  const m5Zones =
-    input.m5Overlays?.sdZones ??
-    (input.timeframe === "5m" ? input.overlays?.sdZones ?? [] : []);
-  const m15Zones = mtf?.m15Zones ?? input.m15Overlays?.sdZones ?? [];
-  const h1Zones = mtf?.h1Zones ?? [];
-
-  // -------- ENTRY: correct-side scan (zone → FVG → OB → pool → synthetic) --
+  // -------- ENTRY + SL --------
+  let entryFinal: number | null = null;
+  let stopLoss: number | null = null;
+  let entryLevel: "sweep-mss" | "zone-mid" | "zone-edge" | "synthetic" = "synthetic";
+  let slBasis: "swept-extreme" | "zone-edge" | "atr-floor" = "atr-floor";
   let chosenZone: SupplyDemandZone | null = null;
-  let zoneSource: "5m" | "15m" | "h1" | "fvg" | "ob" | "pool" | "synthetic" = "5m";
-  let biasOverride = false;
-  let entry: number | null = null;
-  let entryLevel: "poc" | "mid" | "edge-fallback" | "synthetic" = "edge-fallback";
-  let pocAligned = false;
+  let zoneSource: "m15-zone" | "m15-fvg" | "m15-ob" | "m15-pool" | "synthetic" =
+    "synthetic";
+  const warnings: string[] = [];
 
-  const tryZones = (
-    list: SupplyDemandZone[],
-    source: "5m" | "15m" | "h1",
-    matchType: boolean,
-  ): ZoneCandidate | null => {
-    const filtered = matchType
-      ? list.filter((z) => z.type === targetZoneType)
-      : list;
+  if (sweepMSS && sweepMSS.found && sweepMSS.entry != null && sweepMSS.stopLoss != null) {
+    entryFinal = sweepMSS.entry;
+    stopLoss = sweepMSS.stopLoss;
+    entryLevel = "sweep-mss";
+    slBasis = "swept-extreme";
+  } else {
+    const m15Zones = mtf?.m15Zones ?? input.m15Overlays?.sdZones ?? [];
+    const wantType = direction === "long" ? "demand" : "supply";
+    const filtered = m15Zones.filter((z) => z.type === wantType);
     const sorted = [...filtered].sort(
       (a, b) => Math.abs(currentPrice - a.top) - Math.abs(currentPrice - b.top),
     );
+
     for (const z of sorted) {
-      const pick = zoneEntryForDirection(z, direction, currentPrice, poc, atr);
+      const pick = zoneEntryClosestToPrice(z, direction, currentPrice, atr15 || refAtr);
       if (isLimitSideCorrect(direction, pick.entry, currentPrice)) {
-        return { zone: z, source, entry: pick.entry, isCorrectSide: true };
+        entryFinal = pick.entry;
+        chosenZone = z;
+        entryLevel = pick.level === "mid" ? "zone-mid" : "zone-edge";
+        zoneSource = "m15-zone";
+        break;
       }
     }
-    return null;
-  };
 
-  let candidate: ZoneCandidate | null = null;
-  candidate =
-    tryZones(m5Zones, "5m", true) ??
-    tryZones(m15Zones, "15m", true) ??
-    tryZones(h1Zones, "h1", true);
-
-  if (candidate) {
-    chosenZone = candidate.zone;
-    zoneSource = candidate.source;
-    entry = candidate.entry;
-    if (poc != null && poc >= chosenZone.bottom && poc <= chosenZone.top && entry === poc) {
-      pocAligned = true;
-      entryLevel = "poc";
-    } else if (Math.abs(entry - (chosenZone.top + chosenZone.bottom) / 2) < 1e-9) {
-      entryLevel = "mid";
-    } else {
-      entryLevel = "edge-fallback";
-    }
-  } else {
-    const fvgsAll: any[] =
-      input.m5Overlays?.fvgs ?? (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
-    const fvgEntry = ((): number | null => {
-      for (const f of fvgsAll) {
+    if (entryFinal == null) {
+      const fvgs: any[] =
+        input.m15Overlays?.fvgs ?? (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
+      for (const f of fvgs) {
         const top = Math.max(f.top ?? 0, f.bottom ?? 0);
         const bottom = Math.min(f.top ?? 0, f.bottom ?? 0);
         if (!Number.isFinite(top) || !Number.isFinite(bottom) || top <= bottom) continue;
-        const candidateEntry = direction === "long" ? top : bottom;
-        if (isLimitSideCorrect(direction, candidateEntry, currentPrice)) {
-          return candidateEntry;
+        const cand = direction === "long" ? top : bottom;
+        if (isLimitSideCorrect(direction, cand, currentPrice)) {
+          entryFinal = cand;
+          entryLevel = "zone-edge";
+          zoneSource = "m15-fvg";
+          break;
         }
       }
-      return null;
-    })();
-    if (fvgEntry != null) {
-      entry = fvgEntry;
-      entryLevel = "edge-fallback";
-      zoneSource = "fvg";
-      chosenZone = syntheticZone(direction, entry, atr, lastCandle);
-      biasOverride = true;
-    } else {
-      const obsAll: any[] =
-        input.m5Overlays?.orderBlocks ??
+    }
+
+    if (entryFinal == null) {
+      const obs: any[] =
+        input.m15Overlays?.orderBlocks ??
         (input.overlays as any)?.orderBlocks ??
         mtf?.orderBlocks ??
         [];
-      const obEntry = ((): number | null => {
-        for (const o of obsAll) {
-          const top = Math.max(o.top ?? 0, o.bottom ?? 0);
-          const bottom = Math.min(o.top ?? 0, o.bottom ?? 0);
-          if (!Number.isFinite(top) || !Number.isFinite(bottom) || top <= bottom) continue;
-          const candidateEntry = direction === "long" ? top : bottom;
-          if (isLimitSideCorrect(direction, candidateEntry, currentPrice)) {
-            return candidateEntry;
-          }
-        }
-        return null;
-      })();
-      if (obEntry != null) {
-        entry = obEntry;
-        entryLevel = "edge-fallback";
-        zoneSource = "ob";
-        chosenZone = syntheticZone(direction, entry, atr, lastCandle);
-        biasOverride = true;
-      } else {
-        const poolsAll: any[] = [
-          ...((mtf as any)?.m15LiquidityZones ?? []),
-          ...((input.overlays as any)?.liquidityZones ?? []),
-        ];
-        const poolEntry = ((): number | null => {
-          let best: number | null = null;
-          for (const z of poolsAll) {
-            const p =
-              typeof z.price === "number"
-                ? z.price
-                : typeof z.top === "number" && typeof z.bottom === "number"
-                  ? (z.top + z.bottom) / 2
-                  : null;
-            if (p == null || !Number.isFinite(p)) continue;
-            if (!isLimitSideCorrect(direction, p, currentPrice)) continue;
-            if (best == null || Math.abs(p - currentPrice) < Math.abs(best - currentPrice)) {
-              best = p;
-            }
-          }
-          return best;
-        })();
-        if (poolEntry != null) {
-          entry = poolEntry;
-          entryLevel = "edge-fallback";
-          zoneSource = "pool";
-          chosenZone = syntheticZone(direction, entry, atr, lastCandle);
-          biasOverride = true;
-        } else {
-          entry = direction === "long" ? currentPrice - atr : currentPrice + atr;
-          entryLevel = "synthetic";
-          zoneSource = "synthetic";
-          chosenZone = syntheticZone(direction, entry, atr, lastCandle);
-          biasOverride = true;
+      for (const o of obs) {
+        const top = Math.max(o.top ?? 0, o.bottom ?? 0);
+        const bottom = Math.min(o.top ?? 0, o.bottom ?? 0);
+        if (!Number.isFinite(top) || !Number.isFinite(bottom) || top <= bottom) continue;
+        const cand = direction === "long" ? top : bottom;
+        if (isLimitSideCorrect(direction, cand, currentPrice)) {
+          entryFinal = cand;
+          entryLevel = "zone-edge";
+          zoneSource = "m15-ob";
+          break;
         }
       }
     }
-  }
 
-  if (!Number.isFinite(entry as number)) {
-    return { setup: null, reason: "Could not derive an entry.", notes: [] };
-  }
-  let entryFinal = entry as number;
-  let orderType: OrderType = "limit";
-  let signalLabel: SignalLabel = direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
-
-  // If the derived entry ended up on the wrong side for a limit, switch to
-  // a stop order on the correct side of price (breakout entry).
-  if (!isLimitSideCorrect(direction, entryFinal, currentPrice)) {
-    // BUY STOP: above price; SELL STOP: below price
-    entryFinal =
-      direction === "long" ? currentPrice + atr * 0.5 : currentPrice - atr * 0.5;
-    // Ensure correct side after the shift
-    if (!isStopSideCorrect(direction, entryFinal, currentPrice)) {
-      entryFinal =
-        direction === "long" ? currentPrice + atr : currentPrice - atr;
+    if (entryFinal == null) {
+      const pools: any[] = [
+        ...((mtf as any)?.m15LiquidityZones ?? []),
+        ...((input.overlays as any)?.liquidityZones ?? []),
+      ];
+      for (const z of pools) {
+        const p =
+          typeof z.price === "number"
+            ? z.price
+            : typeof z.top === "number" && typeof z.bottom === "number"
+              ? (z.top + z.bottom) / 2
+              : null;
+        if (p == null || !Number.isFinite(p)) continue;
+        if (isLimitSideCorrect(direction, p, currentPrice)) {
+          entryFinal = p;
+          entryLevel = "zone-edge";
+          zoneSource = "m15-pool";
+          break;
+        }
+      }
     }
-    orderType = "stop";
-    signalLabel = direction === "long" ? "BUY STOP" : "SELL STOP";
-    entryLevel = "edge-fallback";
-    zoneSource = "synthetic";
-    chosenZone = syntheticZone(direction, entryFinal, atr, lastCandle);
-    biasOverride = true;
-  }
 
-  // -------- Candle confirmation --------
-  const confirmationCandles =
-    input.m1Candles && input.m1Candles.length >= 10 ? input.m1Candles : candles;
-  const confirmationTf =
-    input.m1Candles && input.m1Candles.length >= 10 ? "1m" : "5m";
-  const confirmation = getCandleConfirmation(
-    confirmationCandles,
-    direction,
-    entryFinal,
-    atr,
-  );
+    if (entryFinal == null) {
+      entryFinal =
+        direction === "long" ? currentPrice - refAtr * 0.5 : currentPrice + refAtr * 0.5;
+      entryLevel = "synthetic";
+      zoneSource = "synthetic";
+    }
 
-  // -------- SL: M5 (entry-timeframe) liquidity --------
-  const m5CandlesForSwings =
-    input.m5Candles && input.m5Candles.length >= 20
-      ? input.m5Candles
-      : input.timeframe === "5m"
-        ? candles
-        : input.m15Candles && input.m15Candles.length >= 20
-          ? input.m15Candles
-          : candles;
-
-  let m5Swings = detectSwingPoints(m5CandlesForSwings, 2);
-  if (m5Swings.length === 0) {
-    m5Swings = detectSwingPoints(m5CandlesForSwings, 1);
-  }
-
-  const m5Atr =
-    input.m5Candles && input.m5Candles.length >= 20
-      ? calcATR(input.m5Candles, 14)
-      : input.timeframe === "5m"
-        ? atr
-        : atr;
-
-  const protectiveBoundary =
-    direction === "long"
-      ? chosenZone
-        ? chosenZone.bottom
-        : entryFinal
-      : chosenZone
-        ? chosenZone.top
-        : entryFinal;
-
-  const recentSwingBehind =
-    direction === "long"
-      ? m5Swings
-          .filter((s) => s.kind === "low" && s.price < protectiveBoundary)
-          .sort((a, b) => b.index - a.index)[0]
-      : m5Swings
-          .filter((s) => s.kind === "high" && s.price > protectiveBoundary)
-          .sort((a, b) => b.index - a.index)[0];
-
-  const slBuffer = m5Atr * 0.5;
-  let stopLoss: number;
-  let slBasis: "m5-liquidity" | "zone-edge" | "atr-floor";
-
-  if (recentSwingBehind) {
-    stopLoss =
+    const slBuffer = (atr15 || refAtr) * 0.5;
+    const protectiveBoundary =
       direction === "long"
-        ? recentSwingBehind.price - slBuffer
-        : recentSwingBehind.price + slBuffer;
-    slBasis = "m5-liquidity";
-  } else {
+        ? chosenZone
+          ? chosenZone.bottom
+          : entryFinal
+        : chosenZone
+          ? chosenZone.top
+          : entryFinal;
     stopLoss =
       direction === "long"
         ? protectiveBoundary - slBuffer
         : protectiveBoundary + slBuffer;
-    slBasis = "zone-edge";
+    slBasis = chosenZone ? "zone-edge" : "atr-floor";
   }
 
-  const minDistance = m5Atr * 0.75;
-  if (!Number.isFinite(stopLoss) || Math.abs(entryFinal - stopLoss) < minDistance) {
-    stopLoss =
-      direction === "long" ? entryFinal - minDistance : entryFinal + minDistance;
-    slBasis = "atr-floor";
+  if (!Number.isFinite(entryFinal as number) || !Number.isFinite(stopLoss as number)) {
+    return { setup: null, reason: "Could not derive entry/SL.", notes: [] };
+  }
+  const entryE = entryFinal as number;
+  let stopLossE = stopLoss as number;
+
+  const slFloor = (atr5 || refAtr) * 0.75;
+  if (Math.abs(entryE - stopLossE) < slFloor) {
+    stopLossE = direction === "long" ? entryE - slFloor : entryE + slFloor;
+    if (slBasis === "swept-extreme") {
+      warnings.push("⚠️ SL widened to 0.75×ATR(5m) floor — swept extreme too close");
+    }
   }
 
   if (
-    !Number.isFinite(stopLoss) ||
-    (direction === "long" && stopLoss >= entryFinal) ||
-    (direction === "short" && stopLoss <= entryFinal)
+    (direction === "long" && stopLossE >= entryE) ||
+    (direction === "short" && stopLossE <= entryE)
   ) {
-    stopLoss =
-      direction === "long" ? entryFinal - minDistance : entryFinal + minDistance;
+    stopLossE = direction === "long" ? entryE - slFloor : entryE + slFloor;
     slBasis = "atr-floor";
   }
 
-  // -------- TP: fixed R-multiples (1.5R / 2.5R / 4R / 4R) --------
-  const risk = Math.abs(entryFinal - stopLoss);
+  // -------- ORDER TYPE --------
+  let orderType: OrderType;
+  let signalLabel: SignalLabel;
+  if (isLimitSideCorrect(direction, entryE, currentPrice)) {
+    orderType = "limit";
+    signalLabel = direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
+  } else if (isStopSideCorrect(direction, entryE, currentPrice)) {
+    orderType = "stop";
+    signalLabel = direction === "long" ? "BUY STOP" : "SELL STOP";
+  } else {
+    return {
+      setup: null,
+      reason: "Entry is neither a valid limit nor a valid stop side.",
+      notes: warnings,
+    };
+  }
+
+  // -------- TPs: next opposing liquidity (structure-based) --------
+  const risk = Math.abs(entryE - stopLossE);
   const dirSign = direction === "long" ? 1 : -1;
+  const minTp = (atr5 || refAtr) * 0.5;
 
-  const takeProfit1 = entryFinal + dirSign * risk * 1.5;
-  const takeProfit2 = entryFinal + dirSign * risk * 2.5;
-  const takeProfit3 = entryFinal + dirSign * risk * 4.0;
-  const takeProfit4 = entryFinal + dirSign * risk * 4.0;
+  let tp1 = findNextOpposingSwing(m5, direction, entryE, minTp);
+  if (tp1 == null) tp1 = findNextOpposingSwing(m15, direction, entryE, minTp);
+  if (tp1 == null) tp1 = entryE + dirSign * risk * 1.5;
 
-  const fibSourceCandles =
-    input.m5Candles && input.m5Candles.length >= 20
-      ? input.m5Candles
-      : zoneSource === "15m" && input.m15Candles && input.m15Candles.length >= 20
-        ? input.m15Candles
-        : candles;
-  const fib = buildTrendFibonacci(fibSourceCandles, direction, entryFinal, stopLoss);
-  fib.tp1 = takeProfit1;
-  fib.tp2 = takeProfit2;
-  fib.tp3 = takeProfit3;
-  fib.tp4 = takeProfit4;
+  const poolsM15: any[] = [
+    ...((mtf as any)?.m15LiquidityZones ?? []),
+    ...((input.overlays as any)?.liquidityZones ?? []),
+  ];
+  let tp2 = findNextOpposingSwing(m15, direction, entryE, Math.abs(tp1 - entryE));
+  if (tp2 == null) tp2 = findNextLiquidityLevel(poolsM15, direction, entryE, Math.abs(tp1 - entryE));
+  if (tp2 == null) tp2 = entryE + dirSign * risk * 2.5;
 
+  let tp3 = findNextOpposingSwing(h4, direction, entryE, Math.abs(tp2 - entryE));
+  if (tp3 == null) tp3 = entryE + dirSign * risk * 4.0;
+
+  let tp4 = tp3;
+  if (h4.length >= 30) {
+    const larger = findNextOpposingSwing(h4, direction, entryE, Math.abs(tp3 - entryE));
+    if (larger != null) tp4 = larger;
+  }
+
+  const toPips = (p: number) => Math.round(Math.abs(p - entryE) / pipSize(pair));
   const riskPips = Math.round(risk / pipSize(pair));
-  const toPips = (p: number) => Math.round(Math.abs(p - entryFinal) / pipSize(pair));
   const rewardPips: [number, number, number, number] = [
-    toPips(takeProfit1),
-    toPips(takeProfit2),
-    toPips(takeProfit3),
-    toPips(takeProfit4),
+    toPips(tp1),
+    toPips(tp2),
+    toPips(tp3),
+    toPips(tp4),
   ];
   const rr = (r: number) => `1:${(r / (riskPips || 1)).toFixed(1)}`;
   const riskReward: [string, string, string, string] = [
@@ -833,293 +704,106 @@ export function buildInstitutionalSignal(
     rr(rewardPips[3]),
   ];
 
-  // -------- Session & alignment --------
+  // -------- CONFIRMATION + SCORING --------
   const session = getSession();
   const sessionGood =
     session === "london" || session === "ny" || session === "overlap";
 
-  const macroAligned =
-    (direction === "long" &&
-      (h1Trend === "bullish" || h4Trend === "bullish" || d1Trend === "bullish")) ||
-    (direction === "short" &&
-      (h1Trend === "bearish" || h4Trend === "bearish" || d1Trend === "bearish"));
+  const m15Trend = m15.length
+    ? String((mtf?.m15Structure ?? detectMarketStructure(m15)).trend ?? "neutral")
+    : "neutral";
+  const m15Aligned =
+    (direction === "long" && m15Trend === "bullish") ||
+    (direction === "short" && m15Trend === "bearish");
 
   const usdAligned =
     !usdRole || !usdStrength
       ? true
       : usdDirection != null && usdDirection === direction;
 
-  const biasAligned =
-    !biasOverride && m15Aligned && (usdRole ? usdAligned : macroAligned);
-
-  // -------- SMC / VP gates (scoring only) --------
-  const fvgs =
-    input.m5Overlays?.fvgs ?? (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
-  const obs =
-    input.m5Overlays?.orderBlocks ??
-    (input.overlays as any)?.orderBlocks ??
-    mtf?.orderBlocks ??
-    [];
-  const hasFvgOverlap = fvgs.some(
-    (f: any) =>
-      entryFinal >= Math.min(f.bottom, f.top) &&
-      entryFinal <= Math.max(f.bottom, f.top),
-  );
-  const hasObOverlap = obs.some(
-    (o: any) =>
-      entryFinal >= Math.min(o.bottom, o.top) &&
-      entryFinal <= Math.max(o.bottom, o.top),
-  );
-
-  const sweepsAll: any[] = [
-    ...((mtf as any)?.liquiditySweeps ?? []),
-    ...((input.overlays as any)?.liquiditySweeps ?? []),
-  ];
-  const recentSweep = sweepsAll.some(
-    (s: any) => typeof s.index === "number" && s.index >= candles.length - 15,
-  );
-
-  const confLast = confirmationCandles[confirmationCandles.length - 1];
-  const avgVol =
-    confirmationCandles.slice(-20).reduce((s, c) => s + (c.volume ?? 0), 0) / 20;
-  const volumeStrong = confLast && avgVol > 0 && (confLast.volume ?? 0) >= avgVol * 1.5;
-
-  const midEntry = entryLevel === "mid" || entryLevel === "poc";
-
-  const structureAny = (input.overlays as any)?.structure ?? null;
-  const mtfStructureFull = (mtf as any)?.m15StructureFull ?? null;
-
-  const structureSummaryM5 = summarizeStructure(
-    structureAny,
-    direction,
-    candles.length,
-    30,
-  );
-  const structureSummaryM15 = summarizeStructure(
-    mtfStructureFull,
-    direction,
-    Array.isArray(input.m15Candles) ? input.m15Candles.length : 0,
-    30,
-  );
-  const bosChochAligned = structureSummaryM5.aligned || structureSummaryM15.aligned;
-
-  const pdAny =
-    (input.overlays as any)?.premiumDiscount ??
-    (mtf as any)?.m15PremiumDiscount ??
-    null;
-  const pdZone: "premium" | "discount" | "equilibrium" | "none" =
-    pdAny?.zone ?? "none";
-  const discountForLong = direction === "long" && pdZone === "discount";
-  const premiumForShort = direction === "short" && pdZone === "premium";
-
-  const liquidityPoolTarget = (() => {
-    const pools: any[] = [
-      ...((mtf as any)?.m15LiquidityZones ?? []),
-      ...((input.overlays as any)?.liquidityZones ?? []),
-    ];
-    return pools.some((z) => {
-      const p =
-        typeof z.price === "number"
-          ? z.price
-          : typeof z.top === "number" && typeof z.bottom === "number"
-            ? (z.top + z.bottom) / 2
-            : null;
-      if (p == null) return false;
-      if (direction === "long") return p > entryFinal && p <= entryFinal + atr * 2;
-      return p < entryFinal && p >= entryFinal - atr * 2;
-    });
-  })();
-
-  const vpForSummary =
-    (input.overlays as any)?.volumeProfile ??
-    (mtf as any)?.m15VolumeProfile ??
-    null;
-  const vpSummary = summarizeVolumeProfile(vpForSummary, entryFinal, takeProfit1, atr);
-
-  const gates = {
-    biasAligned,
-    m15Aligned,
-    usdAligned,
-    midEntry,
-    confirmation: confirmation.confirmed,
-    strongConfirmation: confirmation.strong,
-    sessionGood,
-    fvgOverlap: hasFvgOverlap,
-    obOverlap: hasObOverlap,
-    liquiditySweep: recentSweep,
-    volumeStrong,
-    pocAligned,
-    bosChochAligned,
-    discountForLong,
-    premiumForShort,
-    liquidityPoolTarget,
-    hvnConfluence: vpSummary.hvnNearEntry,
-    lvnPathClear: vpSummary.lvnClearToTp1,
-    vpRealVolume: vpSummary.hasRealVolume,
-  };
-
-  // -------- Strict mode (scanner only) --------
-  if (
-    mode === "strict" &&
-    usdRole &&
-    usdStrength &&
-    usdStrength.bias !== "mixed" &&
-    !usdAligned
-  ) {
-    return {
-      setup: null,
-      reason: `Strict mode blocked — ${pair} contradicts global USD strength (${usdStrength.bias}).`,
-      notes: [],
-    };
-  }
-
-  const strictPassed =
-    gates.biasAligned &&
-    gates.m15Aligned &&
-    gates.midEntry &&
-    gates.confirmation &&
-    gates.strongConfirmation &&
-    gates.sessionGood &&
-    (gates.fvgOverlap || gates.obOverlap) &&
-    gates.liquiditySweep &&
-    gates.volumeStrong &&
-    gates.usdAligned;
-
-  if (mode === "strict" && !strictPassed) {
-    const missed = Object.entries(gates)
-      .filter(([, v]) => !v)
-      .map(([k]) => k)
-      .join(", ");
-    return {
-      setup: null,
-      reason: `Strict mode blocked entry — missing gates: ${missed}.`,
-      notes: [],
-    };
-  }
-
-  // -------- Scoring --------
   let score = 50;
-  if (gates.biasAligned) score += 10;
-  if (gates.m15Aligned) score += 10;
-  if (gates.usdAligned) score += 10;
-  if (gates.midEntry) score += 10;
-  if (gates.confirmation) score += 10;
-  if (gates.strongConfirmation) score += 5;
-  if (gates.sessionGood) score += 5;
-  if (gates.fvgOverlap) score += 5;
-  if (gates.obOverlap) score += 5;
-  if (gates.liquiditySweep) score += 10;
-  if (gates.volumeStrong) score += 5;
-  if (gates.pocAligned) score += 5;
-  if (gates.bosChochAligned) score += 5;
-  if (gates.discountForLong || gates.premiumForShort) score += 5;
-  if (gates.liquidityPoolTarget) score += 5;
-  if (gates.hvnConfluence && gates.vpRealVolume) score += 5;
-  if (gates.lvnPathClear) score += 3;
-
-  if (entryLevel === "synthetic") score -= 25;
-  if (zoneSource === "synthetic" || zoneSource === "pool") score -= 10;
-  if (slBasis === "atr-floor") score -= 5;
-  if (orderType === "stop") score -= 5;
+  if (directionSource === "H4") score += 15;
+  if (m15Aligned) score += 15;
+  if (usdAligned) score += 5;
+  if (entryLevel === "sweep-mss") score += 20;
+  if (slBasis === "swept-extreme") score += 10;
+  if (sessionGood) score += 5;
+  if (entryLevel === "zone-edge") score += 5;
+  if (entryLevel === "zone-mid") score += 3;
+  if (entryLevel === "synthetic") score -= 20;
 
   score = Math.max(0, Math.min(100, score));
 
   let confidence: Confidence;
-  if (entryLevel === "synthetic" || zoneSource === "synthetic") {
-    confidence = "WEAK";
-  } else if (score >= 75 && (gates.midEntry || gates.pocAligned) && gates.confirmation) {
-    confidence = "HIGH";
-  } else {
+  if (entryLevel === "sweep-mss" && m15Aligned) confidence = "HIGH";
+  else if (entryLevel === "sweep-mss" || entryLevel === "zone-edge" || entryLevel === "zone-mid")
     confidence = "MEDIUM";
-  }
+  else confidence = "WEAK";
 
-  const slNote =
-    slBasis === "m5-liquidity"
-      ? "previous M5 swing behind zone + 0.5×ATR(M5)"
-      : slBasis === "zone-edge"
-        ? "zone opposite edge + 0.5×ATR(M5)"
-        : "0.75×ATR(M5) floor (no structural swing behind entry)";
+  if (confidence === "WEAK") {
+    warnings.push(
+      "⚠️ WEAK — no structural trigger (no M5 sweep+MSS, no valid 15m zone close to price)",
+    );
+  }
+  if (directionSource !== "H4") {
+    warnings.push(`ℹ️ Direction from ${directionSource}, not 4H`);
+  }
 
   const entryNote =
-    entryLevel === "poc"
-      ? "POC inside zone (sniper)"
-      : entryLevel === "mid"
-        ? "50% zone equilibrium"
-        : entryLevel === "synthetic"
-          ? `⚠️ synthetic entry — no structural zone on the correct side (${signalLabel})`
-          : `zone edge fallback (${zoneSource.toUpperCase()})`;
+    entryLevel === "sweep-mss"
+      ? "5m liquidity sweep + MSS close (entry right at structure)"
+      : entryLevel === "zone-mid"
+        ? "15m zone midpoint (close to price)"
+        : entryLevel === "zone-edge"
+          ? `15m ${zoneSource.replace("m15-", "").toUpperCase()} edge closest to price`
+          : `⚠️ synthetic ${direction === "long" ? "pullback" : "rally"} 0.5×ATR — no structural trigger`;
 
-  const usdNote = usdStrength
-    ? `USD strength: score ${usdStrength.score} (${usdStrength.bias})${usdRole ? ` · pair ${usdAligned ? "aligned" : "conflicts"}` : ""}`
-    : "USD strength: n/a";
+  const slNote =
+    slBasis === "swept-extreme"
+      ? "swept 5m swing extreme ± 0.3×ATR(5m)"
+      : slBasis === "zone-edge"
+        ? "15m zone opposite edge + 0.5×ATR(15m)"
+        : "0.75×ATR(5m) floor";
 
-  const bosLabel = gates.bosChochAligned
-    ? `${structureSummaryM5.aligned ? structureSummaryM5.kind : structureSummaryM15.kind} ${
-        structureSummaryM5.aligned
-          ? structureSummaryM5.direction
-          : structureSummaryM15.direction
-      }`
-    : "—";
+  const fib = buildTrendFibonacci(
+    m15.length ? m15 : input.candles,
+    direction,
+    entryE,
+    stopLossE,
+  );
+  fib.tp1 = tp1;
+  fib.tp2 = tp2;
+  fib.tp3 = tp3;
+  fib.tp4 = tp4;
 
-  const counterTrend =
-    (direction === "long" && (h4Trend === "bearish" || h1Trend === "bearish")) ||
-    (direction === "short" && (h4Trend === "bullish" || h1Trend === "bullish"));
-
-  const warnings: string[] = [];
-  if (confidence === "WEAK") warnings.push("⚠️ WEAK confidence — fallback entry, no structural zone");
-  if (counterTrend) warnings.push("⚠️ Counter-trend: H4/H1 against this direction");
-  if (slBasis === "atr-floor") warnings.push("⚠️ SL widened to 0.75×ATR(M5) floor — no structural swing behind entry");
-  if (orderType === "stop") warnings.push(`ℹ️ Order flipped to ${signalLabel} (entry was on wrong side of price)`);
-
-  // Final side check for the order type we ended up with
-  const finalSideCorrect =
-    orderType === "limit"
-      ? isLimitSideCorrect(direction, entryFinal, currentPrice)
-      : isStopSideCorrect(direction, entryFinal, currentPrice);
-
-  if (!finalSideCorrect) {
-    return {
-      setup: null,
-      reason: `Entry ${roundTo(pair, entryFinal)} is on the wrong side for a ${signalLabel} (price ${roundTo(pair, currentPrice)}).`,
-      notes: warnings,
-    };
-  }
+  const lastTimeCandle = m5.length ? m5[m5.length - 1] : input.candles[input.candles.length - 1];
 
   return {
     setup: {
       pair,
       timeframe: input.timeframe,
-      timestamp: lastCandle.time,
+      timestamp: lastTimeCandle.time,
       direction,
       orderType,
       signalLabel,
-      entry: roundTo(pair, entryFinal),
-      stopLoss: roundTo(pair, stopLoss),
-      takeProfit1: roundTo(pair, takeProfit1),
-      takeProfit2: roundTo(pair, takeProfit2),
-      takeProfit3: roundTo(pair, takeProfit3),
-      takeProfit4: roundTo(pair, takeProfit4),
+      entry: roundTo(pair, entryE),
+      stopLoss: roundTo(pair, stopLossE),
+      takeProfit1: roundTo(pair, tp1),
+      takeProfit2: roundTo(pair, tp2),
+      takeProfit3: roundTo(pair, tp3),
+      takeProfit4: roundTo(pair, tp4),
       riskPips,
       rewardPips,
       riskReward,
       confidence,
       score,
       notes: [
-        `Mode: ${mode.toUpperCase()} · score ${score}/100 · ${confidence}`,
-        `Direction source: ${directionSource}${biasOverride ? " (zone override)" : ""}`,
-        usdNote,
-        `D1: ${d1Trend.toUpperCase()} · H4: ${h4Trend.toUpperCase()} · H1: ${h1Trend.toUpperCase()} · M15: ${m15Trend.toUpperCase()}`,
-        `Zone (${zoneSource.toUpperCase()}): ${targetZoneType.toUpperCase()} ${chosenZone ? `${roundTo(pair, chosenZone.bottom)} – ${roundTo(pair, chosenZone.top)}` : "—"}`,
-        poc != null
-          ? `Volume Profile: POC ${roundTo(pair, poc)} · VAH ${vah != null ? roundTo(pair, vah) : "—"} · VAL ${val != null ? roundTo(pair, val) : "—"}`
-          : "Volume Profile: n/a",
-        `Entry: ${roundTo(pair, entryFinal)} · ${signalLabel} · ${entryNote}`,
-        `Candle confirmation (${confirmationTf}): ${confirmation.confirmed ? confirmation.type : "none"}${confirmation.strong ? " (strong)" : ""}`,
-        `Session: ${session}${sessionGood ? " ✓" : " ✗"} · Sweep: ${recentSweep ? "yes" : "no"} · FVG: ${hasFvgOverlap ? "yes" : "no"} · OB: ${hasObOverlap ? "yes" : "no"} · Vol: ${volumeStrong ? "yes" : "no"}`,
-        `SMC: BOS/CHoCH ${bosLabel} · PD ${pdZone} · pool ${gates.liquidityPoolTarget ? "yes" : "no"} · HVN ${gates.hvnConfluence ? "yes" : "no"} · LVN-path ${gates.lvnPathClear ? "yes" : "no"} · VP ${gates.vpRealVolume ? "real" : "proxy"}`,
-        `SL: ${roundTo(pair, stopLoss)} (${slNote})`,
-        `TP1: ${roundTo(pair, takeProfit1)} (1.5R) · TP2: ${roundTo(pair, takeProfit2)} (2.5R) · TP3: ${roundTo(pair, takeProfit3)} (4R) · TP4: ${roundTo(pair, takeProfit4)} (4R)`,
-        ...(warnings.length > 0 ? warnings : []),
+        `Bias: 4H ${h4Trend.toUpperCase()} (${directionSource}) · M15 ${m15Trend.toUpperCase()}${m15Aligned ? " ✓" : " ✗"} · Session ${session}${sessionGood ? " ✓" : " ✗"}`,
+        `Entry: ${roundTo(pair, entryE)} · ${signalLabel} · ${entryNote}`,
+        ...(sweepMSS?.notes ?? []),
+        `SL: ${roundTo(pair, stopLossE)} (${slNote})`,
+        `TP1: ${roundTo(pair, tp1)} (${riskReward[0]}) · TP2: ${roundTo(pair, tp2)} (${riskReward[1]}) · TP3: ${roundTo(pair, tp3)} (${riskReward[2]}) · TP4: ${roundTo(pair, tp4)} (${riskReward[3]})`,
+        ...warnings,
       ],
       zone: chosenZone,
       fibonacci: {
@@ -1133,57 +817,44 @@ export function buildInstitutionalSignal(
         ext_1_618: roundTo(pair, fib.ext_1_618),
         ext_2_0: roundTo(pair, fib.ext_2_0),
         ext_2_618: roundTo(pair, fib.ext_2_618),
-        tp1: roundTo(pair, takeProfit1),
-        tp2: roundTo(pair, takeProfit2),
-        tp3: roundTo(pair, takeProfit3),
-        tp4: roundTo(pair, takeProfit4),
+        tp1: roundTo(pair, tp1),
+        tp2: roundTo(pair, tp2),
+        tp3: roundTo(pair, tp3),
+        tp4: roundTo(pair, tp4),
       },
       setupStatus: "ready",
       institutional: {
-        analysisTimeframe: "1H",
-        setupTimeframe: zoneSource,
+        analysisTimeframe: "4H",
+        setupTimeframe: "15m",
         entryTimeframe: "5m",
-        slSource: slBasis,
-        slBasis,
         entryLevel,
         zoneSource,
-        tpSources: ["1.5R", "2.5R", "4.0R", "4.0R"],
+        slBasis,
         directionSource,
-        d1Trend,
         h4Trend,
-        h1Trend,
+        m15Trend,
         m15Aligned,
-        usdRole,
-        usdStrength,
         usdAligned,
-        biasOverride,
-        pocAligned,
-        volumeProfile: vp,
         sniperMode: mode,
-        gates,
-        candleConfirmation: {
-          tf: confirmationTf,
-          confirmed: confirmation.confirmed,
-          strong: confirmation.strong,
-          type: confirmation.type,
-        },
-        smc: {
-          structureM5: structureSummaryM5,
-          structureM15: structureSummaryM15,
-          premiumDiscount: pdAny,
-          liquidityPoolTarget: gates.liquidityPoolTarget,
-          vpSummary,
-        },
-        newSystem: {
-          orderType,
-          correctSideOrder: true,
-          slBehindLiquidity: slBasis === "m5-liquidity",
-          tpRMultiples: [1.5, 2.5, 4.0, 4.0],
-          weakFallback: confidence === "WEAK",
+        sweepMSS: sweepMSS
+          ? {
+              found: sweepMSS.found,
+              sweptExtreme: sweepMSS.sweptExtreme,
+              sweptKind: sweepMSS.sweptKind,
+              mssCandleIndex: sweepMSS.mssCandleIndex,
+            }
+          : null,
+        tpSources: ["5m-swing", "15m-swing", "4H-swing", "4H-swing-extended"],
+        confidenceFactors: {
+          h4Bias: directionSource === "H4",
+          m15Aligned,
+          sweepMSS: entryLevel === "sweep-mss",
+          slBehindLiquidity: slBasis === "swept-extreme",
+          sessionGood,
         },
       },
     },
-    reason: `MTF Sniper (${mode}): ${direction.toUpperCase()} (${directionSource}) · ${signalLabel} @ ${roundTo(pair, entryFinal)} · score=${score} · ${confidence}${usdStrength ? ` · USD ${usdStrength.bias}` : ""}.`,
+    reason: `SMC MTF: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundTo(pair, entryE)} · ${entryLevel} · ${confidence} (${score}/100)`,
     notes: warnings,
   };
 }

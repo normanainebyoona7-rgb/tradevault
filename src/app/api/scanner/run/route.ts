@@ -59,24 +59,16 @@ export async function GET() {
         scanned++;
 
         try {
-          const [
-            d1Data,
-            h4Data,
-            h1Data,
-            m15Data,
-            scanData,
-          ] = await Promise.all([
-            getCandlesWithSource(pair, "1D", 200),
+          const [h4Data, m15Data, m5Data, scanData] = await Promise.all([
             getCandlesWithSource(pair, "4H", 200),
-            getCandlesWithSource(pair, "1H", 200),
-            getCandlesWithSource(pair, "15m", 200),
+            getCandlesWithSource(pair, "15m", 300),
+            getCandlesWithSource(pair, "5m", 300),
             getCandlesWithSource(pair, timeframe, 300),
           ]);
 
-          const d1 = getClosedCandles(d1Data.candles ?? [], "1D").slice(-200);
           const h4 = getClosedCandles(h4Data.candles ?? [], "4H").slice(-200);
-          const h1 = getClosedCandles(h1Data.candles ?? [], "1H").slice(-200);
-          const m15 = getClosedCandles(m15Data.candles ?? [], "15m").slice(-200);
+          const m15 = getClosedCandles(m15Data.candles ?? [], "15m").slice(-300);
+          const m5 = getClosedCandles(m5Data.candles ?? [], "5m").slice(-300);
           const candles = getClosedCandles(
             scanData.candles ?? [],
             timeframe,
@@ -87,45 +79,34 @@ export async function GET() {
             continue;
           }
 
-          const d1Structure =
-            d1.length >= 20
-              ? detectMarketStructure(d1)
-              : { trend: "neutral" };
-
           const h4Structure =
             h4.length >= 20
               ? detectMarketStructure(h4)
               : { trend: "neutral" };
 
-          const h1Structure =
-            h1.length >= 20
-              ? detectMarketStructure(h1)
-              : { trend: "neutral" };
-
           const m15Structure =
-            m15.length >= 20
-              ? detectMarketStructure(m15)
-              : undefined;
+            m15.length >= 20 ? detectMarketStructure(m15) : undefined;
 
           const overlays = computeOverlays(pair, candles);
           const m15Overlays =
             m15.length >= 20 ? computeOverlays(pair, m15) : undefined;
-          const h1Overlays =
-            h1.length >= 20 ? computeOverlays(pair, h1) : undefined;
+          const m5Overlays =
+            m5.length >= 20 ? computeOverlays(pair, m5) : undefined;
 
           const mtf: MTFContext = {
-            d1Structure,
             h4Structure,
-            h1Structure,
             m15Structure,
-            h1Zones: h1Overlays?.sdZones ?? [],
-            h1OrderBlocks: h1Overlays?.orderBlocks ?? [],
-            h1Fvgs: h1Overlays?.fvgs ?? [],
+            m15StructureFull: m15Structure,
             m15Zones: m15Overlays?.sdZones ?? [],
-            m15LiquidityZones: m15Overlays?.liquidityZones ?? [],
-            fvgs: overlays.fvgs,
-            orderBlocks: overlays.orderBlocks,
-            liquiditySweeps: overlays.liquiditySweeps,
+            fvgs: m15Overlays?.fvgs ?? overlays.fvgs ?? [],
+            orderBlocks:
+              m15Overlays?.orderBlocks ?? overlays.orderBlocks ?? [],
+            liquiditySweeps:
+              m15Overlays?.liquiditySweeps ?? overlays.liquiditySweeps ?? [],
+            m15PremiumDiscount: m15Overlays?.premiumDiscount ?? undefined,
+            m15VolumeProfile: m15Overlays?.volumeProfile ?? undefined,
+            m15SMCZones: (m15Overlays as any)?.smcSupplyDemand ?? [],
+            m15LiquidityZones: (m15Overlays as any)?.liquidityZones ?? [],
           };
 
           const currentPrice = candles[candles.length - 1].close;
@@ -137,11 +118,11 @@ export async function GET() {
             currentPrice,
             overlays,
             mtf,
-            d1Candles: d1,
             h4Candles: h4,
-            h1Candles: h1,
             m15Candles: m15,
+            m5Candles: m5,
             m15Overlays,
+            m5Overlays,
           });
 
           results.push({

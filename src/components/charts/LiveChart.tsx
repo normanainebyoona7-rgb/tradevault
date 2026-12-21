@@ -776,9 +776,7 @@ export function LiveChart({
           setup.zone.bottom,
           0,
           right,
-          isLong
-            ? "rgba(16,185,129,0.12)"
-            : "rgba(244,63,94,0.12)",
+          isLong ? "rgba(16,185,129,0.12)" : "rgba(244,63,94,0.12)",
           isLong ? "#059669" : "#e11d48",
           { dashed: true, label: `POI ${isLong ? "Demand" : "Supply"}` },
         );
@@ -802,7 +800,6 @@ export function LiveChart({
       }
 
       const tp1 = setup.takeProfit1Price;
-
       const yEntryRaw = series.priceToCoordinate(setup.entryPrice);
       const ySLRaw = series.priceToCoordinate(setup.stopLossPrice);
       const yTP1Raw = series.priceToCoordinate(tp1);
@@ -822,9 +819,7 @@ export function LiveChart({
             yTP1,
             boxLeft,
             boxWidth,
-            isLong
-              ? "rgba(56,189,248,0.15)"
-              : "rgba(244,63,94,0.15)",
+            isLong ? "rgba(56,189,248,0.15)" : "rgba(244,63,94,0.15)",
             isLong ? "#0ea5e9" : "#e11d48",
           );
         }
@@ -1096,10 +1091,7 @@ export function LiveChart({
         activeSetupRef.current = returnedSignals
           .filter((signal: any) => Number.isFinite(signal?.entryPrice))
           .map((signal: any) => {
-            const direction =
-              signal.direction === "short" ? "short" : "long";
-            // Preserve the engine's signalLabel if present — only fall back
-            // to direction-derived label when it's missing.
+            const direction = signal.direction === "short" ? "short" : "long";
             const signalLabel =
               typeof signal.signalLabel === "string" && signal.signalLabel
                 ? signal.signalLabel
@@ -1110,7 +1102,7 @@ export function LiveChart({
               ...signal,
               pair,
               direction,
-              orderType: "limit",
+              orderType: signal.orderType ?? "limit",
               signalLabel,
               simulatedOnly: true,
             };
@@ -1356,13 +1348,7 @@ export function LiveChart({
 
       return true;
     },
-    [
-      selectedPair,
-      timeframe,
-      voiceSupported,
-      speakVoice,
-      runAnalyze,
-    ],
+    [selectedPair, timeframe, voiceSupported, speakVoice, runAnalyze],
   );
 
   useEffect(() => {
@@ -1487,11 +1473,7 @@ export function LiveChart({
               ctx.font = `${style.fontWeight || "600"} ${fontSize}px sans-serif`;
               ctx.fillStyle = style.color || "#fff";
               ctx.textBaseline = "top";
-              ctx.fillText(
-                textContent,
-                x + 4 * scaleX,
-                y + 2 * scaleY,
-              );
+              ctx.fillText(textContent, x + 4 * scaleX, y + 2 * scaleY);
             }
           }
         }

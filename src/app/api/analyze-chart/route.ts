@@ -1,9 +1,9 @@
 // src/app/api/analyze-chart/route.ts
 // POST /api/analyze-chart
-// - timeframe read from body, default "15m"
-// - builds MTF context (D1/H4/H1/M15/M5) and calls buildInstitutionalSignal
-// - always returns a signal when candles exist (WEAK fallback handled in engine)
-// - force-scoring mode (sniperMode "scoring") so the UI always gets a proposal
+// - timeframe from body, default "15m"
+// - builds MTF context (4H / 15m / 5m) and calls buildInstitutionalSignal
+// - always returns a signal when candles exist (WEAK fallback handled by engine)
+// - force-scoring mode so the UI always gets a proposal
 
 import { NextResponse } from "next/server";
 import type { Candle } from "@/lib/data/candles";
@@ -34,7 +34,6 @@ const VALID_TFS: AnalysisTimeframe[] = [
 function normalizeTimeframe(tf: unknown): AnalysisTimeframe {
   const s = String(tf ?? "").trim();
   if ((VALID_TFS as string[]).includes(s)) return s as AnalysisTimeframe;
-  // accept lowercase variants
   const lower = s.toLowerCase();
   const map: Record<string, AnalysisTimeframe> = {
     "1m": "1m",
@@ -83,7 +82,7 @@ export async function POST(request: Request) {
   const sniperMode: SniperMode =
     body?.sniperMode === "strict" ? "strict" : "scoring";
 
-  // Load the primary timeframe candles
+  // Primary timeframe candles (the one the chart is showing)
   const candles = await safeCandles(pair, timeframe, 400);
   if (candles.length < 20) {
     return NextResponse.json(
@@ -100,44 +99,38 @@ export async function POST(request: Request) {
   const overlays = await safeOverlays(pair, candles);
   const currentPrice = candles[candles.length - 1].close;
 
-  // Build MTF context. Fetch higher timeframes in parallel.
-  const [d1Candles, h4Candles, h1Candles, m15Candles] = await Promise.all([
-    safeCandles(pair, "1D", 120),
+  // Fetch the three timeframes that matter for SMC: 4H (bias), 15m (setup), 5m (trigger)
+  const [h4Candles, m15Candles, m5Candles] = await Promise.all([
     safeCandles(pair, "4H", 200),
-    safeCandles(pair, "1H", 300),
     safeCandles(pair, "15m", 300),
+    safeCandles(pair, "5m", 300),
   ]);
 
   const m15Overlays =
     m15Candles.length >= 20 ? await safeOverlays(pair, m15Candles) : null;
+  const m5Overlays =
+    m5Candles.length >= 20 ? await safeOverlays(pair, m5Candles) : null;
 
-  const d1Structure =
-    d1Candles.length >= 20 ? detectMarketStructure(d1Candles) : undefined;
   const h4Structure =
     h4Candles.length >= 20 ? detectMarketStructure(h4Candles) : undefined;
-  const h1Structure =
-    h1Candles.length >= 20 ? detectMarketStructure(h1Candles) : undefined;
   const m15Structure =
     m15Candles.length >= 20 ? detectMarketStructure(m15Candles) : undefined;
 
   const mtf: MTFContext = {
-    d1Structure,
     h4Structure,
-    h1Structure,
     m15Structure,
     m15StructureFull: m15Structure,
     m15Zones: m15Overlays?.sdZones ?? [],
-    h1Zones: (h1Structure as any)?.zones ?? [],
-    fvgs: overlays?.fvgs ?? [],
-    orderBlocks: overlays?.orderBlocks ?? [],
-    liquiditySweeps: overlays?.liquiditySweeps ?? [],
+    fvgs: m15Overlays?.fvgs ?? overlays?.fvgs ?? [],
+    orderBlocks: m15Overlays?.orderBlocks ?? overlays?.orderBlocks ?? [],
+    liquiditySweeps:
+      m15Overlays?.liquiditySweeps ?? overlays?.liquiditySweeps ?? [],
     m15PremiumDiscount: m15Overlays?.premiumDiscount ?? undefined,
     m15VolumeProfile: m15Overlays?.volumeProfile ?? undefined,
     m15SMCZones: (m15Overlays as any)?.smcSupplyDemand ?? [],
     m15LiquidityZones: (m15Overlays as any)?.liquidityZones ?? [],
   };
 
-  // Call the engine. Force scoring mode so the UI always receives a proposal.
   const result = buildInstitutionalSignal({
     pair,
     timeframe,
@@ -145,11 +138,11 @@ export async function POST(request: Request) {
     overlays,
     currentPrice,
     mtf,
-    d1Candles,
     h4Candles,
-    h1Candles,
     m15Candles,
+    m5Candles,
     m15Overlays: m15Overlays ?? undefined,
+    m5Overlays: m5Overlays ?? undefined,
     sniperMode,
   });
 
@@ -168,9 +161,7 @@ export async function POST(request: Request) {
 
   const setup = result.setup;
 
-  // Shape the response for LiveChart.tsx. The UI expects fields like
-  // entryPrice / stopLossPrice / takeProfit1Price, plus signalLabel,
-  // confidence, notes, institutional.
+  // Shape for LiveChart.tsx — UI expects entryPrice / stopLossPrice / takeProfit*Price / signalLabel / confidence / notes
   const signal = {
     setupId: `${pair}-${timeframe}-${setup.timestamp}`,
     pair: setup.pair,
