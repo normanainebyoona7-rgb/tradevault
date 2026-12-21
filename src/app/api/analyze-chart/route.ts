@@ -1,4 +1,9 @@
 // src/app/api/analyze-chart/route.ts
+// POST /api/analyze-chart
+// - timeframe from body, default "15m"
+// - fetches 4H / 1H / 30m / 15m / 5m for adaptive SL + 5m trigger
+// - calls buildInstitutionalSignal, shapes the response for LiveChart.tsx
+
 import { NextResponse } from "next/server";
 import type { Candle } from "@/lib/data/candles";
 import { getCandles } from "@/lib/data/candles";
@@ -92,11 +97,15 @@ export async function POST(request: Request) {
   const overlays = await safeOverlays(pair, candles);
   const currentPrice = candles[candles.length - 1].close;
 
-  const [h4Candles, m15Candles, m5Candles] = await Promise.all([
-    safeCandles(pair, "4H", 200),
-    safeCandles(pair, "15m", 300),
-    safeCandles(pair, "5m", 300),
-  ]);
+  // Adaptive SL needs M15 + M30 + H1; trigger needs M5; bias needs 4H
+  const [h4Candles, h1Candles, m30Candles, m15Candles, m5Candles] =
+    await Promise.all([
+      safeCandles(pair, "4H", 200),
+      safeCandles(pair, "1H", 300),
+      safeCandles(pair, "30m", 300),
+      safeCandles(pair, "15m", 300),
+      safeCandles(pair, "5m", 300),
+    ]);
 
   const m15Overlays =
     m15Candles.length >= 20 ? await safeOverlays(pair, m15Candles) : null;
@@ -105,11 +114,17 @@ export async function POST(request: Request) {
 
   const h4Structure =
     h4Candles.length >= 20 ? detectMarketStructure(h4Candles) : undefined;
+  const h1Structure =
+    h1Candles.length >= 20 ? detectMarketStructure(h1Candles) : undefined;
+  const m30Structure =
+    m30Candles.length >= 20 ? detectMarketStructure(m30Candles) : undefined;
   const m15Structure =
     m15Candles.length >= 20 ? detectMarketStructure(m15Candles) : undefined;
 
   const mtf: MTFContext = {
     h4Structure,
+    h1Structure,
+    m30Structure,
     m15Structure,
     m15StructureFull: m15Structure,
     m15Zones: m15Overlays?.sdZones ?? [],
@@ -131,6 +146,8 @@ export async function POST(request: Request) {
     currentPrice,
     mtf,
     h4Candles,
+    h1Candles,
+    m30Candles,
     m15Candles,
     m5Candles,
     m15Overlays: m15Overlays ?? undefined,

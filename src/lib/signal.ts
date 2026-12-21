@@ -1,11 +1,11 @@
 // src/lib/signal.ts
 // Pair-aware PA + SMC MTF engine (4H bias / 15m setup / 5m trigger)
-// - SL primary anchor: last 5 closed M15 candles (min low / max high)
-// - SL secondary anchor: 5m sweep extreme (if a sweep+MSS was detected)
-// - Final SL = wider of the two anchors, + buffer max(0.5×ATR15, pair floor abs)
-// - Clamped between pair floor (min dist) and cap max(2.5×ATR15, 3×ATR5)
-// - TP1=1.272, TP2=1.618, TP3=2.618, TP4=4.236 Fib extensions on 15m impulse leg
-// - Order type = LIMIT (pullback) or STOP (breakout) on correct side of live price
+// Adaptive SL: 5-candle lookback on M15 → M30 → H1 chosen by 1.5×ATR chop test
+// - Primary anchor = 5-candle extreme on chosen timeframe + buffer max(0.5×ATR_tf, pair floor abs)
+// - Secondary anchor = 5m sweep extreme + buffer (if sweep+MSS detected)
+// - Final SL = wider of (adaptive SL, 5m sweep SL)
+// - Clamp to floor (min dist) and cap max(2.5×ATR_tf, 3×ATR5)
+// - TP1=1.272, TP2=1.618, TP3=2.618, TP4=4.236 Fib extensions
 // - Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto
 
 import type { Candle } from "@/lib/data/candles";
@@ -76,6 +76,7 @@ export interface MTFContext {
   h1Structure?: any;
   h1Zones?: SupplyDemandZone[];
   m15Structure?: any;
+  m30Structure?: any;
   m15Zones?: SupplyDemandZone[];
   fvgs?: any[];
   orderBlocks?: any[];
@@ -99,6 +100,7 @@ export interface InstitutionalSignalInput {
   d1Candles?: Candle[];
   h4Candles?: Candle[];
   h1Candles?: Candle[];
+  m30Candles?: Candle[];
   m15Candles?: Candle[];
   m5Candles?: Candle[];
   m15Overlays?: Overlays;
@@ -131,9 +133,9 @@ interface PairSpec {
   decimals: number;
   slFloorAtrMul: number;
   slFloorAbs: number;
-  slBufferAtrMul: number;  // multiplier on ATR15 (buffer beyond M15 extreme / sweep)
+  slBufferAtrMul: number;
   slBufferAbs: number;
-  slCapAtr15Mul: number;
+  slCapAtrTfMul: number;
   slCapAtr5Mul: number;
   maxEntryAtrMul: number;
   maxEntryAbs: number;
@@ -151,7 +153,7 @@ function classifyPair(pair: string): PairSpec {
       slFloorAbs: 4.0,
       slBufferAtrMul: 0.5,
       slBufferAbs: 2.5,
-      slCapAtr15Mul: 2.5,
+      slCapAtrTfMul: 2.5,
       slCapAtr5Mul: 3.0,
       maxEntryAtrMul: 0.45,
       maxEntryAbs: 1.5,
@@ -167,7 +169,7 @@ function classifyPair(pair: string): PairSpec {
       slFloorAbs: 0.15,
       slBufferAtrMul: 0.5,
       slBufferAbs: 0.10,
-      slCapAtr15Mul: 2.5,
+      slCapAtrTfMul: 2.5,
       slCapAtr5Mul: 3.0,
       maxEntryAtrMul: 0.45,
       maxEntryAbs: 0.20,
@@ -188,7 +190,7 @@ function classifyPair(pair: string): PairSpec {
       slFloorAbs: 0.15,
       slBufferAtrMul: 0.5,
       slBufferAbs: 0.10,
-      slCapAtr15Mul: 2.5,
+      slCapAtrTfMul: 2.5,
       slCapAtr5Mul: 3.0,
       maxEntryAtrMul: 0.45,
       maxEntryAbs: 0.20,
@@ -213,7 +215,7 @@ function classifyPair(pair: string): PairSpec {
       slFloorAbs: 30,
       slBufferAtrMul: 0.5,
       slBufferAbs: 20,
-      slCapAtr15Mul: 2.5,
+      slCapAtrTfMul: 2.5,
       slCapAtr5Mul: 3.0,
       maxEntryAtrMul: 0.45,
       maxEntryAbs: 50,
@@ -229,7 +231,7 @@ function classifyPair(pair: string): PairSpec {
       slFloorAbs: 80,
       slBufferAtrMul: 0.5,
       slBufferAbs: 50,
-      slCapAtr15Mul: 2.5,
+      slCapAtrTfMul: 2.5,
       slCapAtr5Mul: 3.0,
       maxEntryAtrMul: 0.45,
       maxEntryAbs: 100,
@@ -245,7 +247,7 @@ function classifyPair(pair: string): PairSpec {
       slFloorAbs: 0.02,
       slBufferAtrMul: 0.5,
       slBufferAbs: 0.015,
-      slCapAtr15Mul: 2.5,
+      slCapAtrTfMul: 2.5,
       slCapAtr5Mul: 3.0,
       maxEntryAtrMul: 0.45,
       maxEntryAbs: 0.20,
@@ -266,7 +268,7 @@ function classifyPair(pair: string): PairSpec {
       slFloorAbs: 0.0002,
       slBufferAtrMul: 0.5,
       slBufferAbs: 0.00015,
-      slCapAtr15Mul: 2.5,
+      slCapAtrTfMul: 2.5,
       slCapAtr5Mul: 3.0,
       maxEntryAtrMul: 0.45,
       maxEntryAbs: 0.0020,
@@ -281,7 +283,7 @@ function classifyPair(pair: string): PairSpec {
     slFloorAbs: 0.0002,
     slBufferAtrMul: 0.5,
     slBufferAbs: 0.00015,
-    slCapAtr15Mul: 2.5,
+    slCapAtrTfMul: 2.5,
     slCapAtr5Mul: 3.0,
     maxEntryAtrMul: 0.45,
     maxEntryAbs: 0.0020,
@@ -359,32 +361,162 @@ function isStopSideCorrect(
   return direction === "long" ? entry > currentPrice : entry < currentPrice;
 }
 
-// ===== 5-CANDLE M15 LOOKBACK SL ============================================
+// ===== ADAPTIVE 5-CANDLE LOOKBACK SL =======================================
 
-interface M15LookbackSL {
+interface TfLookback {
+  tf: "M15" | "M30" | "H1";
   extreme: number | null;
+  atr: number;
   buffer: number;
   candidate: number | null;
+  range: number; // |entry - candidate| (dist from entry)
+  passesChopTest: boolean;
+  available: boolean;
 }
 
-function m15LookbackSl(
-  m15: Candle[],
+function computeTfLookback(
+  candles: Candle[],
+  tf: "M15" | "M30" | "H1",
   direction: SignalDirection,
-  atr15: number,
+  entry: number,
   spec: PairSpec,
-): M15LookbackSL {
-  if (!m15 || m15.length < 5) {
-    return { extreme: null, buffer: 0, candidate: null };
-  }
-  const window = m15.slice(-5);
+): TfLookback {
+  const empty: TfLookback = {
+    tf,
+    extreme: null,
+    atr: 0,
+    buffer: 0,
+    candidate: null,
+    range: 0,
+    passesChopTest: false,
+    available: false,
+  };
+  if (!candles || candles.length < 5) return empty;
+
+  const window = candles.slice(-5);
   const extreme =
     direction === "long"
       ? Math.min(...window.map((c) => c.low))
       : Math.max(...window.map((c) => c.high));
-  const buffer = Math.max(atr15 * spec.slBufferAtrMul, spec.slBufferAbs);
+  const atr = calcATR(candles, 14);
+  const buffer = Math.max(atr * spec.slBufferAtrMul, spec.slBufferAbs);
   const candidate =
     direction === "long" ? extreme - buffer : extreme + buffer;
-  return { extreme, buffer, candidate };
+  const range = Math.abs(entry - candidate);
+  // Chop test: SL distance must be at least 1.5 × ATR(tf)
+  const passesChopTest = range >= atr * 1.5;
+
+  return {
+    tf,
+    extreme,
+    atr,
+    buffer,
+    candidate,
+    range,
+    passesChopTest,
+    available: true,
+  };
+}
+
+interface AdaptiveSlResult {
+  candidate: number | null;
+  chosenTf: "M15" | "M30" | "H1" | null;
+  chosenAtr: number;
+  chosenExtreme: number | null;
+  buffer: number;
+  allChoppy: boolean;
+  fallthroughLog: string[];
+  m15: TfLookback;
+  m30: TfLookback;
+  h1: TfLookback;
+}
+
+function chooseAdaptiveSl(
+  m15: Candle[],
+  m30: Candle[],
+  h1: Candle[],
+  direction: SignalDirection,
+  entry: number,
+  spec: PairSpec,
+): AdaptiveSlResult {
+  const l15 = computeTfLookback(m15, "M15", direction, entry, spec);
+  const l30 = computeTfLookback(m30, "M30", direction, entry, spec);
+  const l1h = computeTfLookback(h1, "H1", direction, entry, spec);
+
+  const log: string[] = [];
+  let chosen: TfLookback | null = null;
+  let allChoppy = false;
+
+  if (l15.available && l15.passesChopTest) {
+    chosen = l15;
+    log.push(
+      `M15 clean (range ${roundToPair(spec, l15.range)} ≥ 1.5×ATR15 ${roundToPair(spec, l15.atr * 1.5)}) → using M15`,
+    );
+  } else {
+    if (l15.available) {
+      log.push(
+        `M15 choppy (range ${roundToPair(spec, l15.range)} < 1.5×ATR15 ${roundToPair(spec, l15.atr * 1.5)})`,
+      );
+    }
+
+    if (l30.available && l30.passesChopTest) {
+      chosen = l30;
+      log.push(
+        `M30 clean (range ${roundToPair(spec, l30.range)} ≥ 1.5×ATR30 ${roundToPair(spec, l30.atr * 1.5)}) → using M30`,
+      );
+    } else {
+      if (l30.available) {
+        log.push(
+          `M30 choppy (range ${roundToPair(spec, l30.range)} < 1.5×ATR30 ${roundToPair(spec, l30.atr * 1.5)})`,
+        );
+      }
+
+      if (l1h.available && l1h.passesChopTest) {
+        chosen = l1h;
+        log.push(
+          `H1 clean (range ${roundToPair(spec, l1h.range)} ≥ 1.5×ATR60 ${roundToPair(spec, l1h.atr * 1.5)}) → using H1`,
+        );
+      } else {
+        // All three are choppy → use the widest available
+        const avail = [l15, l30, l1h].filter((x) => x.available);
+        if (avail.length > 0) {
+          chosen = avail.reduce((a, b) => (a.range >= b.range ? a : b));
+          allChoppy = true;
+          log.push(
+            `All timeframes choppy → using widest (${chosen.tf}, range ${roundToPair(spec, chosen.range)})`,
+          );
+        }
+      }
+    }
+  }
+
+  if (!chosen) {
+    return {
+      candidate: null,
+      chosenTf: null,
+      chosenAtr: 0,
+      chosenExtreme: null,
+      buffer: 0,
+      allChoppy: false,
+      fallthroughLog: log,
+      m15: l15,
+      m30: l30,
+      h1: l1h,
+    };
+  }
+
+  return {
+    candidate: chosen.candidate,
+    chosenTf: chosen.tf,
+    chosenAtr: chosen.atr,
+    chosenExtreme: chosen.extreme,
+    buffer: chosen.buffer,
+    allChoppy,
+    fallthroughLog: log,
+    m15: l15,
+    m30: l30,
+    h1: l1h,
+  };
 }
 
 // ===== 5M SWEEP + MSS DETECTOR =============================================
@@ -392,7 +524,7 @@ function m15LookbackSl(
 interface SweepMSSResult {
   found: boolean;
   entry: number | null;
-  stopLossAnchor: number | null; // swept extreme (before buffer)
+  stopLossAnchor: number | null;
   sweptExtreme: number | null;
   sweptLevel: number | null;
   sweptKind: "low" | "high" | null;
@@ -698,8 +830,14 @@ export function buildInstitutionalSignal(
       : input.timeframe === "15m"
         ? input.candles
         : [];
-  const h4 =
-    input.h4Candles && input.h4Candles.length >= 20 ? input.h4Candles : [];
+  const m30 =
+    input.m30Candles && input.m30Candles.length >= 20
+      ? input.m30Candles
+      : input.timeframe === "30m"
+        ? input.candles
+        : [];
+  const h1 = input.h1Candles && input.h1Candles.length >= 20 ? input.h1Candles : [];
+  const h4 = input.h4Candles && input.h4Candles.length >= 20 ? input.h4Candles : [];
 
   if (!m5.length && !m15.length) {
     return {
@@ -784,56 +922,61 @@ export function buildInstitutionalSignal(
     warnings.push(`ℹ️ ${nearby.note}`);
   }
 
-  // -------- STOP LOSS: 5-candle M15 lookback (primary) + 5m sweep extreme (secondary) --------
-  const lookback = m15LookbackSl(m15, direction, refAtr15, spec);
-  const m15Candidate = lookback.candidate;
-  const m15Extreme = lookback.extreme;
-  const buffer = lookback.buffer;
+  // -------- ADAPTIVE SL: M15 → M30 → H1 5-candle lookback --------
+  const adaptive = chooseAdaptiveSl(
+    m15,
+    m30,
+    h1,
+    direction,
+    entryE,
+    spec,
+  );
+  warnings.push(`ℹ️ SL adaptive: ${adaptive.fallthroughLog.join(" · ")}`);
 
+  let adaptiveCandidate = adaptive.candidate;
+  let chosenTf = adaptive.chosenTf;
+  let chosenAtr = adaptive.chosenAtr;
+  let buffer = adaptive.buffer;
+
+  // Secondary anchor: 5m sweep extreme
   let sweepCandidate: number | null = null;
-  if (
-    sweepMSS &&
-    sweepMSS.found &&
-    sweepMSS.stopLossAnchor != null
-  ) {
+  if (sweepMSS && sweepMSS.found && sweepMSS.stopLossAnchor != null) {
+    const sweepBuffer = Math.max(
+      refAtr15 * spec.slBufferAtrMul,
+      spec.slBufferAbs,
+    );
     sweepCandidate =
       direction === "long"
-        ? sweepMSS.stopLossAnchor - buffer
-        : sweepMSS.stopLossAnchor + buffer;
+        ? sweepMSS.stopLossAnchor - sweepBuffer
+        : sweepMSS.stopLossAnchor + sweepBuffer;
   }
 
-  // Pick the wider of the two candidates (farther from entry)
-  const candidates: { price: number; basis: "m15-lookback" | "sweep5m" }[] = [];
-  if (m15Candidate != null) {
-    candidates.push({ price: m15Candidate, basis: "m15-lookback" });
+  // Final SL = wider of (adaptiveCandidate, sweepCandidate)
+  let stopLossE: number;
+  let slBasis:
+    | "adaptive"
+    | "adaptive+sweep5m"
+    | "sweep5m"
+    | "floor"
+    | "cap";
+
+  const candidates: { price: number; basis: "adaptive" | "sweep5m" }[] = [];
+  if (adaptiveCandidate != null) {
+    candidates.push({ price: adaptiveCandidate, basis: "adaptive" });
   }
   if (sweepCandidate != null) {
     candidates.push({ price: sweepCandidate, basis: "sweep5m" });
   }
 
-  let stopLossE: number;
-  let slBasis:
-    | "m15-lookback"
-    | "sweep5m"
-    | "m15-lookback+sweep5m"
-    | "floor"
-    | "cap";
-
   if (candidates.length === 0) {
-    // No M15 candles (rare) — fallback using ATR5 floor
-    const floor0 = Math.max(
-      refAtr5 * spec.slFloorAtrMul,
-      spec.slFloorAbs,
-    );
-    stopLossE =
-      direction === "long" ? entryE - floor0 : entryE + floor0;
+    const floor0 = Math.max(refAtr5 * spec.slFloorAtrMul, spec.slFloorAbs);
+    stopLossE = direction === "long" ? entryE - floor0 : entryE + floor0;
     slBasis = "floor";
-    warnings.push("⚠️ No M15 lookback available — using ATR5 floor");
+    warnings.push("⚠️ No adaptive SL available — using ATR5 floor");
   } else if (candidates.length === 1) {
     stopLossE = candidates[0].price;
     slBasis = candidates[0].basis;
   } else {
-    // Wider of the two anchors
     const a = candidates[0].price;
     const b = candidates[1].price;
     if (direction === "long") {
@@ -841,21 +984,18 @@ export function buildInstitutionalSignal(
     } else {
       stopLossE = Math.max(a, b);
     }
-    slBasis = "m15-lookback+sweep5m";
+    slBasis = "adaptive+sweep5m";
   }
 
-  // Floor (min dist) and cap (max dist)
-  const floorDist = Math.max(
-    refAtr5 * spec.slFloorAtrMul,
-    spec.slFloorAbs,
-  );
+  // Floor & cap — cap scales with the chosen adaptive TF ATR
+  const floorDist = Math.max(refAtr5 * spec.slFloorAtrMul, spec.slFloorAbs);
+  const capTfAtr = chosenAtr || refAtr15;
   const capDist = Math.max(
-    refAtr15 * spec.slCapAtr15Mul,
+    capTfAtr * spec.slCapAtrTfMul,
     refAtr5 * spec.slCapAtr5Mul,
   );
 
-  let dist = Math.abs(entryE - stopLossE);
-
+  const dist = Math.abs(entryE - stopLossE);
   if (dist < floorDist) {
     stopLossE =
       direction === "long" ? entryE - floorDist : entryE + floorDist;
@@ -864,15 +1004,13 @@ export function buildInstitutionalSignal(
       `⚠️ SL widened to floor max(${spec.slFloorAtrMul}×ATR5, ${spec.slFloorAbs}) = ${roundToPair(spec, floorDist)}`,
     );
   } else if (dist > capDist) {
-    stopLossE =
-      direction === "long" ? entryE - capDist : entryE + capDist;
+    stopLossE = direction === "long" ? entryE - capDist : entryE + capDist;
     slBasis = "cap";
     warnings.push(
-      `⚠️ SL tightened to cap max(${spec.slCapAtr15Mul}×ATR15, ${spec.slCapAtr5Mul}×ATR5) = ${roundToPair(spec, capDist)}`,
+      `⚠️ SL tightened to cap max(${spec.slCapAtrTfMul}×ATR_${chosenTf ?? "TF"}, ${spec.slCapAtr5Mul}×ATR5) = ${roundToPair(spec, capDist)}`,
     );
   }
 
-  // Final sanity
   if (
     (direction === "long" && stopLossE >= entryE) ||
     (direction === "short" && stopLossE <= entryE)
@@ -954,22 +1092,30 @@ export function buildInstitutionalSignal(
   if (m15Aligned) score += 15;
   if (usdAligned) score += 5;
   if (entryLevel === "sweep-mss") score += 15;
-  if (slBasis === "m15-lookback" || slBasis === "m15-lookback+sweep5m") {
-    score += 10;
-  }
+  if (slBasis === "adaptive" || slBasis === "adaptive+sweep5m") score += 10;
   if (sessionGood) score += 5;
   if (entryLevel === "pa-micro") score -= 10;
+  if (adaptive.allChoppy) score -= 10;
 
   score = Math.max(0, Math.min(100, score));
 
   let confidence: Confidence;
-  if (entryLevel === "sweep-mss" && m15Aligned) confidence = "HIGH";
-  else if (entryLevel === "sweep-mss" || m15Aligned) confidence = "MEDIUM";
-  else confidence = "WEAK";
+  if (entryLevel === "sweep-mss" && m15Aligned && !adaptive.allChoppy) {
+    confidence = "HIGH";
+  } else if (entryLevel === "sweep-mss" || m15Aligned) {
+    confidence = "MEDIUM";
+  } else {
+    confidence = "WEAK";
+  }
 
   if (confidence === "WEAK") {
     warnings.push(
       "⚠️ WEAK — no 5m sweep+MSS yet, using live 5m price-action micro-entry",
+    );
+  }
+  if (adaptive.allChoppy) {
+    warnings.push(
+      "⚠️ All SL timeframes (M15/M30/H1) choppy — using widest anchor; consider skipping or reducing size",
     );
   }
   if (directionSource !== "H4") {
@@ -981,14 +1127,16 @@ export function buildInstitutionalSignal(
       ? "5m SMC sweep + MSS close (right at live structure)"
       : "5m live price action micro-entry (close to current candle)";
 
-  const slNoteMap: Record<typeof slBasis, string> = {
-    "m15-lookback": `5-candle M15 ${direction === "long" ? "low" : "high"} ± buffer max(${spec.slBufferAtrMul}×ATR15, ${spec.slBufferAbs})`,
-    sweep5m: `5m swept extreme ± buffer max(${spec.slBufferAtrMul}×ATR15, ${spec.slBufferAbs})`,
-    "m15-lookback+sweep5m": `wider of 5-candle M15 + 5m swept extreme ± buffer`,
-    floor: `floor max(${spec.slFloorAtrMul}×ATR5, ${spec.slFloorAbs})`,
-    cap: `cap max(${spec.slCapAtr15Mul}×ATR15, ${spec.slCapAtr5Mul}×ATR5)`,
-  };
-  const slNote = slNoteMap[slBasis];
+  const slNote =
+    slBasis === "adaptive"
+      ? `${chosenTf}-5c lookback ± max(${spec.slBufferAtrMul}×ATR_${chosenTf}, ${spec.slBufferAbs})`
+      : slBasis === "adaptive+sweep5m"
+        ? `wider of ${chosenTf}-5c lookback and 5m sweep extreme ± buffer`
+        : slBasis === "sweep5m"
+          ? `5m sweep extreme ± buffer`
+          : slBasis === "floor"
+            ? `floor max(${spec.slFloorAtrMul}×ATR5, ${spec.slFloorAbs})`
+            : `cap max(${spec.slCapAtrTfMul}×ATR_${chosenTf ?? "TF"}, ${spec.slCapAtr5Mul}×ATR5)`;
 
   const lastTimeCandle = m5.length
     ? m5[m5.length - 1]
@@ -1036,7 +1184,8 @@ export function buildInstitutionalSignal(
         `Bias: 4H ${h4Trend.toUpperCase()} (${directionSource}) · M15 ${m15Trend.toUpperCase()}${m15Aligned ? " ✓" : " ✗"} · Session ${session}${sessionGood ? " ✓" : " ✗"}`,
         `Entry: ${roundToPair(spec, entryE)} · ${signalLabel} · ${entryNote}`,
         ...(sweepMSS?.notes ?? []),
-        `SL anchors: M15-5c=${m15Extreme != null ? roundToPair(spec, m15Extreme) : "—"} · swept5m=${sweepMSS?.sweptExtreme != null ? roundToPair(spec, sweepMSS.sweptExtreme) : "—"} · buffer=${roundToPair(spec, buffer)}`,
+        `SL adaptive: ${adaptive.fallthroughLog.join(" · ")}`,
+        `SL anchors: chosen=${chosenTf ?? "none"} extreme=${adaptive.chosenExtreme != null ? roundToPair(spec, adaptive.chosenExtreme) : "—"} · swept5m=${sweepMSS?.sweptExtreme != null ? roundToPair(spec, sweepMSS.sweptExtreme) : "—"} · buffer=${roundToPair(spec, buffer)}`,
         `SL: ${roundToPair(spec, stopLossE)} (${slBasis} · ${slNote})`,
         `Fib anchors: ${roundToPair(spec, fib.swingStart)} → ${roundToPair(spec, fib.swingEnd)} (range ${roundToPair(spec, fib.range)})`,
         `TP1: ${roundToPair(spec, tp1)} (1.272 ext) · TP2: ${roundToPair(spec, tp2)} (1.618 ext) · TP3: ${roundToPair(spec, tp3)} (2.618 ext) · TP4: ${roundToPair(spec, tp4)} (4.236 ext)`,
@@ -1072,18 +1221,26 @@ export function buildInstitutionalSignal(
         entryLevel,
         zoneSource: "micro-live",
         slBasis,
+        slChosenTf: chosenTf,
+        slAllChoppy: adaptive.allChoppy,
         directionSource,
         h4Trend,
         m15Trend,
         m15Aligned,
         usdAligned,
         sniperMode: mode,
-        slLookback: {
-          m15Extreme,
-          buffer,
-          sweepExtreme: sweepMSS?.sweptExtreme ?? null,
-          floorDist,
-          capDist,
+        slAdaptive: {
+          m15Range: adaptive.m15.range,
+          m30Range: adaptive.m30.range,
+          h1Range: adaptive.h1.range,
+          m15Atr: adaptive.m15.atr,
+          m30Atr: adaptive.m30.atr,
+          h1Atr: adaptive.h1.atr,
+          m15Passes: adaptive.m15.passesChopTest,
+          m30Passes: adaptive.m30.passesChopTest,
+          h1Passes: adaptive.h1.passesChopTest,
+          chosenTf,
+          allChoppy: adaptive.allChoppy,
         },
         sweepMSS: sweepMSS
           ? {
@@ -1102,14 +1259,15 @@ export function buildInstitutionalSignal(
           m15Aligned,
           sweepMSS: entryLevel === "sweep-mss",
           slBehindLiquidity:
-            slBasis === "m15-lookback" ||
-            slBasis === "m15-lookback+sweep5m" ||
+            slBasis === "adaptive" ||
+            slBasis === "adaptive+sweep5m" ||
             slBasis === "sweep5m",
           sessionGood,
+          allChoppy: adaptive.allChoppy,
         },
       },
     },
-    reason: `PA+SMC+Fib [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} · SL ${roundToPair(spec, stopLossE)} (${slBasis}) · TP1 ${roundToPair(spec, tp1)} / TP2 ${roundToPair(spec, tp2)} / TP3 ${roundToPair(spec, tp3)} · ${confidence} (${score}/100)`,
+    reason: `PA+SMC+Fib [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} · SL ${roundToPair(spec, stopLossE)} (${slBasis}, ${chosenTf ?? "—"}) · TP1 ${roundToPair(spec, tp1)} / TP2 ${roundToPair(spec, tp2)} / TP3 ${roundToPair(spec, tp3)} · ${confidence} (${score}/100)`,
     notes: warnings,
   };
 }

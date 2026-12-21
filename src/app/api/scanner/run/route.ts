@@ -1,4 +1,7 @@
 // src/app/api/scanner/run/route.ts
+// Scans all pairs across 5m / 15m / 1H using the adaptive SL engine
+// Fetches 4H / 1H / 30m / 15m / 5m per pair so adaptive SL works in scanner too
+
 import { NextResponse } from "next/server";
 import {
   getCandlesWithSource,
@@ -58,14 +61,19 @@ export async function GET() {
         scanned++;
 
         try {
-          const [h4Data, m15Data, m5Data, scanData] = await Promise.all([
-            getCandlesWithSource(pair, "4H", 200),
-            getCandlesWithSource(pair, "15m", 300),
-            getCandlesWithSource(pair, "5m", 300),
-            getCandlesWithSource(pair, timeframe, 300),
-          ]);
+          const [h4Data, h1Data, m30Data, m15Data, m5Data, scanData] =
+            await Promise.all([
+              getCandlesWithSource(pair, "4H", 200),
+              getCandlesWithSource(pair, "1H", 300),
+              getCandlesWithSource(pair, "30m", 300),
+              getCandlesWithSource(pair, "15m", 300),
+              getCandlesWithSource(pair, "5m", 300),
+              getCandlesWithSource(pair, timeframe, 300),
+            ]);
 
           const h4 = getClosedCandles(h4Data.candles ?? [], "4H").slice(-200);
+          const h1 = getClosedCandles(h1Data.candles ?? [], "1H").slice(-300);
+          const m30 = getClosedCandles(m30Data.candles ?? [], "30m").slice(-300);
           const m15 = getClosedCandles(m15Data.candles ?? [], "15m").slice(-300);
           const m5 = getClosedCandles(m5Data.candles ?? [], "5m").slice(-300);
           const candles = getClosedCandles(
@@ -79,10 +87,11 @@ export async function GET() {
           }
 
           const h4Structure =
-            h4.length >= 20
-              ? detectMarketStructure(h4)
-              : { trend: "neutral" };
-
+            h4.length >= 20 ? detectMarketStructure(h4) : { trend: "neutral" };
+          const h1Structure =
+            h1.length >= 20 ? detectMarketStructure(h1) : undefined;
+          const m30Structure =
+            m30.length >= 20 ? detectMarketStructure(m30) : undefined;
           const m15Structure =
             m15.length >= 20 ? detectMarketStructure(m15) : undefined;
 
@@ -94,6 +103,8 @@ export async function GET() {
 
           const mtf: MTFContext = {
             h4Structure,
+            h1Structure,
+            m30Structure,
             m15Structure,
             m15StructureFull: m15Structure,
             m15Zones: m15Overlays?.sdZones ?? [],
@@ -118,6 +129,8 @@ export async function GET() {
             overlays,
             mtf,
             h4Candles: h4,
+            h1Candles: h1,
+            m30Candles: m30,
             m15Candles: m15,
             m5Candles: m5,
             m15Overlays,
