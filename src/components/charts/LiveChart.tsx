@@ -13,15 +13,10 @@ import {
 } from "lightweight-charts";
 import {
   Activity,
-  Camera,
   Loader2,
-  Maximize2,
-  Minimize2,
   ScanSearch,
   TrendingDown,
   TrendingUp,
-  Volume2,
-  VolumeX,
   X,
 } from "lucide-react";
 import { PAIR_GROUPS, formatPrice } from "@/lib/pairs";
@@ -92,11 +87,6 @@ function palette() {
     grid: dark ? "#143028" : "#eef2f1",
     border: dark ? "#143028" : "#e5e7eb",
   };
-}
-
-function numericValue(value: unknown): number | null {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 export function LiveChart({
@@ -191,7 +181,6 @@ export function LiveChart({
   const {
     supported: voiceSupported,
     speak: speakVoice,
-    gender: voiceGender,
   } = useSpeechSynthesis("female");
 
   const feedFresh =
@@ -253,7 +242,6 @@ export function LiveChart({
     const theme = palette();
     const pairForLabels = activeSetupRef.current[0]?.pair || selectedPair;
 
-    // Track placed label y positions so tags never overlap
     const placedTags: number[] = [];
     const pickTagY = (yCenter: number, minGap = 14): number => {
       let y = yCenter - 9;
@@ -264,7 +252,6 @@ export function LiveChart({
         y += minGap;
         tries++;
       }
-      // Clamp inside chart
       y = Math.max(2, Math.min(chartHeight - 16, y));
       placedTags.push(y);
       return y;
@@ -368,14 +355,21 @@ export function LiveChart({
     };
 
     const drawPositionBox = (
-      yA: number | null,
-      yB: number | null,
+      priceA: number | null | undefined,
+      priceB: number | null | undefined,
       left: number,
       width: number,
       fill: string,
       border: string,
     ) => {
-      if (yA == null || yB == null) return;
+      if (priceA == null || priceB == null) return;
+      if (!Number.isFinite(priceA) || !Number.isFinite(priceB)) return;
+      const yARaw = series.priceToCoordinate(priceA);
+      const yBRaw = series.priceToCoordinate(priceB);
+      if (yARaw == null || yBRaw == null) return;
+      const yA = yARaw as unknown as number;
+      const yB = yBRaw as unknown as number;
+
       const box = document.createElement("div");
       box.style.position = "absolute";
       box.style.left = `${left}px`;
@@ -468,59 +462,40 @@ export function LiveChart({
         );
       }
 
-      // ====== Position zone (entry→TP1 = profit, entry→SL = risk) ======
+      const entryP = setup.entryPrice;
+      const slP = setup.stopLossPrice;
       const tp1 = setup.takeProfit1Price;
       const tp2 = setup.takeProfit2Price;
       const tp3 = setup.takeProfit3Price;
-      const tp4 = setup.takeProfit4Price;
+      const tp4 = setup.takeProfit4Price ?? tp3 ?? tp2 ?? tp1;
 
-      const yEntryRaw = series.priceToCoordinate(setup.entryPrice);
-      const ySLRaw = series.priceToCoordinate(setup.stopLossPrice);
-      const yTP1Raw = series.priceToCoordinate(tp1);
-      const yTP2Raw =
-        tp2 != null ? series.priceToCoordinate(tp2) : null;
-      const yTP3Raw =
-        tp3 != null ? series.priceToCoordinate(tp3) : null;
-      const yTP4Raw =
-        tp4 != null ? series.priceToCoordinate(tp4) : null;
-
-      const yEntry =
-        yEntryRaw == null ? null : (yEntryRaw as unknown as number);
-      const ySL = ySLRaw == null ? null : (ySLRaw as unknown as number);
-      const yTP1 = yTP1Raw == null ? null : (yTP1Raw as unknown as number);
-      const yTP2 = yTP2Raw == null ? null : (yTP2Raw as unknown as number);
-      const yTP3 = yTP3Raw == null ? null : (yTP3Raw as unknown as number);
-      const yTP4 = yTP4Raw == null ? null : (yTP4Raw as unknown as number);
-
-      if (yEntry != null && ySL != null) {
-        // Position box is on the right third of the chart
+      if (Number.isFinite(entryP) && Number.isFinite(slP)) {
         const boxLeft = Math.max(0, right * 0.55);
         const boxWidth = Math.max(90, right * 0.42);
 
-        // Profit zone (entry → TP1) — cyan/green always
-        if (yTP1 != null) {
-          drawPositionBox(
-            yEntry,
-            yTP1,
-            boxLeft,
-            boxWidth,
-            "rgba(56,189,248,0.18)",
-            "#0ea5e9",
-          );
-        }
-        // Risk zone (entry → SL) — red always
+        // 1) RISK zone: Entry → SL (red)
         drawPositionBox(
-          yEntry,
-          ySL,
+          entryP,
+          slP,
           boxLeft,
           boxWidth,
           "rgba(244,63,94,0.18)",
           "#f43f5e",
         );
 
-        // Entry line (thick, dark)
+        // 2) PROFIT zone: Entry → TP4 (cyan, spans the ENTIRE profit range)
+        drawPositionBox(
+          entryP,
+          tp4,
+          boxLeft,
+          boxWidth,
+          "rgba(56,189,248,0.14)",
+          "#0ea5e9",
+        );
+
+        // Entry line (thick, direction colour)
         drawHorizontalLine(
-          setup.entryPrice,
+          entryP,
           setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT"),
           isLong ? "#0ea5e9" : "#f43f5e",
           false,
@@ -531,7 +506,7 @@ export function LiveChart({
           true,
         );
 
-        // TP1
+        // TP lines inside the profit box
         if (tp1 != null) {
           drawHorizontalLine(
             tp1,
@@ -545,7 +520,6 @@ export function LiveChart({
             true,
           );
         }
-        // TP2
         if (tp2 != null) {
           drawHorizontalLine(
             tp2,
@@ -559,7 +533,6 @@ export function LiveChart({
             true,
           );
         }
-        // TP3
         if (tp3 != null) {
           drawHorizontalLine(
             tp3,
@@ -573,7 +546,6 @@ export function LiveChart({
             true,
           );
         }
-        // TP4
         if (tp4 != null) {
           drawHorizontalLine(
             tp4,
@@ -587,9 +559,10 @@ export function LiveChart({
             true,
           );
         }
-        // SL
+
+        // SL line
         drawHorizontalLine(
-          setup.stopLossPrice,
+          slP,
           "SL",
           "#dc2626",
           true,
@@ -990,7 +963,7 @@ export function LiveChart({
         if (voiceSupported) {
           const dir = sig?.direction === "short" ? "short" : "long";
           speakVoice(
-            `${sig?.signalLabel ?? dir} at ${formatPrice(pair, sig?.entryPrice ?? 0)}. Stop loss ${formatPrice(pair, sig?.stopLossPrice ?? 0)}. TP1 ${formatPrice(pair, sig?.takeProfit1Price ?? 0)}, TP2 ${formatPrice(pair, sig?.takeProfit2Price ?? 0)}, TP3 ${formatPrice(pair, sig?.takeProfit3Price ?? 0)}.`,
+            `${sig?.signalLabel ?? dir} at ${formatPrice(pair, sig?.entryPrice ?? 0)}. Stop loss ${formatPrice(pair, sig?.stopLossPrice ?? 0)}. TP1 ${formatPrice(pair, sig?.takeProfit1Price ?? 0)}, TP2 ${formatPrice(pair, sig?.takeProfit2Price ?? 0)}, TP3 ${formatPrice(pair, sig?.takeProfit3Price ?? 0)}, TP4 ${formatPrice(pair, sig?.takeProfit4Price ?? 0)}.`,
             { rate: 1.05 },
           );
         }
