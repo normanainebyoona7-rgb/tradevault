@@ -687,8 +687,31 @@ export function LiveChart({
     });
     resizeObserver.observe(containerRef.current);
 
+    // Re-apply palette whenever the <html> class list changes (dark mode toggle)
+    const themeObserver = new MutationObserver(() => {
+      const next = palette();
+      chart.applyOptions({
+        layout: {
+          background: { type: ColorType.Solid, color: next.bg },
+          textColor: next.text,
+        },
+        grid: {
+          vertLines: { color: next.grid },
+          horzLines: { color: next.grid },
+        },
+        rightPriceScale: { borderColor: next.border },
+        timeScale: { borderColor: next.border },
+      } as any);
+      drawBoxesRef.current();
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+
     return () => {
       resizeObserver.disconnect();
+      themeObserver.disconnect();
       chart.remove();
       candlesReadyRef.current = false;
       chartRef.current = null;
@@ -788,7 +811,6 @@ export function LiveChart({
           })),
         );
 
-        // Auto-fit viewport: last N bars + auto-scale price axis
         if (fit) {
           requestAnimationFrame(() => {
             requestAnimationFrame(() => {
