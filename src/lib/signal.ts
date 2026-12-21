@@ -1,12 +1,15 @@
 // src/lib/signal.ts
 // Pair-aware PA + SMC MTF engine (4H bias / 15m setup / 5m trigger)
-// - BUY LIMIT: SL = lowest low of last 5 closed M15 candles − buffer
-// - SELL LIMIT: SL = highest high of last 5 closed M15 candles + buffer
-// - buffer = max(1.0 × ATR(15m), pair floor abs)
-// - If 5-candle M15 range < 1.5×ATR(15m) → escalate to M30, then H1
-// - Secondary anchor = 5m sweep extreme, wider of the two wins
+// - 5-candle lookback for SL swing on M15 → M30 → H1 (adaptive by 1.5×ATR chop test)
+// - Impulse-candle filter: if the largest candle in the 5-candle window makes up
+//   > 40% of the total 5c range, it is EXCLUDED from the swing calc (SL anchors to
+//   the pullback structure instead of the drop candle's extreme)
+// - Buffer = max(1.0 × ATR(chosen TF), pair floor abs)
+// - BUY:  SL = swingLow  − buffer
+// - SELL: SL = swingHigh + buffer
+// - 5m sweep extreme is secondary; wider of (adaptive, sweep) wins
 // - Floor: max(1.0×ATR5, pair floor abs), Cap: max(2.5×ATR_tf, 3×ATR5)
-// - TP1=1.272, TP2=1.618, TP3=2.618, TP4=4.236 Fib extensions
+// - TP1=1.272, TP2=1.618, TP3=2.618, TP4=4.236 Fib extensions on 15m impulse leg
 // - Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto
 
 import type { Candle } from "@/lib/data/candles";
@@ -134,8 +137,8 @@ interface PairSpec {
   decimals: number;
   slFloorAtrMul: number;
   slFloorAbs: number;
-  slBufferAtrMul: number;   // buffer multiplier on ATR of chosen TF
-  slBufferAbs: number;      // absolute minimum buffer
+  slBufferAtrMul: number;
+  slBufferAbs: number;
   slCapAtrTfMul: number;
   slCapAtr5Mul: number;
   maxEntryAtrMul: number;
@@ -362,17 +365,20 @@ function isStopSideCorrect(
   return direction === "long" ? entry > currentPrice : entry < currentPrice;
 }
 
-// ===== ADAPTIVE 5-CANDLE LOOKBACK SL =======================================
+// ===== ADAPTIVE 5-CANDLE LOOKBACK SL WITH IMPULSE FILTER ===================
 
 interface TfLookback {
   tf: "M15" | "M30" | "H1";
-  extreme: number | null;      // 5-candle swing low (long) / swing high (short)
+  extreme: number | null;
   atr: number;
-  buffer: number;              // max(1.0 × atr, floorAbs)
-  candidate: number | null;    // extreme ∓ buffer  (below entry for long, above for short)
-  distance: number;            // |entry − candidate|
-  passesChopTest: boolean;     // distance ≥ 1.5 × atr
+  buffer: number;
+  candidate: number | null;
+  distance: number;
+  passesChopTest: boolean;
   available: boolean;
+  impulseExcluded: boolean;
+  impulseRatio: number;
+  rawExtreme: number | null;
 }
 
 function computeTfLookback(
@@ -391,34 +397,63 @@ function computeTfLookback(
     distance: 0,
     passesChopTest: false,
     available: false,
+    impulseExcluded: false,
+    impulseRatio: 0,
+    rawExtreme: null,
   };
   if (!candles || candles.length < 5) return empty;
 
-  // 5-candle lookback: swing low for BUY, swing high for SELL
   const window = candles.slice(-5);
-  const extreme =
+  const ranges = window.map((c) => c.high - c.low);
+  const total5Range = window.reduce((sum, c) => sum + (c.high - c.low), 0);
+  const maxRangeIdx = ranges.reduce(
+    (bestIdx, r, i) => (r > ranges[bestIdx] ? i : bestIdx),
+    0,
+  );
+  const maxRange = ranges[maxRangeIdx] ?? 0;
+  const impulseRatio = total5Range > 0 ? maxRange / total5Range : 0;
+
+  const rawExtreme =
     direction === "long"
-      ? Math.min(...window.map((c) => c.low))   // recent swing low
-      : Math.max(...window.map((c) => c.high)); // recent swing high
+      ? Math.min(...window.map((c) => c.low))
+      : Math.max(...window.map((c) => c.high));
+
+  // Impulse-candle filter: exclude the biggest candle if it dominates the
+  // 5-candle range (> 40%). Only if there are still ≥ 2 candles left.
+  let effectiveExtreme = rawExtreme;
+  let impulseExcluded = false;
+  if (impulseRatio > 0.40 && window.length > 2) {
+    const filtered = window.filter((_, i) => i !== maxRangeIdx);
+    if (filtered.length >= 2) {
+      effectiveExtreme =
+        direction === "long"
+          ? Math.min(...filtered.map((c) => c.low))
+          : Math.max(...filtered.map((c) => c.high));
+      impulseExcluded = true;
+    }
+  }
 
   const atr = calcATR(candles, 14);
   const buffer = Math.max(atr * spec.slBufferAtrMul, spec.slBufferAbs);
-
-  // SL must sit BEHIND the swing: below for long, above for short
   const candidate =
-    direction === "long" ? extreme - buffer : extreme + buffer;
+    direction === "long"
+      ? effectiveExtreme - buffer
+      : effectiveExtreme + buffer;
   const distance = Math.abs(entry - candidate);
   const passesChopTest = atr > 0 && distance >= atr * 1.5;
 
   return {
     tf,
-    extreme,
+    extreme: effectiveExtreme,
     atr,
     buffer,
     candidate,
     distance,
     passesChopTest,
     available: true,
+    impulseExcluded,
+    impulseRatio,
+    rawExtreme,
   };
 }
 
@@ -451,34 +486,42 @@ function chooseAdaptiveSl(
   let chosen: TfLookback | null = null;
   let allChoppy = false;
 
+  const fmtLookback = (lb: TfLookback, label: string) => {
+    const swingLabel = direction === "long" ? "low" : "high";
+    const imp = lb.impulseExcluded
+      ? ` · impulse-excluded (${(lb.impulseRatio * 100).toFixed(0)}% > 40%)`
+      : "";
+    return `${label} ${swingLabel}=${roundToPair(spec, lb.extreme!)} · dist ${roundToPair(spec, lb.distance)}${imp}`;
+  };
+
   if (l15.available && l15.passesChopTest) {
     chosen = l15;
     log.push(
-      `M15 clean (5c ${direction === "long" ? "low" : "high"}=${roundToPair(spec, l15.extreme!)} · dist ${roundToPair(spec, l15.distance)} ≥ 1.5×ATR15 ${roundToPair(spec, l15.atr * 1.5)}) → using M15`,
+      `${fmtLookback(l15, "M15 clean")} ≥ 1.5×ATR15 ${roundToPair(spec, l15.atr * 1.5)} → using M15`,
     );
   } else {
     if (l15.available) {
       log.push(
-        `M15 choppy (5c ${direction === "long" ? "low" : "high"}=${roundToPair(spec, l15.extreme!)} · dist ${roundToPair(spec, l15.distance)} < 1.5×ATR15 ${roundToPair(spec, l15.atr * 1.5)})`,
+        `${fmtLookback(l15, "M15 choppy")} < 1.5×ATR15 ${roundToPair(spec, l15.atr * 1.5)}`,
       );
     }
 
     if (l30.available && l30.passesChopTest) {
       chosen = l30;
       log.push(
-        `M30 clean (5c ${direction === "long" ? "low" : "high"}=${roundToPair(spec, l30.extreme!)} · dist ${roundToPair(spec, l30.distance)} ≥ 1.5×ATR30 ${roundToPair(spec, l30.atr * 1.5)}) → using M30`,
+        `${fmtLookback(l30, "M30 clean")} ≥ 1.5×ATR30 ${roundToPair(spec, l30.atr * 1.5)} → using M30`,
       );
     } else {
       if (l30.available) {
         log.push(
-          `M30 choppy (5c ${direction === "long" ? "low" : "high"}=${roundToPair(spec, l30.extreme!)} · dist ${roundToPair(spec, l30.distance)} < 1.5×ATR30 ${roundToPair(spec, l30.atr * 1.5)})`,
+          `${fmtLookback(l30, "M30 choppy")} < 1.5×ATR30 ${roundToPair(spec, l30.atr * 1.5)}`,
         );
       }
 
       if (l1h.available && l1h.passesChopTest) {
         chosen = l1h;
         log.push(
-          `H1 clean (5c ${direction === "long" ? "low" : "high"}=${roundToPair(spec, l1h.extreme!)} · dist ${roundToPair(spec, l1h.distance)} ≥ 1.5×ATR60 ${roundToPair(spec, l1h.atr * 1.5)}) → using H1`,
+          `${fmtLookback(l1h, "H1 clean")} ≥ 1.5×ATR60 ${roundToPair(spec, l1h.atr * 1.5)} → using H1`,
         );
       } else {
         const avail = [l15, l30, l1h].filter((x) => x.available);
@@ -486,7 +529,7 @@ function chooseAdaptiveSl(
           chosen = avail.reduce((a, b) => (a.distance >= b.distance ? a : b));
           allChoppy = true;
           log.push(
-            `All timeframes choppy → using widest (${chosen.tf}, 5c ${direction === "long" ? "low" : "high"}=${roundToPair(spec, chosen.extreme!)} · dist ${roundToPair(spec, chosen.distance)})`,
+            `All TF choppy → using widest (${fmtLookback(chosen, chosen.tf)})`,
           );
         }
       }
@@ -925,7 +968,7 @@ export function buildInstitutionalSignal(
     warnings.push(`ℹ️ ${nearby.note}`);
   }
 
-  // -------- ADAPTIVE SL: 5-candle swing low/high on M15 → M30 → H1 --------
+  // -------- ADAPTIVE SL: 5-candle swing low/high with impulse filter --------
   const adaptive = chooseAdaptiveSl(
     m15,
     m30,
@@ -1150,11 +1193,11 @@ export function buildInstitutionalSignal(
 
   const slNote =
     slBasis === "m15-5c-swing"
-      ? `M15 5c swing ${direction === "long" ? "low" : "high"} ± max(${spec.slBufferAtrMul}×ATR15, ${spec.slBufferAbs})`
+      ? `M15 5c swing ${direction === "long" ? "low" : "high"} (impulse-filtered) ± max(${spec.slBufferAtrMul}×ATR15, ${spec.slBufferAbs})`
       : slBasis === "m30-5c-swing"
-        ? `M30 5c swing ${direction === "long" ? "low" : "high"} ± max(${spec.slBufferAtrMul}×ATR30, ${spec.slBufferAbs})`
+        ? `M30 5c swing ${direction === "long" ? "low" : "high"} (impulse-filtered) ± max(${spec.slBufferAtrMul}×ATR30, ${spec.slBufferAbs})`
         : slBasis === "h1-5c-swing"
-          ? `H1 5c swing ${direction === "long" ? "low" : "high"} ± max(${spec.slBufferAtrMul}×ATR60, ${spec.slBufferAbs})`
+          ? `H1 5c swing ${direction === "long" ? "low" : "high"} (impulse-filtered) ± max(${spec.slBufferAtrMul}×ATR60, ${spec.slBufferAbs})`
           : slBasis === "adaptive+sweep5m"
             ? `wider of ${chosenTf}-5c swing and 5m sweep extreme ± buffer`
             : slBasis === "sweep5m"
@@ -1257,6 +1300,9 @@ export function buildInstitutionalSignal(
         slAdaptive: {
           m15: {
             extreme: adaptive.m15.extreme,
+            rawExtreme: adaptive.m15.rawExtreme,
+            impulseExcluded: adaptive.m15.impulseExcluded,
+            impulseRatio: adaptive.m15.impulseRatio,
             atr: adaptive.m15.atr,
             buffer: adaptive.m15.buffer,
             candidate: adaptive.m15.candidate,
@@ -1266,6 +1312,9 @@ export function buildInstitutionalSignal(
           },
           m30: {
             extreme: adaptive.m30.extreme,
+            rawExtreme: adaptive.m30.rawExtreme,
+            impulseExcluded: adaptive.m30.impulseExcluded,
+            impulseRatio: adaptive.m30.impulseRatio,
             atr: adaptive.m30.atr,
             buffer: adaptive.m30.buffer,
             candidate: adaptive.m30.candidate,
@@ -1275,6 +1324,9 @@ export function buildInstitutionalSignal(
           },
           h1: {
             extreme: adaptive.h1.extreme,
+            rawExtreme: adaptive.h1.rawExtreme,
+            impulseExcluded: adaptive.h1.impulseExcluded,
+            impulseRatio: adaptive.h1.impulseRatio,
             atr: adaptive.h1.atr,
             buffer: adaptive.h1.buffer,
             candidate: adaptive.h1.candidate,
