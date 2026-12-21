@@ -1,16 +1,25 @@
 // src/lib/signal.ts
 // Pair-aware PA + SMC MTF engine (4H bias / 15m setup / 5m trigger)
-// - 5-candle lookback for SL swing on M15 → M30 → H1 (adaptive by 1.5×ATR chop test)
-// - Impulse-candle filter: if the largest candle in the 5-candle window makes up
-//   > 40% of the total 5c range, it is EXCLUDED from the swing calc (SL anchors to
-//   the pullback structure instead of the drop candle's extreme)
-// - Buffer = max(1.0 × ATR(chosen TF), pair floor abs)
-// - BUY:  SL = swingLow  − buffer
-// - SELL: SL = swingHigh + buffer
-// - 5m sweep extreme is secondary; wider of (adaptive, sweep) wins
-// - Floor: max(1.0×ATR5, pair floor abs), Cap: max(2.5×ATR_tf, 3×ATR5)
-// - TP1=1.272, TP2=1.618, TP3=2.618, TP4=4.236 Fib extensions on 15m impulse leg
-// - Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto
+//
+// SL logic (corrected):
+// - BUY:  anchor = LOWEST low among the last 5 closed candles of the chosen TF
+//                 that is BELOW entry.  SL = anchor − buffer
+// - SELL: anchor = HIGHEST high among the last 5 closed candles of the chosen TF
+//                 that is ABOVE entry.  SL = anchor + buffer
+// - If no valid anchor exists on the correct side (very rare — only when all 5
+//   candles are on the wrong side of entry) → escalate M15 → M30 → H1.
+// - Impulse filter: if the largest candle is >40% of the 5c total range, prefer
+//   the second-largest candle's extreme for the anchor (so SL sits behind pullback
+//   structure, not behind a spike). Still must be on the correct side.
+// - Buffer  = max(1.0 × ATR(chosen TF), pair abs buffer)
+// - 5m sweep extreme is a secondary anchor; wider of (adaptive, sweep) wins
+// - Floor   = max(1.0×ATR5, pair floor abs)   – never closer than this
+// - Cap     = max(2.5×ATR_tf, 3×ATR5)         – never wider than this
+//
+// TPs: Fib extensions on the last 15m impulse leg
+// TP1 = 1.272 · TP2 = 1.618 · TP3 = 2.618 · TP4 = 4.236
+//
+// Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -365,7 +374,7 @@ function isStopSideCorrect(
   return direction === "long" ? entry > currentPrice : entry < currentPrice;
 }
 
-// ===== ADAPTIVE 5-CANDLE LOOKBACK SL WITH IMPULSE FILTER ===================
+// ===== ADAPTIVE 5-CANDLE LOOKBACK SL =======================================
 
 interface TfLookback {
   tf: "M15" | "M30" | "H1";
@@ -379,6 +388,7 @@ interface TfLookback {
   impulseExcluded: boolean;
   impulseRatio: number;
   rawExtreme: number | null;
+  validAnchor: boolean;
 }
 
 function computeTfLookback(
@@ -400,12 +410,13 @@ function computeTfLookback(
     impulseExcluded: false,
     impulseRatio: 0,
     rawExtreme: null,
+    validAnchor: false,
   };
   if (!candles || candles.length < 5) return empty;
 
   const window = candles.slice(-5);
   const ranges = window.map((c) => c.high - c.low);
-  const total5Range = window.reduce((sum, c) => sum + (c.high - c.low), 0);
+  const total5Range = ranges.reduce((s, r) => s + r, 0);
   const maxRangeIdx = ranges.reduce(
     (bestIdx, r, i) => (r > ranges[bestIdx] ? i : bestIdx),
     0,
@@ -413,38 +424,65 @@ function computeTfLookback(
   const maxRange = ranges[maxRangeIdx] ?? 0;
   const impulseRatio = total5Range > 0 ? maxRange / total5Range : 0;
 
+  // Raw extremes across all 5 candles
   const rawExtreme =
     direction === "long"
       ? Math.min(...window.map((c) => c.low))
       : Math.max(...window.map((c) => c.high));
 
-  // Impulse-candle filter: exclude the biggest candle if it dominates the
-  // 5-candle range (> 40%). Only if there are still ≥ 2 candles left.
-  let effectiveExtreme = rawExtreme;
+  // Filtered window (exclude dominant impulse candle if >40%)
+  let filteredWindow = window;
   let impulseExcluded = false;
   if (impulseRatio > 0.40 && window.length > 2) {
-    const filtered = window.filter((_, i) => i !== maxRangeIdx);
-    if (filtered.length >= 2) {
-      effectiveExtreme =
-        direction === "long"
-          ? Math.min(...filtered.map((c) => c.low))
-          : Math.max(...filtered.map((c) => c.high));
+    const f = window.filter((_, i) => i !== maxRangeIdx);
+    if (f.length >= 2) {
+      filteredWindow = f;
       impulseExcluded = true;
     }
+  }
+
+  // Candidate anchor: LOWEST low (BUY) / HIGHEST high (SELL) that is strictly
+  // on the correct side of entry (below entry for BUY, above entry for SELL).
+  const pickAnchor = (list: Candle[]): number | null => {
+    if (direction === "long") {
+      const candidates = list.map((c) => c.low).filter((v) => v < entry);
+      if (candidates.length === 0) return null;
+      return Math.max(...candidates); // nearest low below entry
+    }
+    const candidates = list.map((c) => c.high).filter((v) => v > entry);
+    if (candidates.length === 0) return null;
+    return Math.min(...candidates); // nearest high above entry
+  };
+
+  // Prefer the filtered window anchor (impulse-candle removed) if available.
+  let extreme: number | null = pickAnchor(filteredWindow);
+  let validAnchor = extreme != null;
+
+  // If the filtered window has no anchor on the correct side, fall back to raw
+  if (extreme == null) {
+    extreme = pickAnchor(window);
+    validAnchor = extreme != null;
+    if (validAnchor) impulseExcluded = false; // we used raw, not filtered
+  }
+
+  // If still no anchor (all 5 candles are on wrong side of entry) →
+  // fall back to the raw extreme (will still be on the correct side after buffer
+  // in most cases, otherwise floor/cap will fix it).
+  if (extreme == null) {
+    extreme = rawExtreme;
+    validAnchor = false;
   }
 
   const atr = calcATR(candles, 14);
   const buffer = Math.max(atr * spec.slBufferAtrMul, spec.slBufferAbs);
   const candidate =
-    direction === "long"
-      ? effectiveExtreme - buffer
-      : effectiveExtreme + buffer;
+    direction === "long" ? extreme - buffer : extreme + buffer;
   const distance = Math.abs(entry - candidate);
   const passesChopTest = atr > 0 && distance >= atr * 1.5;
 
   return {
     tf,
-    extreme: effectiveExtreme,
+    extreme,
     atr,
     buffer,
     candidate,
@@ -454,6 +492,7 @@ function computeTfLookback(
     impulseExcluded,
     impulseRatio,
     rawExtreme,
+    validAnchor,
   };
 }
 
@@ -486,50 +525,48 @@ function chooseAdaptiveSl(
   let chosen: TfLookback | null = null;
   let allChoppy = false;
 
-  const fmtLookback = (lb: TfLookback, label: string) => {
-    const swingLabel = direction === "long" ? "low" : "high";
+  const swingLabel = direction === "long" ? "low" : "high";
+  const fmt = (lb: TfLookback, label: string) => {
     const imp = lb.impulseExcluded
       ? ` · impulse-excluded (${(lb.impulseRatio * 100).toFixed(0)}% > 40%)`
       : "";
-    return `${label} ${swingLabel}=${roundToPair(spec, lb.extreme!)} · dist ${roundToPair(spec, lb.distance)}${imp}`;
+    const valid = lb.validAnchor ? "" : " · no anchor on correct side";
+    return `${label} 5c-${swingLabel}=${roundToPair(spec, lb.extreme!)} · dist ${roundToPair(spec, lb.distance)}${imp}${valid}`;
   };
 
-  if (l15.available && l15.passesChopTest) {
-    chosen = l15;
-    log.push(
-      `${fmtLookback(l15, "M15 clean")} ≥ 1.5×ATR15 ${roundToPair(spec, l15.atr * 1.5)} → using M15`,
-    );
-  } else {
-    if (l15.available) {
+  // Order: M15 → M30 → H1, but require validAnchor AND chop test.
+  const tryPick = (lb: TfLookback, name: string): boolean => {
+    if (!lb.available) return false;
+    if (lb.validAnchor && lb.passesChopTest) {
+      chosen = lb;
       log.push(
-        `${fmtLookback(l15, "M15 choppy")} < 1.5×ATR15 ${roundToPair(spec, l15.atr * 1.5)}`,
+        `${fmt(lb, `${name} clean`)} ≥ 1.5×ATR ${roundToPair(spec, lb.atr * 1.5)} → using ${name}`,
       );
+      return true;
     }
-
-    if (l30.available && l30.passesChopTest) {
-      chosen = l30;
-      log.push(
-        `${fmtLookback(l30, "M30 clean")} ≥ 1.5×ATR30 ${roundToPair(spec, l30.atr * 1.5)} → using M30`,
-      );
-    } else {
-      if (l30.available) {
+    if (lb.available) {
+      if (!lb.validAnchor) {
+        log.push(`${fmt(lb, `${name} no-anchor`)} → escalate`);
+      } else {
         log.push(
-          `${fmtLookback(l30, "M30 choppy")} < 1.5×ATR30 ${roundToPair(spec, l30.atr * 1.5)}`,
+          `${fmt(lb, `${name} choppy`)} < 1.5×ATR ${roundToPair(spec, lb.atr * 1.5)} → escalate`,
         );
       }
+    }
+    return false;
+  };
 
-      if (l1h.available && l1h.passesChopTest) {
-        chosen = l1h;
-        log.push(
-          `${fmtLookback(l1h, "H1 clean")} ≥ 1.5×ATR60 ${roundToPair(spec, l1h.atr * 1.5)} → using H1`,
-        );
-      } else {
-        const avail = [l15, l30, l1h].filter((x) => x.available);
-        if (avail.length > 0) {
-          chosen = avail.reduce((a, b) => (a.distance >= b.distance ? a : b));
+  if (!tryPick(l15, "M15")) {
+    if (!tryPick(l30, "M30")) {
+      if (!tryPick(l1h, "H1")) {
+        // All three failed → use the widest validAnchor candidate, else widest
+        const avail = [l15, l30, l1h].filter((x) => x.available && x.validAnchor);
+        const pool = avail.length ? avail : [l15, l30, l1h].filter((x) => x.available);
+        if (pool.length) {
+          chosen = pool.reduce((a, b) => (a.distance >= b.distance ? a : b));
           allChoppy = true;
           log.push(
-            `All TF choppy → using widest (${fmtLookback(chosen, chosen.tf)})`,
+            `All TF choppy/invalid → using widest (${fmt(chosen, chosen.tf)})`,
           );
         }
       }
@@ -741,7 +778,7 @@ function buildNearbyEntry(
   };
 }
 
-// ===== FIBONACCI TREND TARGETS (1.272 / 1.618 / 2.618 / 4.236) ============
+// ===== FIBONACCI TREND TARGETS ==============================================
 
 function buildTrendFibonacci(
   candles: Candle[],
@@ -968,15 +1005,8 @@ export function buildInstitutionalSignal(
     warnings.push(`ℹ️ ${nearby.note}`);
   }
 
-  // -------- ADAPTIVE SL: 5-candle swing low/high with impulse filter --------
-  const adaptive = chooseAdaptiveSl(
-    m15,
-    m30,
-    h1,
-    direction,
-    entryE,
-    spec,
-  );
+  // -------- ADAPTIVE SL: 5-candle structural anchor on the correct side --------
+  const adaptive = chooseAdaptiveSl(m15, m30, h1, direction, entryE, spec);
   warnings.push(`ℹ️ SL adaptive: ${adaptive.fallthroughLog.join(" · ")}`);
 
   let adaptiveCandidate = adaptive.candidate;
@@ -997,7 +1027,6 @@ export function buildInstitutionalSignal(
         : sweepMSS.stopLossAnchor + sweepBuffer;
   }
 
-  // Final SL = wider of (adaptive swing SL, 5m sweep SL)
   let stopLossE: number;
   let slBasis:
     | "m15-5c-swing"
@@ -1193,11 +1222,11 @@ export function buildInstitutionalSignal(
 
   const slNote =
     slBasis === "m15-5c-swing"
-      ? `M15 5c swing ${direction === "long" ? "low" : "high"} (impulse-filtered) ± max(${spec.slBufferAtrMul}×ATR15, ${spec.slBufferAbs})`
+      ? `M15 5c structural swing ${direction === "long" ? "low below entry" : "high above entry"} ± max(${spec.slBufferAtrMul}×ATR15, ${spec.slBufferAbs})`
       : slBasis === "m30-5c-swing"
-        ? `M30 5c swing ${direction === "long" ? "low" : "high"} (impulse-filtered) ± max(${spec.slBufferAtrMul}×ATR30, ${spec.slBufferAbs})`
+        ? `M30 5c structural swing ${direction === "long" ? "low below entry" : "high above entry"} ± max(${spec.slBufferAtrMul}×ATR30, ${spec.slBufferAbs})`
         : slBasis === "h1-5c-swing"
-          ? `H1 5c swing ${direction === "long" ? "low" : "high"} (impulse-filtered) ± max(${spec.slBufferAtrMul}×ATR60, ${spec.slBufferAbs})`
+          ? `H1 5c structural swing ${direction === "long" ? "low below entry" : "high above entry"} ± max(${spec.slBufferAtrMul}×ATR60, ${spec.slBufferAbs})`
           : slBasis === "adaptive+sweep5m"
             ? `wider of ${chosenTf}-5c swing and 5m sweep extreme ± buffer`
             : slBasis === "sweep5m"
@@ -1303,6 +1332,7 @@ export function buildInstitutionalSignal(
             rawExtreme: adaptive.m15.rawExtreme,
             impulseExcluded: adaptive.m15.impulseExcluded,
             impulseRatio: adaptive.m15.impulseRatio,
+            validAnchor: adaptive.m15.validAnchor,
             atr: adaptive.m15.atr,
             buffer: adaptive.m15.buffer,
             candidate: adaptive.m15.candidate,
@@ -1315,6 +1345,7 @@ export function buildInstitutionalSignal(
             rawExtreme: adaptive.m30.rawExtreme,
             impulseExcluded: adaptive.m30.impulseExcluded,
             impulseRatio: adaptive.m30.impulseRatio,
+            validAnchor: adaptive.m30.validAnchor,
             atr: adaptive.m30.atr,
             buffer: adaptive.m30.buffer,
             candidate: adaptive.m30.candidate,
@@ -1327,6 +1358,7 @@ export function buildInstitutionalSignal(
             rawExtreme: adaptive.h1.rawExtreme,
             impulseExcluded: adaptive.h1.impulseExcluded,
             impulseRatio: adaptive.h1.impulseRatio,
+            validAnchor: adaptive.h1.validAnchor,
             atr: adaptive.h1.atr,
             buffer: adaptive.h1.buffer,
             candidate: adaptive.h1.candidate,

@@ -41,6 +41,8 @@ const TF_SECONDS: Record<string, number> = {
 };
 
 const TICK_INTERVAL_MS = 4000;
+const VISIBLE_BARS = 120;
+const RIGHT_PAD_BARS = 6;
 
 export type ViewerRole = "admin" | "vvip" | "vip" | "free";
 
@@ -250,6 +252,26 @@ export function LiveChart({
     } catch {}
     if (overlayRef.current) overlayRef.current.innerHTML = "";
   }, [clearPriceLines]);
+
+  // Auto-fit the chart to the last N candles and auto-scale the price axis
+  const fitChartToView = useCallback((bars: number) => {
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    if (!chart || !series) return;
+    try {
+      chart.priceScale("right").applyOptions({ autoScale: true });
+    } catch {}
+    const count = candlesRef.current.length;
+    if (count === 0) return;
+    const visible = Math.max(20, Math.min(count, bars));
+    const from = Math.max(0, count - visible);
+    try {
+      chart.timeScale().setVisibleLogicalRange({
+        from,
+        to: count - 1 + RIGHT_PAD_BARS,
+      });
+    } catch {}
+  }, []);
 
   const drawBoxes = useCallback(() => {
     const host = overlayRef.current;
@@ -620,14 +642,15 @@ export function LiveChart({
         horzLines: { color: theme.grid },
       },
       crosshair: { mode: CrosshairMode.Normal },
-      width: containerRef.current.clientWidth,
+      width: containerRef.current.clientWidth || 600,
       height: containerRef.current.clientHeight || 480,
       timeScale: {
         timeVisible: true,
         secondsVisible: false,
         borderColor: theme.border,
+        rightOffset: RIGHT_PAD_BARS,
       },
-      rightPriceScale: { borderColor: theme.border },
+      rightPriceScale: { borderColor: theme.border, autoScale: true },
     });
 
     const candleSeries = chart.addCandlestickSeries({
@@ -651,10 +674,14 @@ export function LiveChart({
 
     const resizeObserver = new ResizeObserver(() => {
       if (containerRef.current) {
-        chart.applyOptions({
-          width: containerRef.current.clientWidth,
-          height: containerRef.current.clientHeight,
-        });
+        const w = containerRef.current.clientWidth;
+        const h = containerRef.current.clientHeight;
+        if (w > 0 && h > 0) {
+          chart.applyOptions({ width: w, height: h });
+          try {
+            chart.priceScale("right").applyOptions({ autoScale: true });
+          } catch {}
+        }
       }
       drawBoxesRef.current();
     });
@@ -676,14 +703,19 @@ export function LiveChart({
     const host = containerRef.current;
     if (!chart || !host) return;
     const id = setTimeout(() => {
-      chart.applyOptions({
-        width: host.clientWidth,
-        height: host.clientHeight,
-      });
+      const w = host.clientWidth;
+      const h = host.clientHeight;
+      if (w > 0 && h > 0) {
+        chart.applyOptions({ width: w, height: h });
+        try {
+          chart.priceScale("right").applyOptions({ autoScale: true });
+        } catch {}
+      }
+      fitChartToView(VISIBLE_BARS);
       drawBoxesRef.current();
-    }, 50);
+    }, 60);
     return () => clearTimeout(id);
-  }, [isFullscreen]);
+  }, [isFullscreen, fitChartToView]);
 
   useEffect(() => {
     drawBoxesRef.current();
@@ -756,7 +788,15 @@ export function LiveChart({
           })),
         );
 
-        if (fit) chartRef.current?.timeScale().fitContent();
+        // Auto-fit viewport: last N bars + auto-scale price axis
+        if (fit) {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              if (cancelled) return;
+              fitChartToView(VISIBLE_BARS);
+            });
+          });
+        }
 
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
@@ -795,7 +835,7 @@ export function LiveChart({
       cancelled = true;
       clearInterval(reload);
     };
-  }, [selectedPair, timeframe, clearChartVisuals]);
+  }, [selectedPair, timeframe, clearChartVisuals, fitChartToView]);
 
   const applyTick = useCallback(
     (price: number, source: string) => {
@@ -997,6 +1037,7 @@ export function LiveChart({
           : [];
         setAnalysis(data);
         drawBoxesRef.current();
+        fitChartToView(VISIBLE_BARS);
 
         if (voiceEnabled && voiceSupported) {
           const dir = sig?.direction === "short" ? "short" : "long";
@@ -1028,6 +1069,7 @@ export function LiveChart({
     voiceEnabled,
     voiceSupported,
     speakVoice,
+    fitChartToView,
   ]);
 
   const change =
@@ -1116,7 +1158,11 @@ export function LiveChart({
                 return next;
               });
             }}
-            title={voiceEnabled ? "AI speech ON — click to mute" : "AI speech OFF — click to enable"}
+            title={
+              voiceEnabled
+                ? "AI speech ON — click to mute"
+                : "AI speech OFF — click to enable"
+            }
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
               voiceEnabled
                 ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
@@ -1180,11 +1226,7 @@ export function LiveChart({
       </div>
 
       {/* Chart area */}
-      <div
-        className={`relative ${
-          isFullscreen ? "flex-1 min-h-0" : ""
-        }`}
-      >
+      <div className={`relative ${isFullscreen ? "flex-1 min-h-0" : ""}`}>
         <div
           ref={containerRef}
           className={`relative w-full ${
