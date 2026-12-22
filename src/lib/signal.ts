@@ -1,20 +1,18 @@
 // src/lib/signal.ts
-// M15 S&D ZONE LIMIT ENGINE — EXACT OB-STYLE EDGE PLACEMENT
+// M15 S&D ZONE ONLY — LIMIT ONLY, NOTHING ELSE
 //
-// S&D SUPPLY zone -> SELL LIMIT at zone.bottom − buffer (below supply zone)
-// S&D DEMAND zone -> BUY  LIMIT at zone.top    + buffer (above demand zone)
-// Buffer = max(0.5 × ATR(15m), pair abs buffer) — SAME buffer on SL.
-// SL: recent M15 swing high + buffer (sell) / swing low − buffer (buy)
-//     fallback to zone top + buffer / zone bottom − buffer if swing invalid.
-// If BOTH demand and supply zones exist on M15 -> return BOTH signals.
-// Always signal when an S&D zone exists (no rejection for touched wick).
-// TPs: 1.5R / 2.0R / 3.5R / 6.0R, rounded to MT5 decimals from rounded entry & SL.
+// S&D SUPPLY zone -> SELL LIMIT at zone.bottom − buffer ; SL = zone.top + buffer
+// S&D DEMAND zone -> BUY  LIMIT at zone.top    + buffer ; SL = zone.bottom − buffer
+// Buffer = max(0.5 × ATR(15m), pair abs buffer) — SAME buffer on entry & SL.
+// If BOTH S&D supply and S&D demand exist -> return 2 separate signals.
+// Only zones whose label/type contains "S&D SUPPLY" / "S&D DEMAND" (or supply/demand)
+// are used. OB Bear / OB Bull / FVG / Sweeps / SMC / Pools / everything else ignored.
+// TPs: 1.5R / 2.0R / 3.5R / 6.0R rounded to MT5 decimals from rounded entry & SL.
 // M15 only. No STOP orders. No MTF bias.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
 import type { VerifiedPrice } from "@/lib/analysis";
-import { detectSwingPoints } from "@/lib/market-structure";
 import type { SupplyDemandZone } from "@/lib/zone-strategy";
 
 export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
@@ -77,7 +75,7 @@ export interface InstitutionalSignalResult {
   supplySignal?: TradingSignal | null;
 }
 
-// ===== ASSET CLASS CONFIG =================================================
+// ===== ASSET CLASS ========================================================
 
 type AssetClass = "fx" | "jpy" | "gold" | "silver" | "oil" | "index" | "crypto" | "unknown";
 interface PairSpec {
@@ -98,20 +96,14 @@ function classifyPair(pair: string): PairSpec {
   return { cls: "unknown", pipSize: 0.0001, decimals: 5, obBufferAtrMul: 0.5, obBufferAbs: 0.00015, maxEntryAtrMul: 1.5, maxEntryAbs: 0.0040 };
 }
 
-function roundToPair(spec: PairSpec, v: number): number {
-  return Number(v.toFixed(spec.decimals));
-}
+function roundToPair(spec: PairSpec, v: number): number { return Number(v.toFixed(spec.decimals)); }
 
 function calcATR(candles: Candle[], period = 14): number {
   if (!candles || candles.length < period + 1) return 0;
   const sample = candles.slice(-(period + 1));
   let total = 0;
   for (let i = 1; i < sample.length; i++) {
-    total += Math.max(
-      sample[i].high - sample[i].low,
-      Math.abs(sample[i].high - sample[i - 1].close),
-      Math.abs(sample[i].low - sample[i - 1].close),
-    );
+    total += Math.max(sample[i].high - sample[i].low, Math.abs(sample[i].high - sample[i - 1].close), Math.abs(sample[i].low - sample[i - 1].close));
   }
   return total / period;
 }
@@ -125,51 +117,74 @@ function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
   return "other";
 }
 
-// ===== ZONE COLLECTION =====================================================
+// ===== S&D ZONE ONLY =======================================================
 
 interface SDZoneCandidate {
   type: "demand" | "supply";
-  top: number; bottom: number;
-  formedAt: number;
+  top: number; bottom: number; formedAt: number;
   untouched: boolean; touchCount: number; firstTouchIdx: number | null;
   tag: string;
+  rawLabel: string;
 }
 
-function normalizeZoneType(z: any): "demand" | "supply" | null {
-  const t = String(z?.type ?? z?.kind ?? z?.side ?? z?.label ?? "").toLowerCase();
-  if (t.includes("demand") || t.includes("bull") || t.includes("buy")) return "demand";
-  if (t.includes("supply") || t.includes("bear") || t.includes("sell")) return "supply";
-  return null;
+/** Only S&D SUPPLY / S&D DEMAND (or plain supply/demand) qualify. Everything else ignored. */
+function classifySDZone(z: any): { type: "demand" | "supply" | null; rawLabel: string } {
+  const fields = [z?.label, z?.name, z?.title, z?.tag, z?.kind, z?.side, z?.type].filter(Boolean).map((x: any) => String(x));
+  const rawLabel = fields.join(" | ");
+  const L = rawLabel.toLowerCase();
+
+  // Explicit S&D labels take priority
+  if (L.includes("s&d supply") || L.includes("sd supply") || L.includes("sd_supply") || L.includes("s&d_supply")) return { type: "supply", rawLabel };
+  if (L.includes("s&d demand") || L.includes("sd demand") || L.includes("sd_demand") || L.includes("s&d_demand")) return { type: "demand", rawLabel };
+
+  // Plain supply/demand
+  if (L.includes("supply")) return { type: "supply", rawLabel };
+  if (L.includes("demand")) return { type: "demand", rawLabel };
+
+  // Everything else ignored (OB Bear/Bull/FVG/etc.)
+  return { type: null, rawLabel };
 }
 
-function collectRawZones(input: InstitutionalSignalInput): { top: number; bottom: number; type: "demand" | "supply"; formedAt: number; tag: string }[] {
+function collectSDZones(input: InstitutionalSignalInput): SDZoneCandidate[] {
   const raw: any[] = [];
   const mtf = input.mtf;
   const ov: any = input.overlays ?? {};
+  const ov15: any = input.m15Overlays ?? {};
+  const ov5: any = input.m5Overlays ?? {};
   const pushAll = (arr: any[] | undefined, tag: string) => {
     if (Array.isArray(arr)) for (const z of arr) if (z) raw.push({ ...z, __tag: tag });
   };
+
+  // Wherever S&D zones may live on M15 chart
   pushAll(mtf?.m15Zones, "mtf.m15Zones");
   pushAll(mtf?.m15SMCZones, "mtf.m15SMCZones");
   pushAll(mtf?.m15LiquidityZones, "mtf.m15LiquidityZones");
-  pushAll(mtf?.h1Zones, "mtf.h1Zones");
-  pushAll(mtf?.orderBlocks, "mtf.orderBlocks");
   pushAll(ov.zones, "overlays.zones");
   pushAll(ov.supplyDemandZones, "overlays.supplyDemandZones");
   pushAll(ov.sdZones, "overlays.sdZones");
-  pushAll(ov.orderBlocks, "overlays.orderBlocks");
-  pushAll(ov.zonesSMC, "overlays.zonesSMC");
-  pushAll(ov.smcZones, "overlays.smcZones");
+  pushAll(ov15.zones, "m15Overlays.zones");
+  pushAll(ov15.supplyDemandZones, "m15Overlays.supplyDemandZones");
+  pushAll(ov15.sdZones, "m15Overlays.sdZones");
+  pushAll(ov5.zones, "m5Overlays.zones");
 
-  const out: { top: number; bottom: number; type: "demand" | "supply"; formedAt: number; tag: string }[] = [];
+  const out: SDZoneCandidate[] = [];
   for (const z of raw) {
-    const type = normalizeZoneType(z);
+    const { type, rawLabel } = classifySDZone(z);
     if (!type) continue;
+
     const top = Number(z.top ?? z.high ?? z.upper);
     const bottom = Number(z.bottom ?? z.low ?? z.lower);
     if (!Number.isFinite(top) || !Number.isFinite(bottom) || top <= bottom) continue;
-    out.push({ top, bottom, type, formedAt: Number(z.formedAt ?? z.time ?? 0), tag: String(z.__tag ?? "unknown") });
+
+    out.push({
+      type, top, bottom,
+      formedAt: Number(z.formedAt ?? z.time ?? 0),
+      untouched: true, touchCount: 0, firstTouchIdx: null,
+      tag: String(z.__tag ?? "unknown"),
+      rawLabel,
+    });
   }
+
   const seen = new Set<string>();
   return out.filter((z) => {
     const key = `${z.type}-${z.top.toFixed(3)}-${z.bottom.toFixed(3)}`;
@@ -177,50 +192,6 @@ function collectRawZones(input: InstitutionalSignalInput): { top: number; bottom
     seen.add(key);
     return true;
   });
-}
-
-function annotateTouches(
-  zones: { top: number; bottom: number; type: "demand" | "supply"; formedAt: number; tag: string }[],
-  candles: Candle[],
-): SDZoneCandidate[] {
-  return zones.map((z) => {
-    let startIdx = 0;
-    if (z.formedAt > 0 && candles.length) {
-      const i = candles.findIndex((c) => c.time > z.formedAt);
-      startIdx = i >= 0 ? i : candles.length;
-    }
-    let touchCount = 0;
-    let firstTouchIdx: number | null = null;
-    for (let i = startIdx; i < candles.length; i++) {
-      const c = candles[i];
-      if (c.low <= z.top && c.high >= z.bottom) {
-        touchCount++;
-        if (firstTouchIdx == null) firstTouchIdx = i;
-      }
-    }
-    return {
-      type: z.type, top: z.top, bottom: z.bottom, formedAt: z.formedAt,
-      untouched: touchCount === 0, touchCount, firstTouchIdx, tag: z.tag,
-    };
-  });
-}
-
-// ===== M15 SWINGS ==========================================================
-
-function findRecentSwingLow(candles: Candle[]): number | null {
-  if (!candles || candles.length < 5) return null;
-  const swings = detectSwingPoints(candles, 2);
-  const lows = swings.filter((s) => s.kind === "low").sort((a, b) => b.index - a.index);
-  if (lows.length) return lows[0].price;
-  return Math.min(...candles.slice(-10).map((c) => c.low));
-}
-
-function findRecentSwingHigh(candles: Candle[]): number | null {
-  if (!candles || candles.length < 5) return null;
-  const swings = detectSwingPoints(candles, 2);
-  const highs = swings.filter((s) => s.kind === "high").sort((a, b) => b.index - a.index);
-  if (highs.length) return highs[0].price;
-  return Math.max(...candles.slice(-10).map((c) => c.high));
 }
 
 // ===== FIXED R-MULTIPLE TARGETS ============================================
@@ -244,9 +215,9 @@ function buildRMultipleData(direction: SignalDirection, entry: number, stopLoss:
   };
 }
 
-// ===== BUILD SIGNAL FROM ONE S&D ZONE ======================================
+// ===== BUILD ONE SIGNAL FROM ONE S&D ZONE ==================================
 
-function buildSignalFromZone(args: {
+function buildSignalFromSD(args: {
   zone: SDZoneCandidate;
   input: InstitutionalSignalInput;
   spec: PairSpec;
@@ -254,37 +225,25 @@ function buildSignalFromZone(args: {
   tfCandles: Candle[];
   timeframeUsed: "M15" | "M5";
   mode: SniperMode;
-}): TradingSignal | null {
+}): TradingSignal {
   const { zone, input, spec, atrTf, tfCandles, timeframeUsed, mode } = args;
   const { currentPrice, pair } = input;
 
   const buffer = Math.max(atrTf * spec.obBufferAtrMul, spec.obBufferAbs);
-  const direction: SignalDirection = zone.type === "demand" ? "long" : "short";
+  const direction: SignalDirection = zone.type === "supply" ? "short" : "long";
   const orderType: OrderType = "limit";
-  const signalLabel: SignalLabel = direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
+  const signalLabel: SignalLabel = direction === "short" ? "SELL LIMIT" : "BUY LIMIT";
 
   // EXACT OB-style edge placement:
-  //   S&D DEMAND -> BUY  LIMIT at zone.top    + buffer (above demand zone)
-  //   S&D SUPPLY -> SELL LIMIT at zone.bottom − buffer (below supply zone)
-  const entryRaw = direction === "long" ? zone.top + buffer : zone.bottom - buffer;
+  //   S&D SUPPLY -> SELL LIMIT at zone.bottom − buffer  (below supply zone, above price)
+  //   S&D DEMAND -> BUY  LIMIT at zone.top    + buffer  (above demand zone, below price)
+  const entryRaw = zone.type === "supply" ? zone.bottom - buffer : zone.top + buffer;
 
-  // SL from recent M15 swing ± buffer; fallback to OB-style opposite edge ± buffer
-  const swingLow = findRecentSwingLow(tfCandles);
-  const swingHigh = findRecentSwingHigh(tfCandles);
-  let slBase: number;
-  let slSource: string;
-  if (direction === "long") {
-    if (swingLow != null && swingLow - buffer < entryRaw) { slBase = swingLow; slSource = "M15 swing low"; }
-    else { slBase = zone.bottom; slSource = "demand bottom (fallback)"; }
-  } else {
-    if (swingHigh != null && swingHigh + buffer > entryRaw) { slBase = swingHigh; slSource = "M15 swing high"; }
-    else { slBase = zone.top; slSource = "supply top (fallback)"; }
-  }
-  const stopLossRaw = direction === "long" ? slBase - buffer : slBase + buffer;
+  // SL at opposite edge ± SAME buffer
+  const stopLossRaw = zone.type === "supply" ? zone.top + buffer : zone.bottom - buffer;
 
   const entryE = roundToPair(spec, entryRaw);
   const stopLossE = roundToPair(spec, stopLossRaw);
-  if (!(Math.abs(entryE - stopLossE) > 0)) return null;
 
   const rData = buildRMultipleData(direction, entryE, stopLossE);
   const tp1 = roundToPair(spec, rData.tp1);
@@ -302,20 +261,6 @@ function buildSignalFromZone(args: {
   const session = getSession();
   const sessionGood = session === "london" || session === "ny" || session === "overlap";
 
-  const zoneQuality = (() => {
-    let s = 55;
-    if (zone.untouched) s += 20;
-    if (sessionGood) s += 10;
-    return Math.max(0, Math.min(100, s));
-  })();
-  const score = zoneQuality;
-  const confidence: Confidence = score >= 75 ? "HIGH" : score >= 55 ? "MEDIUM" : "WEAK";
-
-  const sideNote =
-    direction === "long"
-      ? `entry ${entryE} ${entryE < currentPrice ? "<" : "≥"} price ${roundToPair(spec, currentPrice)} (${entryE < currentPrice ? "valid BUY LIMIT" : "above price — BUY LIMIT sits above current price"})`
-      : `entry ${entryE} ${entryE > currentPrice ? ">" : "≤"} price ${roundToPair(spec, currentPrice)} (${entryE > currentPrice ? "valid SELL LIMIT" : "below price — SELL LIMIT sits below current price"})`;
-
   const lastCandle = tfCandles[tfCandles.length - 1];
 
   const microZone: SupplyDemandZone = {
@@ -330,18 +275,17 @@ function buildSignalFromZone(args: {
     direction, orderType, signalLabel,
     entry: entryE, stopLoss: stopLossE,
     takeProfit1: tp1, takeProfit2: tp2, takeProfit3: tp3, takeProfit4: tp4,
-    riskPips, rewardPips, riskReward, confidence, score,
+    riskPips, rewardPips, riskReward, confidence: "HIGH", score: 90,
     notes: [
-      `M15 S&D LIMIT ENGINE — ${zone.type.toUpperCase()} zone · OB-style edge placement · SL = ${slSource} ± buffer`,
+      `M15 S&D ONLY — ${zone.type.toUpperCase()} zone · OB-style edge entry & SL (same buffer)`,
       `Targets: TP1=1.5R · TP2=2.0R · TP3=3.5R · TP4=6.0R`,
       `Timeframe: ${timeframeUsed} · ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals}`,
       `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
-      `Zone (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · untouched=${zone.untouched} · touchCount=${zone.touchCount} · source=${zone.tag}`,
-      `Entry = zone ${direction === "long" ? "top + buffer" : "bottom − buffer"} = ${entryE} · ${sideNote}`,
-      `SL = ${stopLossE} (${slSource} ${direction === "long" ? "− buffer" : "+ buffer"} · buffer=${roundToPair(spec, buffer)})`,
+      `Zone (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · source=${zone.tag} · label="${zone.rawLabel}"`,
+      `Entry = zone ${zone.type === "supply" ? "bottom − buffer" : "top + buffer"} = ${entryE}`,
+      `SL = zone ${zone.type === "supply" ? "top + buffer" : "bottom − buffer"} = ${stopLossE} · buffer=${roundToPair(spec, buffer)}`,
       `TP1=${tp1} · TP2=${tp2} · TP3=${tp3} · TP4=${tp4}`,
       `R:R → ${riskReward[0]} / ${riskReward[1]} / ${riskReward[2]} / ${riskReward[3]}`,
-      `Score: ${score}/100 · ${confidence}`,
     ],
     zone: microZone,
     fibonacci: {
@@ -360,37 +304,35 @@ function buildSignalFromZone(args: {
     },
     setupStatus: "ready",
     institutional: {
-      engine: "sd-zone-limit-ob-edge-m15",
+      engine: "sd-zone-only-m15-limit",
       timeframeUsed,
       zoneSource: zone.tag,
-      untouchedZoneOnly: false,
+      zoneLabel: zone.rawLabel,
       synthetic: false,
       assetClass: spec.cls, pipSize: spec.pipSize, decimals: spec.decimals,
       zone: {
         type: zone.type, top: roundToPair(spec, zone.top), bottom: roundToPair(spec, zone.bottom),
-        formedAt: zone.formedAt, untouched: zone.untouched, touchCount: zone.touchCount,
-        firstTouchIdx: zone.firstTouchIdx,
+        formedAt: zone.formedAt,
       },
       obBuffer: roundToPair(spec, buffer),
       direction, orderType, signalLabel,
       slExact: stopLossE,
-      slSource,
       sniperMode: mode,
       tpMethod: "fixed-r-multiple",
       tpMultiples: [1.5, 2.0, 3.5, 6.0],
-      confidenceFactors: { sessionGood, synthetic: false, zoneQuality, untouched: zone.untouched },
+      currentPrice: roundToPair(spec, currentPrice),
     },
   };
 }
 
-// ===== PUBLIC ENTRY: BOTH SIGNALS ==========================================
+// ===== PUBLIC ENTRY ========================================================
 
 export function buildInstitutionalSignals(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { currentPrice, pair } = input;
   const mode: SniperMode = input.sniperMode ?? "scoring";
   const spec = classifyPair(pair);
 
-  // M15 only (5m fallback only if 15m missing)
+  // M15 only (5m fallback)
   const m15 = input.m15Candles && input.m15Candles.length >= 20
     ? input.m15Candles
     : input.timeframe === "15m" ? input.candles : [];
@@ -408,51 +350,39 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   }
 
   const atrTf = calcATR(tfCandles, 14);
-  const zones = annotateTouches(collectRawZones(input), tfCandles);
+  const zones = collectSDZones(input);
 
   if (!zones.length) {
-    return { setup: null, reason: "No S&D zones on M15 chart.", notes: [], setups: [], demandSignal: null, supplySignal: null };
+    return {
+      setup: null,
+      reason: "No S&D SUPPLY / S&D DEMAND zones found on M15 chart.",
+      notes: [],
+      setups: [], demandSignal: null, supplySignal: null,
+    };
   }
 
   const demandZones = zones.filter((z) => z.type === "demand");
   const supplyZones = zones.filter((z) => z.type === "supply");
 
-  // Pick zone per side: nearest edge to price (untouched tie-break)
-  const pickBest = (arr: SDZoneCandidate[]): SDZoneCandidate | null => {
-    if (!arr.length) return null;
-    return arr.slice().sort((a, b) => {
-      const ea = a.type === "demand" ? a.top : a.bottom;
-      const eb = b.type === "demand" ? b.top : b.bottom;
-      const ua = a.untouched ? 0 : 1;
-      const ub = b.untouched ? 0 : 1;
-      if (ua !== ub) return ua - ub;
-      return Math.abs(currentPrice - ea) - Math.abs(currentPrice - eb);
-    })[0];
-  };
-
   const demandSignal = demandZones.length
-    ? buildSignalFromZone({ zone: pickBest(demandZones)!, input, spec, atrTf, tfCandles, timeframeUsed, mode })
+    ? buildSignalFromSD({ zone: demandZones[0], input, spec, atrTf, tfCandles, timeframeUsed, mode })
     : null;
   const supplySignal = supplyZones.length
-    ? buildSignalFromZone({ zone: pickBest(supplyZones)!, input, spec, atrTf, tfCandles, timeframeUsed, mode })
+    ? buildSignalFromSD({ zone: supplyZones[0], input, spec, atrTf, tfCandles, timeframeUsed, mode })
     : null;
 
   const setups: TradingSignal[] = [];
   if (demandSignal) setups.push(demandSignal);
   if (supplySignal) setups.push(supplySignal);
 
-  if (!setups.length) {
-    return { setup: null, reason: "S&D zones found but signals could not be built.", notes: [], setups: [], demandSignal: null, supplySignal: null };
-  }
-
-  const primary = demandSignal ?? supplySignal ?? setups[0];
+  const primary = supplySignal ?? demandSignal ?? setups[0];
   const reasonParts: string[] = [];
-  if (demandSignal) reasonParts.push(`DEMAND → ${demandSignal.signalLabel} @ ${demandSignal.entry} (SL ${demandSignal.stopLoss})`);
-  if (supplySignal) reasonParts.push(`SUPPLY → ${supplySignal.signalLabel} @ ${supplySignal.entry} (SL ${supplySignal.stopLoss})`);
+  if (supplySignal) reasonParts.push(`SUPPLY → ${supplySignal.signalLabel} @ ${supplySignal.entry} · SL ${supplySignal.stopLoss}`);
+  if (demandSignal) reasonParts.push(`DEMAND → ${demandSignal.signalLabel} @ ${demandSignal.entry} · SL ${demandSignal.stopLoss}`);
 
   return {
     setup: primary,
-    reason: `M15 S&D [${spec.cls.toUpperCase()}]: ${reasonParts.join(" | ")}`,
+    reason: `M15 S&D ONLY [${spec.cls.toUpperCase()}]: ${reasonParts.join(" | ")}`,
     notes: reasonParts,
     setups,
     demandSignal,
@@ -460,7 +390,6 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   };
 }
 
-// Compatibility: existing callers using buildInstitutionalSignal still work
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
   return buildInstitutionalSignals(input);
 }
