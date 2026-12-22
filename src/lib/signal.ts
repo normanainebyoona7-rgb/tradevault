@@ -4,6 +4,8 @@
 // Entry model:
 //   SELL LIMIT = bearish OB bottom − buffer
 //   BUY  LIMIT = bullish OB top    + buffer
+//   BUY  STOP  = bullish OB top    + buffer (when entry >= price)
+//   SELL STOP  = bearish OB bottom − buffer (when entry <= price)
 //   SL         = bearish OB top    + buffer   (SELL)
 //              = bullish OB bottom − buffer   (BUY)
 //   Buffer     = max(0.5 × ATR(15m), pair abs buffer) — SAME for entry & SL
@@ -19,7 +21,7 @@
 //   - Last opposing candle before the break = OB
 //   - ATR filter: OB range must be ≥ ATR × 0.3
 //   - UNTOUCHED: NO candle AFTER the break may touch the OB range (even a wick)
-//   - Only UNTOUCHED OBs qualify as LIMIT order entries
+//   - Only UNTOUCHED OBs qualify as LIMIT/STOP order entries
 //
 // Direction: 4H bias → M15 bias → USD strength → 5m momentum (full MTF).
 // If the chosen OB's entry is on the wrong side of current price, the engine
@@ -27,6 +29,8 @@
 // returned whenever 15m/5m candles exist.
 //
 // Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto.
+// ALL entry/SL/TP prices rounded to the asset's MT5 decimals; TPs computed
+// from the ROUNDED entry & SL so the numbers match MT5 exactly.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -845,49 +849,51 @@ export function buildInstitutionalSignal(
     directionSource = "OB-flip";
   }
 
-  let entryE = selected.entry;
-  let stopLossE = selected.stopLoss;
+  // ===== EXACT MT5 PRICES: round entry & SL to pair decimals FIRST =====
+  // SL = OB edge ± buffer, identical to the OB buffer line, never recalculated.
+  const entryE = roundToPair(spec, selected.entry);
+  const stopLossE = roundToPair(spec, selected.stopLoss);
   const buffer = selected.buffer;
 
-  // KEY FIX: instead of rejecting when entry is on the wrong side, FLIP the
-  // direction to match the OB side. The OB is valid — its side determines the
-  // limit order type. If a bullish OB is below price, that's a BUY LIMIT.
-  // If a bearish OB is above price, that's a SELL LIMIT.
-  const entrySide =
-    entryE < currentPrice ? "below" : entryE > currentPrice ? "above" : "equal";
+  // ===== ORDER TYPE: LIMIT vs STOP by entry side vs current price =====
+  //   Bullish OB → long:  entry <  price = BUY LIMIT , entry >= price = BUY STOP
+  //   Bearish OB → short: entry >  price = SELL LIMIT, entry <= price = SELL STOP
+  const isBuySide = ob.type === "bullish";
+  direction = isBuySide ? "long" : "short";
 
-  if (entrySide === "equal") {
-    // Rare: entry == price (bad rounding) — nudge entry 1 ATR away from price
-    const nudge = Math.max(refAtr15 * 0.5, spec.obBufferAbs);
-    entryE = direction === "long" ? currentPrice - nudge : currentPrice + nudge;
-    stopLossE =
-      direction === "long" ? entryE - nudge : entryE + nudge;
-    warnings.push(
-      `⚠️ Entry was equal to current price — nudged to ${roundToPair(spec, entryE)} (1 ATR) for a valid limit`,
-    );
-  } else {
-    const expectedSide: "below" | "above" =
-      direction === "long" ? "below" : "above";
-    if (entrySide !== expectedSide) {
-      // Direction doesn't match OB side — flip direction to match the OB
-      direction = direction === "long" ? "short" : "long";
-      directionSource = "OB-flip";
+  let orderType: OrderType;
+  let signalLabel: SignalLabel;
+  if (isBuySide) {
+    if (entryE < currentPrice) {
+      orderType = "limit";
+      signalLabel = "BUY LIMIT";
+    } else {
+      orderType = "stop";
+      signalLabel = "BUY STOP";
       warnings.push(
-        `ℹ️ Direction flipped to ${direction.toUpperCase()} — OB entry sits ${entrySide} current price, so order type follows the OB side`,
+        `ℹ️ BUY STOP — bullish OB entry ${entryE} is at/above price ${roundToPair(spec, currentPrice)}`,
+      );
+    }
+  } else {
+    if (entryE > currentPrice) {
+      orderType = "limit";
+      signalLabel = "SELL LIMIT";
+    } else {
+      orderType = "stop";
+      signalLabel = "SELL STOP";
+      warnings.push(
+        `ℹ️ SELL STOP — bearish OB entry ${entryE} is at/below price ${roundToPair(spec, currentPrice)}`,
       );
     }
   }
 
-  const orderType: OrderType = "limit";
-  const signalLabel: SignalLabel =
-    direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
-
   // -------- FIXED R-MULTIPLE TARGETS: 1.5R / 2.0R / 3.5R / 6.0R --------
+  // Computed from the ROUNDED entry & SL, then rounded again → exact MT5 digits.
   const rData = buildRMultipleData(direction, entryE, stopLossE);
-  const tp1 = rData.tp1;
-  const tp2 = rData.tp2;
-  const tp3 = rData.tp3;
-  const tp4 = rData.tp4;
+  const tp1 = roundToPair(spec, rData.tp1);
+  const tp2 = roundToPair(spec, rData.tp2);
+  const tp3 = roundToPair(spec, rData.tp3);
+  const tp4 = roundToPair(spec, rData.tp4);
 
   const risk = Math.abs(entryE - stopLossE);
   const toPips = (p: number) =>
@@ -948,13 +954,13 @@ export function buildInstitutionalSignal(
     warnings.push(`ℹ️ Bias source: ${directionSource}`);
   }
 
-  const slNote = `OB ${direction === "long" ? "bottom − buffer" : "top + buffer"} · buffer = max(${spec.obBufferAtrMul}×ATR15, ${spec.obBufferAbs}) = ${roundToPair(spec, buffer)}`;
+  const slNote = `OB ${ob.type === "bullish" ? "bottom − buffer" : "top + buffer"} · buffer = max(${spec.obBufferAtrMul}×ATR15, ${spec.obBufferAbs}) = ${roundToPair(spec, buffer)} · EXACT (no floor/cap)`;
   const lastTimeCandle = m15[m15.length - 1];
 
   const microZone: SupplyDemandZone = {
     type: direction === "long" ? "demand" : "supply",
-    top: ob.top,
-    bottom: ob.bottom,
+    top: roundToPair(spec, ob.top),
+    bottom: roundToPair(spec, ob.bottom),
     index: 0,
     formedAt: ob.formedAt,
     swingHigh: ob.swingHigh,
@@ -971,30 +977,30 @@ export function buildInstitutionalSignal(
       direction,
       orderType,
       signalLabel,
-      entry: roundToPair(spec, entryE),
-      stopLoss: roundToPair(spec, stopLossE),
-      takeProfit1: roundToPair(spec, tp1),
-      takeProfit2: roundToPair(spec, tp2),
-      takeProfit3: roundToPair(spec, tp3),
-      takeProfit4: roundToPair(spec, tp4),
+      entry: entryE,
+      stopLoss: stopLossE,
+      takeProfit1: tp1,
+      takeProfit2: tp2,
+      takeProfit3: tp3,
+      takeProfit4: tp4,
       riskPips,
       rewardPips,
       riskReward,
       confidence,
       score,
       notes: [
-        `LUXALGO SMC-CLONE OB ENGINE — UNTOUCHED order blocks only (no candle came back to retest after CHoCH/BOS)`,
+        `LUXALGO SMC-CLONE OB ENGINE — UNTOUCHED order blocks only · SL = EXACT OB edge ± buffer · LIMIT/STOP auto`,
         `Targets: TP1 = 1.5×SL · TP2 = 2.0×SL · TP3 = 3.5×SL · TP4 = 6.0×SL`,
         `Asset class: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals}`,
         `Bias: 4H ${h4Trend.toUpperCase()} (${directionSource}) · M15 ${m15Trend.toUpperCase()}${m15Aligned ? " ✓" : " ✗"} · Session ${session}${sessionGood ? " ✓" : " ✗"}`,
         `OB: ${ob.type.toUpperCase()} ${roundToPair(spec, ob.bottom)} – ${roundToPair(spec, ob.top)} · UNTOUCHED=${!ob.touched} · touchedCount=${ob.touchedCount} · mitigated=${ob.mitigated} · rangeATR=${(ob.rangeAtrRatio * 100).toFixed(0)}% · displacedATR=${(ob.displacedAtrRatio * 100).toFixed(0)}%`,
         ...selected.notes,
-        `Entry = OB ${direction === "long" ? "top + buffer" : "bottom − buffer"} = ${roundToPair(spec, entryE)} (dist ${roundToPair(spec, selected.distance)} from price ${roundToPair(spec, currentPrice)})`,
-        `SL = ${roundToPair(spec, stopLossE)} (${slNote})`,
-        `TP1 = entry ± 1.5×risk = ${roundToPair(spec, tp1)}`,
-        `TP2 = entry ± 2.0×risk = ${roundToPair(spec, tp2)}`,
-        `TP3 = entry ± 3.5×risk = ${roundToPair(spec, tp3)}`,
-        `TP4 = entry ± 6.0×risk = ${roundToPair(spec, tp4)}`,
+        `Entry = OB ${ob.type === "bullish" ? "top + buffer" : "bottom − buffer"} = ${entryE} (dist ${roundToPair(spec, selected.distance)} from price ${roundToPair(spec, currentPrice)})`,
+        `SL = ${stopLossE} (${slNote})`,
+        `TP1 = entry ± 1.5×risk = ${tp1}`,
+        `TP2 = entry ± 2.0×risk = ${tp2}`,
+        `TP3 = entry ± 3.5×risk = ${tp3}`,
+        `TP4 = entry ± 6.0×risk = ${tp4}`,
         `R:R → TP1 ${riskReward[0]} · TP2 ${riskReward[1]} · TP3 ${riskReward[2]} · TP4 ${riskReward[3]}`,
         `Score: OB quality ${score}/100 · ${confidence}`,
         ...warnings,
@@ -1012,10 +1018,10 @@ export function buildInstitutionalSignal(
         ext_2_0: roundToPair(spec, rData.ext_2_0),
         ext_2_618: roundToPair(spec, rData.ext_2_618),
         ext_4_236: roundToPair(spec, rData.ext_4_236),
-        tp1: roundToPair(spec, tp1),
-        tp2: roundToPair(spec, tp2),
-        tp3: roundToPair(spec, tp3),
-        tp4: roundToPair(spec, tp4),
+        tp1,
+        tp2,
+        tp3,
+        tp4,
       },
       setupStatus: "ready",
       institutional: {
@@ -1048,6 +1054,10 @@ export function buildInstitutionalSignal(
         tpMethod: "fixed-r-multiple",
         tpMultiples: [1.5, 2.0, 3.5, 6.0],
         rejectedTouchedOBCount: touchedCount,
+        orderType,
+        entrySide:
+          entryE < currentPrice ? "below" : entryE > currentPrice ? "above" : "equal",
+        slExact: stopLossE,
         confidenceFactors: {
           h4Bias: directionSource === "H4",
           m15Aligned,
@@ -1058,7 +1068,7 @@ export function buildInstitutionalSignal(
         },
       },
     },
-    reason: `LUXALGO SMC OB [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} (UNTOUCHED OB ${ob.type} ${roundToPair(spec, ob.bottom)}–${roundToPair(spec, ob.top)}) · SL ${roundToPair(spec, stopLossE)} · TP1 ${roundToPair(spec, tp1)} (1.5R) / TP2 ${roundToPair(spec, tp2)} (2R) / TP3 ${roundToPair(spec, tp3)} (3.5R) / TP4 ${roundToPair(spec, tp4)} (6R) · ${confidence} (${score}/100)`,
+    reason: `LUXALGO SMC OB [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${entryE} (UNTOUCHED OB ${ob.type} ${roundToPair(spec, ob.bottom)}–${roundToPair(spec, ob.top)}) · SL ${stopLossE} · TP1 ${tp1} (1.5R) / TP2 ${tp2} (2R) / TP3 ${tp3} (3.5R) / TP4 ${tp4} (6R) · ${confidence} (${score}/100)`,
     notes: warnings,
   };
 }
