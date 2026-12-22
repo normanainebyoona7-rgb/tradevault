@@ -14,19 +14,17 @@
 //   TP3 = 3.5 × risk
 //   TP4 = 6.0 × risk
 //
-// Order Block qualification (strict — matches LuxAlgo "untouched" OB):
+// Order Block qualification (strict LuxAlgo "untouched" rule):
 //   - Displacement BOS / CHoCH on 15m (close beyond prior swing)
 //   - Last opposing candle before the break = OB
 //   - ATR filter: OB range must be ≥ ATR × 0.3
-//   - UNTOUCHED check: NO candle AFTER the break candle may come back and
-//     touch the OB range at all — even a wick into the OB disqualifies it.
-//     (BUY OB:  any candle with low <= OB.top   → touched → rejected)
-//     (SELL OB: any candle with high >= OB.bottom → touched → rejected)
-//   - Only UNTOUCHED OBs are returned as limit-order entries.
+//   - UNTOUCHED: NO candle AFTER the break may touch the OB range (even a wick)
+//   - Only UNTOUCHED OBs qualify as LIMIT order entries
 //
-// Always returns a signal: if no untouched OB exists, falls back to the nearest
-// active structural zone (synthetic, marked WEAK in notes). WEAK is returned,
-// not rejected, so you always get a setup to act on.
+// Direction: 4H bias → M15 bias → USD strength → 5m momentum (full MTF).
+// If the chosen OB's entry is on the wrong side of current price, the engine
+// FLIPS direction to match the OB instead of rejecting — so a signal is ALWAYS
+// returned whenever 15m/5m candles exist.
 //
 // Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto.
 
@@ -340,10 +338,10 @@ interface DetectedOB {
   swingHigh: number;
   swingLow: number;
   breakIdx: number;
-  touched: boolean;        // true if ANY candle AFTER breakIdx entered the OB range
-  touchedCount: number;    // how many candles touched it
+  touched: boolean;
+  touchedCount: number;
   firstTouchIdx: number | null;
-  mitigated: boolean;      // true if price closed through the OB (fully broken)
+  mitigated: boolean;
   rangeAtrRatio: number;
   displacedAtrRatio: number;
 }
@@ -413,8 +411,6 @@ function detectUnmitigatedOBs(
     const displacedAtrRatio =
       Math.abs(breakCandle.close - obCandle.close) / atr15;
 
-    // STRICT "UNTOUCHED" CHECK — after the break candle, ANY candle that comes
-    // back and enters the OB range (even a wick) disqualifies it as a limit entry.
     let touched = false;
     let touchedCount = 0;
     let firstTouchIdx: number | null = null;
@@ -423,25 +419,21 @@ function detectUnmitigatedOBs(
     for (let i = breakIdx + 1; i < m15Candles.length; i++) {
       const c = m15Candles[i];
       if (sw.kind === "low") {
-        // Bullish OB — any candle that wicks down to or below OB.top touches it
         if (c.low <= obTop) {
           touchedCount++;
           if (firstTouchIdx == null) firstTouchIdx = i;
           touched = true;
         }
-        // Mitigation (full break) — closed below the OB bottom
         if (c.close < obBottom) {
           mitigated = true;
           break;
         }
       } else {
-        // Bearish OB — any candle that wicks up to or above OB.bottom touches it
         if (c.high >= obBottom) {
           touchedCount++;
           if (firstTouchIdx == null) firstTouchIdx = i;
           touched = true;
         }
-        // Mitigation (full break) — closed above the OB top
         if (c.close > obTop) {
           mitigated = true;
           break;
@@ -498,8 +490,6 @@ function chooseBestOB(args: {
   const { direction, currentPrice, obs, atrTf, spec, maxDist } = args;
   const wantType = direction === "long" ? "bullish" : "bearish";
 
-  // STRICT: only OBs that are NOT touched (no candle came back into the OB after
-  // the BOS/CHoCH) AND NOT mitigated qualify as limit-order entries.
   const candidates = obs.filter(
     (o) => o.type === wantType && !o.touched && !o.mitigated,
   );
@@ -629,6 +619,7 @@ export function buildInstitutionalSignal(
     return { setup: null, reason: "Current price is not valid.", notes: [] };
   }
 
+  // -------- MTF direction: 4H → M15 → USD → 5m --------
   let h4Trend = "neutral";
   if (h4.length) {
     h4Trend = String(
@@ -652,7 +643,7 @@ export function buildInstitutionalSignal(
   const m15Dir = directionFromTrend(m15Trend);
 
   let direction: SignalDirection;
-  let directionSource: "H4" | "usd-strength" | "M15" | "M5-momentum";
+  let directionSource: "H4" | "usd-strength" | "M15" | "M5-momentum" | "OB-flip";
 
   if (h4Dir) {
     direction = h4Dir;
@@ -687,6 +678,7 @@ export function buildInstitutionalSignal(
   }
   const maxDist = Math.max(refAtr15 * spec.maxEntryAtrMul, spec.maxEntryAbs);
 
+  // Try the bias direction first
   let selected = chooseBestOB({
     direction,
     currentPrice,
@@ -696,6 +688,7 @@ export function buildInstitutionalSignal(
     maxDist,
   });
 
+  // Try the opposite direction
   if (!selected) {
     const altDir: SignalDirection = direction === "long" ? "short" : "long";
     const altSelected = chooseBestOB({
@@ -716,6 +709,7 @@ export function buildInstitutionalSignal(
     }
   }
 
+  // Try the bias direction again with no distance cap
   if (!selected) {
     selected = chooseBestOB({
       direction,
@@ -732,6 +726,69 @@ export function buildInstitutionalSignal(
     }
   }
 
+  // Try the opposite direction with no distance cap
+  if (!selected) {
+    const altDir: SignalDirection = direction === "long" ? "short" : "long";
+    selected = chooseBestOB({
+      direction: altDir,
+      currentPrice,
+      obs: detectedOBs,
+      atrTf: refAtr15,
+      spec,
+      maxDist: Infinity,
+    });
+    if (selected) {
+      direction = altDir;
+      directionSource = "M15";
+      warnings.push(
+        `⚠️ Direction flipped to ${altDir.toUpperCase()} and distance cap relaxed — nearest untouched OB far from price`,
+      );
+    }
+  }
+
+  // Last resort: flip direction to match OB side — pick the nearest untouched OB
+  // regardless of side, then re-derive direction from the OB type.
+  if (!selected) {
+    const anyUntouched = untouchedOBs.slice().sort(
+      (a, b) =>
+        Math.abs(
+          currentPrice -
+            (a.type === "bullish" ? a.top : a.bottom),
+        ) -
+        Math.abs(
+          currentPrice -
+            (b.type === "bullish" ? b.top : b.bottom),
+        ),
+    );
+    if (anyUntouched.length > 0) {
+      const ob = anyUntouched[0];
+      const wantType = ob.type;
+      const buffer = Math.max(refAtr15 * spec.obBufferAtrMul, spec.obBufferAbs);
+      const entry = wantType === "bullish" ? ob.top + buffer : ob.bottom - buffer;
+      const stopLoss = wantType === "bullish" ? ob.bottom - buffer : ob.top + buffer;
+      const flippedDir: SignalDirection = wantType === "bullish" ? "long" : "short";
+      selected = {
+        ob,
+        entry,
+        stopLoss,
+        buffer,
+        distance: Math.abs(currentPrice - entry),
+        notes: [
+          `OB: UNTOUCHED ${wantType} ${ob.type === "bullish" ? "demand" : "supply"} ${roundToPair(spec, ob.bottom)} – ${roundToPair(spec, ob.top)}`,
+          `Forced entry on the OB side — direction set to ${flippedDir.toUpperCase()}`,
+          `Entry = OB ${wantType === "bullish" ? "top + buffer" : "bottom − buffer"} = ${roundToPair(spec, entry)}`,
+          `SL = OB ${wantType === "bullish" ? "bottom − buffer" : "top + buffer"} = ${roundToPair(spec, stopLoss)}`,
+        ],
+      };
+      direction = flippedDir;
+      directionSource = "OB-flip";
+      warnings.push(
+        `⚠️ Direction set to ${flippedDir.toUpperCase()} — nearest untouched OB is ${wantType}, entry flipped to the OB side`,
+      );
+    }
+  }
+
+  // Synthetic fallback (5-candle 15m range) — always available if 15m candles exist
   let synthetic = false;
   if (!selected) {
     const wantType = direction === "long" ? "bullish" : "bearish";
@@ -785,21 +842,40 @@ export function buildInstitutionalSignal(
   const finalDir: SignalDirection = obType === "bullish" ? "long" : "short";
   if (finalDir !== direction) {
     direction = finalDir;
-    directionSource = "M15";
+    directionSource = "OB-flip";
   }
 
-  const entryE = selected.entry;
-  const stopLossE = selected.stopLoss;
+  let entryE = selected.entry;
+  let stopLossE = selected.stopLoss;
   const buffer = selected.buffer;
 
-  const isLimitSide =
-    direction === "long" ? entryE < currentPrice : entryE > currentPrice;
-  if (!isLimitSide) {
-    return {
-      setup: null,
-      reason: `OB entry ${roundToPair(spec, entryE)} is not on the ${direction === "long" ? "pullback below price" : "pullback above price"} side (current price ${roundToPair(spec, currentPrice)}).`,
-      notes: selected.notes,
-    };
+  // KEY FIX: instead of rejecting when entry is on the wrong side, FLIP the
+  // direction to match the OB side. The OB is valid — its side determines the
+  // limit order type. If a bullish OB is below price, that's a BUY LIMIT.
+  // If a bearish OB is above price, that's a SELL LIMIT.
+  const entrySide =
+    entryE < currentPrice ? "below" : entryE > currentPrice ? "above" : "equal";
+
+  if (entrySide === "equal") {
+    // Rare: entry == price (bad rounding) — nudge entry 1 ATR away from price
+    const nudge = Math.max(refAtr15 * 0.5, spec.obBufferAbs);
+    entryE = direction === "long" ? currentPrice - nudge : currentPrice + nudge;
+    stopLossE =
+      direction === "long" ? entryE - nudge : entryE + nudge;
+    warnings.push(
+      `⚠️ Entry was equal to current price — nudged to ${roundToPair(spec, entryE)} (1 ATR) for a valid limit`,
+    );
+  } else {
+    const expectedSide: "below" | "above" =
+      direction === "long" ? "below" : "above";
+    if (entrySide !== expectedSide) {
+      // Direction doesn't match OB side — flip direction to match the OB
+      direction = direction === "long" ? "short" : "long";
+      directionSource = "OB-flip";
+      warnings.push(
+        `ℹ️ Direction flipped to ${direction.toUpperCase()} — OB entry sits ${entrySide} current price, so order type follows the OB side`,
+      );
+    }
   }
 
   const orderType: OrderType = "limit";
@@ -853,7 +929,7 @@ export function buildInstitutionalSignal(
     if (sessionGood) s += 5;
     if (directionSource === "H4") s += 10;
     if (synthetic) s -= 25;
-    if (!synthetic && ob.touchedCount === 0) s += 5; // freshness bonus
+    if (!synthetic && ob.touchedCount === 0) s += 5;
     return Math.max(0, Math.min(100, s));
   })();
 
