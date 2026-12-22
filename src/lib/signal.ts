@@ -8,23 +8,13 @@
 //              = bullish OB bottom − buffer   (BUY)
 //   Buffer     = max(0.5 × ATR(15m), pair abs buffer) — SAME for entry & SL
 //
-// Fixed R-multiple targets:
+// Fixed R-multiple targets (NO Fibonacci anywhere):
 //   TP1 = 1.5 × risk
 //   TP2 = 2.0 × risk
 //   TP3 = 3.5 × risk
-//   TP4 = 3.5 × risk  (mirrors TP3 for UI / scanner / chart box compatibility)
+//   TP4 = 3.5 × risk  (mirrors TP3 for UI / chart / scanner compatibility)
 //
-// Only UNMITIGATED order blocks are used (price has not traded through the OB
-// high/low since the OB formed).
-//
-// Order block detection (LuxAlgo-style):
-//   - Displacement BOS / CHoCH (structure break on 15m)
-//   - Last opposing candle before the break = OB
-//   - ATR filter: OB range must be ≥ ATR × 0.3
-//   - Mitigation: High/Low (a candle that trades through the OB kills it)
-//
-// Always returns a signal (falls back to closest unmitigated OB; if none exist,
-// uses the 5-candle 15m range as a synthetic OB).
+// Only UNMITIGATED order blocks are used.
 // Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto.
 
 import type { Candle } from "@/lib/data/candles";
@@ -40,6 +30,8 @@ export type OrderType = "limit" | "stop";
 export type SniperMode = "scoring" | "strict";
 export type Confidence = "HIGH" | "MEDIUM" | "WEAK";
 
+// Placeholder kept so other code that reads signal.fibonacci doesn't break.
+// It contains ONLY the R-multiple TP values — no Fibonacci numbers.
 export interface FibonacciData {
   swingStart: number;
   swingEnd: number;
@@ -517,9 +509,9 @@ function chooseBestOB(args: {
   };
 }
 
-// ===== FIXED R-MULTIPLE TARGETS ============================================
+// ===== FIXED R-MULTIPLE TARGETS (NO FIBONACCI) =============================
 
-function buildRMultipleFibonacci(
+function buildRMultipleData(
   direction: SignalDirection,
   entry: number,
   stopLoss: number,
@@ -530,12 +522,12 @@ function buildRMultipleFibonacci(
   const tp1 = entry + dirSign * risk * 1.5;
   const tp2 = entry + dirSign * risk * 2.0;
   const tp3 = entry + dirSign * risk * 3.5;
-  const tp4 = entry + dirSign * risk * 3.5; // mirror TP3 for UI compatibility
+  const tp4 = entry + dirSign * risk * 3.5;
 
-  // Fill the fib fields with the R-multiples as well so the chart/UI stays happy
-  const swingStart =
-    direction === "long" ? entry - risk * 2 : entry + risk * 2;
-  const swingEnd = direction === "long" ? entry : entry;
+  // Placeholder geometric fields — NOT Fibonacci math. They exist only so
+  // other code that reads `signal.fibonacci` still has numeric fields.
+  const swingStart = direction === "long" ? entry - risk * 2 : entry + risk * 2;
+  const swingEnd = entry;
   const range = Math.abs(swingEnd - swingStart) || risk * 2;
 
   return {
@@ -769,11 +761,11 @@ export function buildInstitutionalSignal(
     direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
 
   // -------- FIXED R-MULTIPLE TARGETS: 1.5R / 2.0R / 3.5R / 3.5R --------
-  const fib = buildRMultipleFibonacci(direction, entryE, stopLossE);
-  const tp1 = fib.tp1;
-  const tp2 = fib.tp2;
-  const tp3 = fib.tp3;
-  const tp4 = fib.tp4;
+  const rData = buildRMultipleData(direction, entryE, stopLossE);
+  const tp1 = rData.tp1;
+  const tp2 = rData.tp2;
+  const tp3 = rData.tp3;
+  const tp4 = rData.tp4;
 
   const risk = Math.abs(entryE - stopLossE);
   const toPips = (p: number) =>
@@ -886,17 +878,17 @@ export function buildInstitutionalSignal(
       ],
       zone: microZone,
       fibonacci: {
-        ...fib,
-        swingStart: roundToPair(spec, fib.swingStart),
-        swingEnd: roundToPair(spec, fib.swingEnd),
-        range: roundToPair(spec, fib.range),
-        ret_0_5: roundToPair(spec, fib.ret_0_5),
-        ret_0_618: roundToPair(spec, fib.ret_0_618),
-        ext_1_272: roundToPair(spec, fib.ext_1_272),
-        ext_1_618: roundToPair(spec, fib.ext_1_618),
-        ext_2_0: roundToPair(spec, fib.ext_2_0),
-        ext_2_618: roundToPair(spec, fib.ext_2_618),
-        ext_4_236: roundToPair(spec, fib.ext_4_236),
+        ...rData,
+        swingStart: roundToPair(spec, rData.swingStart),
+        swingEnd: roundToPair(spec, rData.swingEnd),
+        range: roundToPair(spec, rData.range),
+        ret_0_5: roundToPair(spec, rData.ret_0_5),
+        ret_0_618: roundToPair(spec, rData.ret_0_618),
+        ext_1_272: roundToPair(spec, rData.ext_1_272),
+        ext_1_618: roundToPair(spec, rData.ext_1_618),
+        ext_2_0: roundToPair(spec, rData.ext_2_0),
+        ext_2_618: roundToPair(spec, rData.ext_2_618),
+        ext_4_236: roundToPair(spec, rData.ext_4_236),
         tp1: roundToPair(spec, tp1),
         tp2: roundToPair(spec, tp2),
         tp3: roundToPair(spec, tp3),
