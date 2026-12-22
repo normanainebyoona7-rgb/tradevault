@@ -14,17 +14,20 @@
 //   TP3 = 3.5 × risk
 //   TP4 = 6.0 × risk
 //
-// Only UNMITIGATED order blocks are used (price has not traded through the OB
-// high/low since the OB formed).
-//
-// Order block detection (LuxAlgo-style):
-//   - Displacement BOS / CHoCH (structure break on 15m)
+// Order Block qualification (strict — matches LuxAlgo "untouched" OB):
+//   - Displacement BOS / CHoCH on 15m (close beyond prior swing)
 //   - Last opposing candle before the break = OB
 //   - ATR filter: OB range must be ≥ ATR × 0.3
-//   - Mitigation: High/Low (a candle that trades through the OB kills it)
+//   - UNTOUCHED check: NO candle AFTER the break candle may come back and
+//     touch the OB range at all — even a wick into the OB disqualifies it.
+//     (BUY OB:  any candle with low <= OB.top   → touched → rejected)
+//     (SELL OB: any candle with high >= OB.bottom → touched → rejected)
+//   - Only UNTOUCHED OBs are returned as limit-order entries.
 //
-// Always returns a signal (falls back to closest unmitigated OB; if none exist,
-// uses the 5-candle 15m range as a synthetic OB).
+// Always returns a signal: if no untouched OB exists, falls back to the nearest
+// active structural zone (synthetic, marked WEAK in notes). WEAK is returned,
+// not rejected, so you always get a setup to act on.
+//
 // Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto.
 
 import type { Candle } from "@/lib/data/candles";
@@ -40,8 +43,6 @@ export type OrderType = "limit" | "stop";
 export type SniperMode = "scoring" | "strict";
 export type Confidence = "HIGH" | "MEDIUM" | "WEAK";
 
-// Placeholder kept so other code that reads signal.fibonacci doesn't break.
-// It contains ONLY the R-multiple TP values — no Fibonacci numbers.
 export interface FibonacciData {
   swingStart: number;
   swingEnd: number;
@@ -328,7 +329,7 @@ function directionFromTrend(trend: string): SignalDirection | null {
   return null;
 }
 
-// ===== LUXALGO-STYLE ORDER BLOCK DETECTION =================================
+// ===== LUXALGO-STYLE ORDER BLOCK DETECTION (STRICT UNTOUCHED) =============
 
 interface DetectedOB {
   type: "bullish" | "bearish";
@@ -338,8 +339,11 @@ interface DetectedOB {
   formedAtIdx: number;
   swingHigh: number;
   swingLow: number;
-  mitigated: boolean;
-  mitigatedAtIdx: number | null;
+  breakIdx: number;
+  touched: boolean;        // true if ANY candle AFTER breakIdx entered the OB range
+  touchedCount: number;    // how many candles touched it
+  firstTouchIdx: number | null;
+  mitigated: boolean;      // true if price closed through the OB (fully broken)
   rangeAtrRatio: number;
   displacedAtrRatio: number;
 }
@@ -409,20 +413,37 @@ function detectUnmitigatedOBs(
     const displacedAtrRatio =
       Math.abs(breakCandle.close - obCandle.close) / atr15;
 
+    // STRICT "UNTOUCHED" CHECK — after the break candle, ANY candle that comes
+    // back and enters the OB range (even a wick) disqualifies it as a limit entry.
+    let touched = false;
+    let touchedCount = 0;
+    let firstTouchIdx: number | null = null;
     let mitigated = false;
-    let mitigatedAtIdx: number | null = null;
-    for (let i = obIdx + 1; i < m15Candles.length; i++) {
+
+    for (let i = breakIdx + 1; i < m15Candles.length; i++) {
       const c = m15Candles[i];
       if (sw.kind === "low") {
-        if (c.low < obBottom) {
+        // Bullish OB — any candle that wicks down to or below OB.top touches it
+        if (c.low <= obTop) {
+          touchedCount++;
+          if (firstTouchIdx == null) firstTouchIdx = i;
+          touched = true;
+        }
+        // Mitigation (full break) — closed below the OB bottom
+        if (c.close < obBottom) {
           mitigated = true;
-          mitigatedAtIdx = i;
           break;
         }
       } else {
-        if (c.high > obTop) {
+        // Bearish OB — any candle that wicks up to or above OB.bottom touches it
+        if (c.high >= obBottom) {
+          touchedCount++;
+          if (firstTouchIdx == null) firstTouchIdx = i;
+          touched = true;
+        }
+        // Mitigation (full break) — closed above the OB top
+        if (c.close > obTop) {
           mitigated = true;
-          mitigatedAtIdx = i;
           break;
         }
       }
@@ -436,8 +457,11 @@ function detectUnmitigatedOBs(
       formedAtIdx: obIdx,
       swingHigh: obTop,
       swingLow: obBottom,
+      breakIdx,
+      touched,
+      touchedCount,
+      firstTouchIdx,
       mitigated,
-      mitigatedAtIdx,
       rangeAtrRatio,
       displacedAtrRatio,
     });
@@ -474,7 +498,11 @@ function chooseBestOB(args: {
   const { direction, currentPrice, obs, atrTf, spec, maxDist } = args;
   const wantType = direction === "long" ? "bullish" : "bearish";
 
-  const candidates = obs.filter((o) => o.type === wantType && !o.mitigated);
+  // STRICT: only OBs that are NOT touched (no candle came back into the OB after
+  // the BOS/CHoCH) AND NOT mitigated qualify as limit-order entries.
+  const candidates = obs.filter(
+    (o) => o.type === wantType && !o.touched && !o.mitigated,
+  );
   if (!candidates.length) return null;
 
   const buffer = Math.max(atrTf * spec.obBufferAtrMul, spec.obBufferAbs);
@@ -504,7 +532,8 @@ function chooseBestOB(args: {
 
   const chosen = usable[0];
   const notes = [
-    `OB: unmitigated ${wantType} ${chosen.ob.type === "bullish" ? "demand" : "supply"} ${roundToPair(spec, chosen.ob.bottom)} – ${roundToPair(spec, chosen.ob.top)} · range ${roundToPair(spec, chosen.ob.top - chosen.ob.bottom)} (${(chosen.ob.rangeAtrRatio * 100).toFixed(0)}% ATR) · displaced ${(chosen.ob.displacedAtrRatio * 100).toFixed(0)}% ATR`,
+    `OB: UNTOUCHED ${wantType} ${chosen.ob.type === "bullish" ? "demand" : "supply"} ${roundToPair(spec, chosen.ob.bottom)} – ${roundToPair(spec, chosen.ob.top)} · range ${roundToPair(spec, chosen.ob.top - chosen.ob.bottom)} (${(chosen.ob.rangeAtrRatio * 100).toFixed(0)}% ATR) · displaced ${(chosen.ob.displacedAtrRatio * 100).toFixed(0)}% ATR`,
+    `Untouched check: 0 candles retested after break (touchedCount=${chosen.ob.touchedCount}, mitigated=${chosen.ob.mitigated})`,
     `Entry = OB ${wantType === "bullish" ? "top" : "bottom"} ${wantType === "bullish" ? "+" : "−"} buffer (${roundToPair(spec, buffer)})`,
     `SL = OB ${wantType === "bullish" ? "bottom − buffer" : "top + buffer"} · SL distance = ${roundToPair(spec, Math.abs(chosen.stopLoss - chosen.entry))}`,
   ];
@@ -534,8 +563,6 @@ function buildRMultipleData(
   const tp3 = entry + dirSign * risk * 3.5;
   const tp4 = entry + dirSign * risk * 6.0;
 
-  // Placeholder geometric fields — NOT Fibonacci math. They exist only so
-  // other code that reads `signal.fibonacci` still has numeric fields.
   const swingStart = direction === "long" ? entry - risk * 2 : entry + risk * 2;
   const swingEnd = entry;
   const range = Math.abs(swingEnd - swingStart) || risk * 2;
@@ -649,15 +676,21 @@ export function buildInstitutionalSignal(
   const refAtr15 = atr15 || atr5 || calcATR(input.candles, 14);
 
   const detectedOBs = detectUnmitigatedOBs(m15, refAtr15);
-  const unmitigated = detectedOBs.filter((o) => !o.mitigated);
+  const untouchedOBs = detectedOBs.filter((o) => !o.touched && !o.mitigated);
+  const touchedCount = detectedOBs.length - untouchedOBs.length;
 
   const warnings: string[] = [];
+  if (touchedCount > 0) {
+    warnings.push(
+      `ℹ️ ${touchedCount} OB(s) rejected — already retested (touched after CHoCH/BOS)`,
+    );
+  }
   const maxDist = Math.max(refAtr15 * spec.maxEntryAtrMul, spec.maxEntryAbs);
 
   let selected = chooseBestOB({
     direction,
     currentPrice,
-    obs: unmitigated,
+    obs: detectedOBs,
     atrTf: refAtr15,
     spec,
     maxDist,
@@ -668,7 +701,7 @@ export function buildInstitutionalSignal(
     const altSelected = chooseBestOB({
       direction: altDir,
       currentPrice,
-      obs: unmitigated,
+      obs: detectedOBs,
       atrTf: refAtr15,
       spec,
       maxDist,
@@ -678,7 +711,7 @@ export function buildInstitutionalSignal(
       direction = altDir;
       directionSource = "M15";
       warnings.push(
-        `ℹ️ Direction flipped to ${altDir.toUpperCase()} — no unmitigated OB in bias direction within ${roundToPair(spec, maxDist)}, opposite OB found`,
+        `ℹ️ Direction flipped to ${altDir.toUpperCase()} — no UNTOUCHED OB in bias direction within ${roundToPair(spec, maxDist)}, opposite untouched OB found`,
       );
     }
   }
@@ -687,14 +720,14 @@ export function buildInstitutionalSignal(
     selected = chooseBestOB({
       direction,
       currentPrice,
-      obs: unmitigated,
+      obs: detectedOBs,
       atrTf: refAtr15,
       spec,
       maxDist: Infinity,
     });
     if (selected) {
       warnings.push(
-        `⚠️ OB far from price (${roundToPair(spec, selected.distance)}) — distance cap relaxed`,
+        `⚠️ UNTOUCHED OB far from price (${roundToPair(spec, selected.distance)}) — distance cap relaxed`,
       );
     }
   }
@@ -726,8 +759,11 @@ export function buildInstitutionalSignal(
       formedAtIdx: m15.length - 1,
       swingHigh: obTop,
       swingLow: obBottom,
+      breakIdx: m15.length - 1,
+      touched: false,
+      touchedCount: 0,
+      firstTouchIdx: null,
       mitigated: false,
-      mitigatedAtIdx: null,
       rangeAtrRatio: (obTop - obBottom) / (refAtr15 || 1),
       displacedAtrRatio: 0,
     };
@@ -738,7 +774,7 @@ export function buildInstitutionalSignal(
       buffer,
       distance: Math.abs(currentPrice - entry),
       notes: [
-        `⚠️ No unmitigated OB found — using 5-candle 15m range as synthetic OB`,
+        `⚠️ No UNTOUCHED OB found — using 5-candle 15m range as synthetic OB`,
       ],
     };
     synthetic = true;
@@ -817,6 +853,7 @@ export function buildInstitutionalSignal(
     if (sessionGood) s += 5;
     if (directionSource === "H4") s += 10;
     if (synthetic) s -= 25;
+    if (!synthetic && ob.touchedCount === 0) s += 5; // freshness bonus
     return Math.max(0, Math.min(100, s));
   })();
 
@@ -828,7 +865,7 @@ export function buildInstitutionalSignal(
 
   if (synthetic) {
     warnings.push(
-      "⚠️ Synthetic fallback OB — no unmitigated OB exists on 15m; consider skipping",
+      "⚠️ Synthetic fallback OB — no untouched OB exists on 15m; consider skipping",
     );
   }
   if (directionSource !== "H4") {
@@ -870,11 +907,11 @@ export function buildInstitutionalSignal(
       confidence,
       score,
       notes: [
-        `LUXALGO SMC-CLONE OB ENGINE — unmitigated order blocks only`,
+        `LUXALGO SMC-CLONE OB ENGINE — UNTOUCHED order blocks only (no candle came back to retest after CHoCH/BOS)`,
         `Targets: TP1 = 1.5×SL · TP2 = 2.0×SL · TP3 = 3.5×SL · TP4 = 6.0×SL`,
         `Asset class: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals}`,
         `Bias: 4H ${h4Trend.toUpperCase()} (${directionSource}) · M15 ${m15Trend.toUpperCase()}${m15Aligned ? " ✓" : " ✗"} · Session ${session}${sessionGood ? " ✓" : " ✗"}`,
-        `OB: ${ob.type.toUpperCase()} ${roundToPair(spec, ob.bottom)} – ${roundToPair(spec, ob.top)} · unmitigated=${!ob.mitigated} · rangeATR=${(ob.rangeAtrRatio * 100).toFixed(0)}% · displacedATR=${(ob.displacedAtrRatio * 100).toFixed(0)}%`,
+        `OB: ${ob.type.toUpperCase()} ${roundToPair(spec, ob.bottom)} – ${roundToPair(spec, ob.top)} · UNTOUCHED=${!ob.touched} · touchedCount=${ob.touchedCount} · mitigated=${ob.mitigated} · rangeATR=${(ob.rangeAtrRatio * 100).toFixed(0)}% · displacedATR=${(ob.displacedAtrRatio * 100).toFixed(0)}%`,
         ...selected.notes,
         `Entry = OB ${direction === "long" ? "top + buffer" : "bottom − buffer"} = ${roundToPair(spec, entryE)} (dist ${roundToPair(spec, selected.distance)} from price ${roundToPair(spec, currentPrice)})`,
         `SL = ${roundToPair(spec, stopLossE)} (${slNote})`,
@@ -907,7 +944,7 @@ export function buildInstitutionalSignal(
       setupStatus: "ready",
       institutional: {
         engine: "luxalgo-smc-ob-clone",
-        unmitigatedOBOnly: true,
+        untouchedOBOnly: true,
         synthetic,
         assetClass: spec.cls,
         pipSize: spec.pipSize,
@@ -917,9 +954,13 @@ export function buildInstitutionalSignal(
           top: roundToPair(spec, ob.top),
           bottom: roundToPair(spec, ob.bottom),
           formedAt: ob.formedAt,
+          breakIdx: ob.breakIdx,
+          touched: ob.touched,
+          touchedCount: ob.touchedCount,
+          firstTouchIdx: ob.firstTouchIdx,
+          mitigated: ob.mitigated,
           rangeAtrRatio: ob.rangeAtrRatio,
           displacedAtrRatio: ob.displacedAtrRatio,
-          mitigated: ob.mitigated,
         },
         obBuffer: roundToPair(spec, buffer),
         directionSource,
@@ -930,16 +971,18 @@ export function buildInstitutionalSignal(
         sniperMode: mode,
         tpMethod: "fixed-r-multiple",
         tpMultiples: [1.5, 2.0, 3.5, 6.0],
+        rejectedTouchedOBCount: touchedCount,
         confidenceFactors: {
           h4Bias: directionSource === "H4",
           m15Aligned,
           sessionGood,
           synthetic,
           obQuality,
+          untouched: !ob.touched,
         },
       },
     },
-    reason: `LUXALGO SMC OB [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} (OB ${ob.type} ${roundToPair(spec, ob.bottom)}–${roundToPair(spec, ob.top)}) · SL ${roundToPair(spec, stopLossE)} · TP1 ${roundToPair(spec, tp1)} (1.5R) / TP2 ${roundToPair(spec, tp2)} (2R) / TP3 ${roundToPair(spec, tp3)} (3.5R) / TP4 ${roundToPair(spec, tp4)} (6R) · ${confidence} (${score}/100)`,
+    reason: `LUXALGO SMC OB [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} (UNTOUCHED OB ${ob.type} ${roundToPair(spec, ob.bottom)}–${roundToPair(spec, ob.top)}) · SL ${roundToPair(spec, stopLossE)} · TP1 ${roundToPair(spec, tp1)} (1.5R) / TP2 ${roundToPair(spec, tp2)} (2R) / TP3 ${roundToPair(spec, tp3)} (3.5R) / TP4 ${roundToPair(spec, tp4)} (6R) · ${confidence} (${score}/100)`,
     notes: warnings,
   };
 }
