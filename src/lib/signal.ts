@@ -12,9 +12,19 @@
 //   TP1 = 1.5 × risk
 //   TP2 = 2.0 × risk
 //   TP3 = 3.5 × risk
-//   TP4 = 3.5 × risk  (mirrors TP3 for UI / chart / scanner compatibility)
+//   TP4 = 6.0 × risk
 //
-// Only UNMITIGATED order blocks are used.
+// Only UNMITIGATED order blocks are used (price has not traded through the OB
+// high/low since the OB formed).
+//
+// Order block detection (LuxAlgo-style):
+//   - Displacement BOS / CHoCH (structure break on 15m)
+//   - Last opposing candle before the break = OB
+//   - ATR filter: OB range must be ≥ ATR × 0.3
+//   - Mitigation: High/Low (a candle that trades through the OB kills it)
+//
+// Always returns a signal (falls back to closest unmitigated OB; if none exist,
+// uses the 5-candle 15m range as a synthetic OB).
 // Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto.
 
 import type { Candle } from "@/lib/data/candles";
@@ -522,7 +532,7 @@ function buildRMultipleData(
   const tp1 = entry + dirSign * risk * 1.5;
   const tp2 = entry + dirSign * risk * 2.0;
   const tp3 = entry + dirSign * risk * 3.5;
-  const tp4 = entry + dirSign * risk * 3.5;
+  const tp4 = entry + dirSign * risk * 6.0;
 
   // Placeholder geometric fields — NOT Fibonacci math. They exist only so
   // other code that reads `signal.fibonacci` still has numeric fields.
@@ -760,7 +770,7 @@ export function buildInstitutionalSignal(
   const signalLabel: SignalLabel =
     direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
 
-  // -------- FIXED R-MULTIPLE TARGETS: 1.5R / 2.0R / 3.5R / 3.5R --------
+  // -------- FIXED R-MULTIPLE TARGETS: 1.5R / 2.0R / 3.5R / 6.0R --------
   const rData = buildRMultipleData(direction, entryE, stopLossE);
   const tp1 = rData.tp1;
   const tp2 = rData.tp2;
@@ -861,7 +871,7 @@ export function buildInstitutionalSignal(
       score,
       notes: [
         `LUXALGO SMC-CLONE OB ENGINE — unmitigated order blocks only`,
-        `Targets: TP1 = 1.5×SL · TP2 = 2.0×SL · TP3 = 3.5×SL · TP4 = 3.5×SL`,
+        `Targets: TP1 = 1.5×SL · TP2 = 2.0×SL · TP3 = 3.5×SL · TP4 = 6.0×SL`,
         `Asset class: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals}`,
         `Bias: 4H ${h4Trend.toUpperCase()} (${directionSource}) · M15 ${m15Trend.toUpperCase()}${m15Aligned ? " ✓" : " ✗"} · Session ${session}${sessionGood ? " ✓" : " ✗"}`,
         `OB: ${ob.type.toUpperCase()} ${roundToPair(spec, ob.bottom)} – ${roundToPair(spec, ob.top)} · unmitigated=${!ob.mitigated} · rangeATR=${(ob.rangeAtrRatio * 100).toFixed(0)}% · displacedATR=${(ob.displacedAtrRatio * 100).toFixed(0)}%`,
@@ -871,7 +881,7 @@ export function buildInstitutionalSignal(
         `TP1 = entry ± 1.5×risk = ${roundToPair(spec, tp1)}`,
         `TP2 = entry ± 2.0×risk = ${roundToPair(spec, tp2)}`,
         `TP3 = entry ± 3.5×risk = ${roundToPair(spec, tp3)}`,
-        `TP4 = entry ± 3.5×risk = ${roundToPair(spec, tp4)}`,
+        `TP4 = entry ± 6.0×risk = ${roundToPair(spec, tp4)}`,
         `R:R → TP1 ${riskReward[0]} · TP2 ${riskReward[1]} · TP3 ${riskReward[2]} · TP4 ${riskReward[3]}`,
         `Score: OB quality ${score}/100 · ${confidence}`,
         ...warnings,
@@ -919,7 +929,7 @@ export function buildInstitutionalSignal(
         usdAligned,
         sniperMode: mode,
         tpMethod: "fixed-r-multiple",
-        tpMultiples: [1.5, 2.0, 3.5, 3.5],
+        tpMultiples: [1.5, 2.0, 3.5, 6.0],
         confidenceFactors: {
           h4Bias: directionSource === "H4",
           m15Aligned,
@@ -929,7 +939,7 @@ export function buildInstitutionalSignal(
         },
       },
     },
-    reason: `LUXALGO SMC OB [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} (OB ${ob.type} ${roundToPair(spec, ob.bottom)}–${roundToPair(spec, ob.top)}) · SL ${roundToPair(spec, stopLossE)} · TP1 ${roundToPair(spec, tp1)} (1.5R) / TP2 ${roundToPair(spec, tp2)} (2R) / TP3 ${roundToPair(spec, tp3)} (3.5R) · ${confidence} (${score}/100)`,
+    reason: `LUXALGO SMC OB [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} (OB ${ob.type} ${roundToPair(spec, ob.bottom)}–${roundToPair(spec, ob.top)}) · SL ${roundToPair(spec, stopLossE)} · TP1 ${roundToPair(spec, tp1)} (1.5R) / TP2 ${roundToPair(spec, tp2)} (2R) / TP3 ${roundToPair(spec, tp3)} (3.5R) / TP4 ${roundToPair(spec, tp4)} (6R) · ${confidence} (${score}/100)`,
     notes: warnings,
   };
 }

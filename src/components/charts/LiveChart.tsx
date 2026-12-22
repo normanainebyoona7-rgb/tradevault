@@ -589,7 +589,7 @@ export function LiveChart({
         if (tp3 != null)
           drawHorizontalLine(tp3, "TP3 (3.5R)", "#22c55e", true, 1.5, boxLeft, boxWidth, "left", true);
         if (tp4 != null)
-          drawHorizontalLine(tp4, "TP4 (3.5R)", "#16a34a", true, 1, boxLeft, boxWidth, "left", true);
+          drawHorizontalLine(tp4, "TP4 (6.0R)", "#16a34a", true, 1, boxLeft, boxWidth, "left", true);
 
         drawHorizontalLine(slP, "SL", "#dc2626", true, 1.5, boxLeft, boxWidth, "left", true);
       }
@@ -1348,7 +1348,7 @@ export function LiveChart({
                 </div>
               </div>
               <div className="rounded-lg border border-border bg-background px-3 py-2">
-                <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP4 · 3.5R</div>
+                <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP4 · 6.0R</div>
                 <div className="text-sm font-bold tabular-nums text-purple-600">
                   {s.takeProfit4Price != null ? formatPrice(analysis.pair, s.takeProfit4Price) : "—"}
                 </div>
