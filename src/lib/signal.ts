@@ -1,24 +1,31 @@
 // src/lib/signal.ts
-// ADVANCED PRICE ACTION + SMC + SNIPER RETEST ENGINE
-// Always returns a signal (BUY LIMIT / SELL LIMIT) — never neutral.
+// LUXALGO SMC-CLONE ORDER BLOCK ENGINE
 //
-// Entry = highest PA-scored retest level (zone/FVG/OB/sweep/swing/synthetic).
-//   Every candidate is scored on:
-//     · Impulse departure strength (body/range, body/wick)
-//     · Freshness (untested = strong, previously tapped = weaker)
-//     · Liquidity sweep behind the level (sweep+MSS proximity)
-//     · Confluence count (stacked FVG + OB + zone + Fib + liquidity)
-//     · Range position (discount for BUY / premium for SELL)
-//     · Distance vs ATR (not too far, not too tight)
+// Entry model:
+//   SELL LIMIT = bearish OB bottom − buffer
+//   BUY  LIMIT = bullish OB top    + buffer
+//   SL         = bearish OB top    + buffer   (SELL)
+//              = bullish OB bottom − buffer   (BUY)
+//   Buffer     = max(0.5 × ATR(15m), pair abs buffer) — SAME for entry & SL
 //
-// SL (my recommendation, Exness-MT5 safe):
-//   5-candle lookback swing extreme on chosen TF (M15 → M30 → H1 by 1.5×ATR chop test)
-//   + 1.0×ATR(TF) buffer (floored to pair abs)
-//   Wider of that and the 5m swept extreme ± buffer
-//   Clamped by floor max(1.0×ATR5, pair abs) and cap max(2.5×ATR_TF, 3×ATR5)
+// Fixed R-multiple targets:
+//   TP1 = 1.5 × risk
+//   TP2 = 2.0 × risk
+//   TP3 = 3.5 × risk
+//   TP4 = 3.5 × risk  (mirrors TP3 for UI / scanner / chart box compatibility)
 //
-// TPs: Fibonacci trend extensions 1.272 / 1.618 / 2.618 / 4.236
-// Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto
+// Only UNMITIGATED order blocks are used (price has not traded through the OB
+// high/low since the OB formed).
+//
+// Order block detection (LuxAlgo-style):
+//   - Displacement BOS / CHoCH (structure break on 15m)
+//   - Last opposing candle before the break = OB
+//   - ATR filter: OB range must be ≥ ATR × 0.3
+//   - Mitigation: High/Low (a candle that trades through the OB kills it)
+//
+// Always returns a signal (falls back to closest unmitigated OB; if none exist,
+// uses the 5-candle 15m range as a synthetic OB).
+// Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -127,7 +134,7 @@ export interface InstitutionalSignalResult {
   notes: string[];
 }
 
-// ===== PAIR / ASSET CLASS CONFIG ===========================================
+// ===== ASSET CLASS CONFIG =================================================
 
 type AssetClass =
   | "fx"
@@ -143,14 +150,10 @@ interface PairSpec {
   cls: AssetClass;
   pipSize: number;
   decimals: number;
-  slFloorAtrMul: number;
-  slFloorAbs: number;
-  slBufferAtrMul: number;
-  slBufferAbs: number;
-  slCapAtrTfMul: number;
-  slCapAtr5Mul: number;
-  maxRetestAtrMul: number;
-  maxRetestAbs: number;
+  obBufferAtrMul: number;
+  obBufferAbs: number;
+  maxEntryAtrMul: number;
+  maxEntryAbs: number;
 }
 
 function classifyPair(pair: string): PairSpec {
@@ -161,14 +164,10 @@ function classifyPair(pair: string): PairSpec {
       cls: "gold",
       pipSize: 0.1,
       decimals: 2,
-      slFloorAtrMul: 1.0,
-      slFloorAbs: 4.0,
-      slBufferAtrMul: 1.0,
-      slBufferAbs: 2.5,
-      slCapAtrTfMul: 2.5,
-      slCapAtr5Mul: 3.0,
-      maxRetestAtrMul: 1.0,
-      maxRetestAbs: 4.0,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 2.5,
+      maxEntryAtrMul: 1.5,
+      maxEntryAbs: 6.0,
     };
   }
 
@@ -177,14 +176,10 @@ function classifyPair(pair: string): PairSpec {
       cls: "silver",
       pipSize: 0.01,
       decimals: 3,
-      slFloorAtrMul: 0.8,
-      slFloorAbs: 0.15,
-      slBufferAtrMul: 1.0,
-      slBufferAbs: 0.10,
-      slCapAtrTfMul: 2.5,
-      slCapAtr5Mul: 3.0,
-      maxRetestAtrMul: 1.0,
-      maxRetestAbs: 0.25,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 0.10,
+      maxEntryAtrMul: 1.5,
+      maxEntryAbs: 0.30,
     };
   }
 
@@ -198,14 +193,10 @@ function classifyPair(pair: string): PairSpec {
       cls: "oil",
       pipSize: 0.01,
       decimals: 2,
-      slFloorAtrMul: 0.8,
-      slFloorAbs: 0.15,
-      slBufferAtrMul: 1.0,
-      slBufferAbs: 0.10,
-      slCapAtrTfMul: 2.5,
-      slCapAtr5Mul: 3.0,
-      maxRetestAtrMul: 1.0,
-      maxRetestAbs: 0.25,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 0.10,
+      maxEntryAtrMul: 1.5,
+      maxEntryAbs: 0.30,
     };
   }
 
@@ -223,14 +214,10 @@ function classifyPair(pair: string): PairSpec {
       cls: "index",
       pipSize: 1,
       decimals: 2,
-      slFloorAtrMul: 0.8,
-      slFloorAbs: 30,
-      slBufferAtrMul: 1.0,
-      slBufferAbs: 20,
-      slCapAtrTfMul: 2.5,
-      slCapAtr5Mul: 3.0,
-      maxRetestAtrMul: 1.0,
-      maxRetestAbs: 40,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 20,
+      maxEntryAtrMul: 1.5,
+      maxEntryAbs: 80,
     };
   }
 
@@ -239,14 +226,10 @@ function classifyPair(pair: string): PairSpec {
       cls: "crypto",
       pipSize: 1,
       decimals: 2,
-      slFloorAtrMul: 0.8,
-      slFloorAbs: 80,
-      slBufferAtrMul: 1.0,
-      slBufferAbs: 50,
-      slCapAtrTfMul: 2.5,
-      slCapAtr5Mul: 3.0,
-      maxRetestAtrMul: 1.0,
-      maxRetestAbs: 150,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 50,
+      maxEntryAtrMul: 1.5,
+      maxEntryAbs: 200,
     };
   }
 
@@ -255,14 +238,10 @@ function classifyPair(pair: string): PairSpec {
       cls: "jpy",
       pipSize: 0.01,
       decimals: 3,
-      slFloorAtrMul: 0.35,
-      slFloorAbs: 0.02,
-      slBufferAtrMul: 1.0,
-      slBufferAbs: 0.015,
-      slCapAtrTfMul: 2.5,
-      slCapAtr5Mul: 3.0,
-      maxRetestAtrMul: 1.0,
-      maxRetestAbs: 0.25,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 0.015,
+      maxEntryAtrMul: 1.5,
+      maxEntryAbs: 0.40,
     };
   }
 
@@ -276,14 +255,10 @@ function classifyPair(pair: string): PairSpec {
       cls: "fx",
       pipSize: 0.0001,
       decimals: 5,
-      slFloorAtrMul: 0.35,
-      slFloorAbs: 0.0002,
-      slBufferAtrMul: 1.0,
-      slBufferAbs: 0.00015,
-      slCapAtrTfMul: 2.5,
-      slCapAtr5Mul: 3.0,
-      maxRetestAtrMul: 1.0,
-      maxRetestAbs: 0.0025,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 0.00015,
+      maxEntryAtrMul: 1.5,
+      maxEntryAbs: 0.0040,
     };
   }
 
@@ -291,14 +266,10 @@ function classifyPair(pair: string): PairSpec {
     cls: "unknown",
     pipSize: 0.0001,
     decimals: 5,
-    slFloorAtrMul: 0.35,
-    slFloorAbs: 0.0002,
-    slBufferAtrMul: 1.0,
-    slBufferAbs: 0.00015,
-    slCapAtrTfMul: 2.5,
-    slCapAtr5Mul: 3.0,
-    maxRetestAtrMul: 1.0,
-    maxRetestAbs: 0.0025,
+    obBufferAtrMul: 0.5,
+    obBufferAbs: 0.00015,
+    maxEntryAtrMul: 1.5,
+    maxEntryAbs: 0.0040,
   };
 }
 
@@ -355,901 +326,230 @@ function directionFromTrend(trend: string): SignalDirection | null {
   return null;
 }
 
-// ===== 5M SWEEP + MSS DETECTOR =============================================
+// ===== LUXALGO-STYLE ORDER BLOCK DETECTION =================================
 
-interface SweepMSSResult {
-  found: boolean;
-  sweptExtreme: number | null;
-  sweptLevel: number | null;
-  sweptKind: "low" | "high" | null;
-  mssLevel: number | null;
-  mssClose: number | null;
-  mssCandleIndex: number | null;
-  notes: string[];
+interface DetectedOB {
+  type: "bullish" | "bearish";
+  top: number;
+  bottom: number;
+  formedAt: number;
+  formedAtIdx: number;
+  swingHigh: number;
+  swingLow: number;
+  mitigated: boolean;
+  mitigatedAtIdx: number | null;
+  rangeAtrRatio: number;
+  displacedAtrRatio: number;
 }
 
-function detectSweepAndMSS(
-  m5: Candle[],
-  direction: SignalDirection,
-  atr5: number,
-  spec: PairSpec,
-): SweepMSSResult {
-  const empty: SweepMSSResult = {
-    found: false,
-    sweptExtreme: null,
-    sweptLevel: null,
-    sweptKind: null,
-    mssLevel: null,
-    mssClose: null,
-    mssCandleIndex: null,
-    notes: [],
-  };
-  if (!m5 || m5.length < 20 || !Number.isFinite(atr5) || atr5 <= 0) return empty;
+function detectUnmitigatedOBs(
+  m15Candles: Candle[],
+  atr15: number,
+): DetectedOB[] {
+  if (
+    !m15Candles ||
+    m15Candles.length < 20 ||
+    !Number.isFinite(atr15) ||
+    atr15 <= 0
+  ) {
+    return [];
+  }
+  const obs: DetectedOB[] = [];
+  const swings = detectSwingPoints(m15Candles, 2);
+  if (!swings.length) return [];
 
-  const windowStart = Math.max(0, m5.length - 25);
-  const slice = m5.slice(windowStart);
-  const swings = detectSwingPoints(slice, 2);
-  if (!swings.length) return empty;
+  for (const sw of swings) {
+    const swIdx = sw.index;
+    if (swIdx < 2 || swIdx >= m15Candles.length - 1) continue;
 
-  const oppositeKind = direction === "long" ? "low" : "high";
-  const oppSwings = swings
-    .filter((s) => s.kind === oppositeKind)
-    .sort((a, b) => b.index - a.index);
-  if (!oppSwings.length) return empty;
+    const swPrice = sw.price;
 
-  let sweepCandleIdx: number | null = null;
-  let sweptExtreme: number | null = null;
-  let sweptLevel: number | null = null;
+    let breakIdx = -1;
+    for (let i = swIdx + 1; i < m15Candles.length; i++) {
+      const c = m15Candles[i];
+      if (sw.kind === "high" && c.close > swPrice) {
+        breakIdx = i;
+        break;
+      }
+      if (sw.kind === "low" && c.close < swPrice) {
+        breakIdx = i;
+        break;
+      }
+    }
+    if (breakIdx < 0) continue;
 
-  for (const sw of oppSwings) {
-    const swIdx = windowStart + sw.index;
-    if (swIdx >= m5.length - 2) continue;
-    const level = sw.price;
+    let obIdx = -1;
+    for (let i = breakIdx; i >= Math.max(0, breakIdx - 3); i--) {
+      const c = m15Candles[i];
+      const isBearish = c.close < c.open;
+      const isBullish = c.close > c.open;
+      if (sw.kind === "low" && isBearish) {
+        obIdx = i;
+        break;
+      }
+      if (sw.kind === "high" && isBullish) {
+        obIdx = i;
+        break;
+      }
+    }
+    if (obIdx < 0) continue;
 
-    for (let i = swIdx + 1; i < m5.length; i++) {
-      const c = m5[i];
-      if (direction === "long") {
-        if (c.low < level && c.close > level) {
-          sweepCandleIdx = i;
-          sweptExtreme = Math.min(
-            c.low,
-            ...m5.slice(swIdx, i + 1).map((x) => x.low),
-          );
-          sweptLevel = level;
+    const obCandle = m15Candles[obIdx];
+    const obTop = obCandle.high;
+    const obBottom = obCandle.low;
+    const obRange = obTop - obBottom;
+    if (obRange <= 0) continue;
+
+    const rangeAtrRatio = obRange / atr15;
+    if (rangeAtrRatio < 0.3) continue;
+
+    const breakCandle = m15Candles[breakIdx];
+    const displacedAtrRatio =
+      Math.abs(breakCandle.close - obCandle.close) / atr15;
+
+    let mitigated = false;
+    let mitigatedAtIdx: number | null = null;
+    for (let i = obIdx + 1; i < m15Candles.length; i++) {
+      const c = m15Candles[i];
+      if (sw.kind === "low") {
+        if (c.low < obBottom) {
+          mitigated = true;
+          mitigatedAtIdx = i;
           break;
         }
       } else {
-        if (c.high > level && c.close < level) {
-          sweepCandleIdx = i;
-          sweptExtreme = Math.max(
-            c.high,
-            ...m5.slice(swIdx, i + 1).map((x) => x.high),
-          );
-          sweptLevel = level;
+        if (c.high > obTop) {
+          mitigated = true;
+          mitigatedAtIdx = i;
           break;
         }
       }
     }
-    if (sweepCandleIdx != null) break;
+
+    obs.push({
+      type: sw.kind === "low" ? "bullish" : "bearish",
+      top: obTop,
+      bottom: obBottom,
+      formedAt: obCandle.time,
+      formedAtIdx: obIdx,
+      swingHigh: obTop,
+      swingLow: obBottom,
+      mitigated,
+      mitigatedAtIdx,
+      rangeAtrRatio,
+      displacedAtrRatio,
+    });
   }
 
-  if (sweepCandleIdx == null || sweptExtreme == null || sweptLevel == null) {
-    return empty;
-  }
-
-  const mssKind = direction === "long" ? "high" : "low";
-  const mssSwings = swings
-    .filter((s) => s.kind === mssKind)
-    .map((s) => ({ ...s, absIdx: windowStart + s.index }))
-    .filter((s) => s.absIdx <= sweepCandleIdx!)
-    .sort((a, b) => b.absIdx - a.absIdx);
-  if (!mssSwings.length) return empty;
-
-  const mssLevel = mssSwings[0].price;
-
-  let mssCandleIdx: number | null = null;
-  for (let i = sweepCandleIdx + 1; i < m5.length; i++) {
-    const c = m5[i];
-    if (direction === "long" && c.close > mssLevel) {
-      mssCandleIdx = i;
-      break;
-    }
-    if (direction === "short" && c.close < mssLevel) {
-      mssCandleIdx = i;
-      break;
-    }
-  }
-
-  if (mssCandleIdx == null) {
-    const last = m5[m5.length - 1];
-    const sweepC = m5[sweepCandleIdx];
-    const rejection =
-      direction === "long"
-        ? last.close > sweepC.close && last.close > sweptLevel
-        : last.close < sweepC.close && last.close < sweptLevel;
-    if (!rejection) return empty;
-    mssCandleIdx = m5.length - 1;
-  }
-
-  const mssClose = m5[mssCandleIdx].close;
-
-  return {
-    found: true,
-    sweptExtreme,
-    sweptLevel,
-    sweptKind: direction === "long" ? "low" : "high",
-    mssLevel,
-    mssClose,
-    mssCandleIndex: mssCandleIdx,
-    notes: [
-      `5m SMC: swept ${direction === "long" ? "low" : "high"} @ ${roundToPair(spec, sweptLevel)} → extreme ${roundToPair(spec, sweptExtreme)} → MSS close @ ${roundToPair(spec, mssClose)}`,
-    ],
-  };
+  const seen = new Set<string>();
+  return obs.filter((o) => {
+    const key = `${o.type}-${o.top.toFixed(4)}-${o.bottom.toFixed(4)}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
-// ===== ADVANCED PRICE-ACTION RETEST SCORING ===============================
+// ===== OB SELECTION ========================================================
 
-interface RetestCandidate {
-  price: number;
-  label: string;
-  source:
-    | "zone"
-    | "fvg"
-    | "ob"
-    | "sweep"
-    | "zone-mid"
-    | "swing"
-    | "synthetic";
+interface SelectedOB {
+  ob: DetectedOB;
+  entry: number;
+  stopLoss: number;
+  buffer: number;
   distance: number;
-  fallback: boolean;
-  // PA quality
-  paScore: number; // 0-100
-  freshness: number; // 0-1, 1 = fresh
-  impulseStrength: number; // 0-1
-  sweepProximity: number; // 0-1
-  confluence: number; // count 0-5
-  discountPremium: "discount" | "premium" | "equilibrium";
-  reasons: string[];
-}
-
-function scoreRetestCandidate(
-  c: {
-    price: number;
-    label: string;
-    source: RetestCandidate["source"];
-    distance: number;
-    fallback: boolean;
-  },
-  ctx: {
-    direction: SignalDirection;
-    currentPrice: number;
-    atr15: number;
-    spec: PairSpec;
-    m15Candles: Candle[];
-    m15Zones: SupplyDemandZone[];
-    fvgs: any[];
-    orderBlocks: any[];
-    sweepMSS: SweepMSSResult | null;
-    fibLow: number;
-    fibHigh: number;
-    fibEquilibrium: number;
-  },
-): RetestCandidate {
-  const {
-    direction,
-    currentPrice,
-    atr15,
-    spec,
-    m15Candles,
-    m15Zones,
-    fvgs,
-    orderBlocks,
-    sweepMSS,
-    fibLow,
-    fibHigh,
-    fibEquilibrium,
-  } = ctx;
-  const isLong = direction === "long";
-
-  const reasons: string[] = [];
-
-  // 1) Impulse departure strength: check the candle that created/left the level
-  let impulseStrength = 0.4;
-  if (m15Candles && m15Candles.length >= 5) {
-    const last = m15Candles[m15Candles.length - 1];
-    const range = last.high - last.low || 1e-9;
-    const body = Math.abs(last.close - last.open);
-    const bodyRatio = body / range;
-    const upperWick = last.high - Math.max(last.open, last.close);
-    const lowerWick = Math.min(last.open, last.close) - last.low;
-    const bigWick = isLong ? lowerWick : upperWick;
-    const wickRatio = bigWick / range;
-    const isImpulsive = isLong ? last.close > last.open : last.close < last.open;
-    impulseStrength = isImpulsive
-      ? Math.min(1, bodyRatio * 1.2 + wickRatio * 0.3)
-      : Math.max(0.2, 0.6 - wickRatio);
-    if (impulseStrength >= 0.6) {
-      reasons.push(`impulse body ${(bodyRatio * 100).toFixed(0)}%`);
-    }
-  }
-
-  // 2) Freshness — count how many times price has recently tapped this level
-  let touches = 0;
-  if (m15Candles && m15Candles.length >= 10) {
-    const slice = m15Candles.slice(-20);
-    for (const c2 of slice) {
-      const near = Math.abs(
-        (isLong ? Math.min(c2.low, c2.close) : Math.max(c2.high, c2.close)) -
-          c.price,
-      ) <= atr15 * 0.15;
-      if (near) touches++;
-    }
-  }
-  const freshness = touches === 0 ? 1 : touches === 1 ? 0.7 : touches === 2 ? 0.45 : 0.25;
-  if (touches === 0) reasons.push("fresh (never touched)");
-  else if (touches >= 3) reasons.push(`${touches} prior taps (weak)`);
-
-  // 3) Sweep proximity — is the retest level near a recent swept level?
-  let sweepProximity = 0;
-  if (sweepMSS?.found && sweepMSS.sweptLevel != null) {
-    const d = Math.abs(c.price - sweepMSS.sweptLevel);
-    sweepProximity = Math.max(0, 1 - d / (atr15 * 0.8));
-    if (sweepProximity >= 0.6) reasons.push("near swept liquidity");
-  }
-
-  // 4) Confluence — how many other levels are within 0.3×ATR15?
-  const band = atr15 * 0.3;
-  let confluence = 0;
-  const hasZone = m15Zones.some(
-    (z) =>
-      c.price >= Math.min(z.top, z.bottom) - band &&
-      c.price <= Math.max(z.top, z.bottom) + band,
-  );
-  if (hasZone) confluence++;
-  const hasFvg = fvgs.some((f) => {
-    const top = Math.max(f?.top ?? f?.high ?? 0, f?.bottom ?? f?.low ?? 0);
-    const bottom = Math.min(f?.top ?? f?.high ?? 0, f?.bottom ?? f?.low ?? 0);
-    return c.price >= bottom - band && c.price <= top + band;
-  });
-  if (hasFvg) confluence++;
-  const hasOb = orderBlocks.some((o) => {
-    const top = Math.max(o?.top ?? o?.high ?? 0, o?.bottom ?? o?.low ?? 0);
-    const bottom = Math.min(o?.top ?? o?.high ?? 0, o?.bottom ?? o?.low ?? 0);
-    return c.price >= bottom - band && c.price <= top + band;
-  });
-  if (hasOb) confluence++;
-  if (sweepProximity >= 0.4) confluence++;
-  if (sweepMSS?.found && sweepMSS.sweptExtreme != null) {
-    if (Math.abs(c.price - sweepMSS.sweptExtreme) <= band) confluence++;
-  }
-  if (confluence >= 2) reasons.push(`confluence ×${confluence}`);
-
-  // 5) Discount/Premium — retest in discount for BUY, premium for SELL
-  let discountPremium: RetestCandidate["discountPremium"] = "equilibrium";
-  if (fibHigh > fibLow) {
-    const pos = (c.price - fibLow) / (fibHigh - fibLow);
-    if (pos <= 0.4) discountPremium = "discount";
-    else if (pos >= 0.6) discountPremium = "premium";
-  }
-  const dpBonus =
-    (isLong && discountPremium === "discount") ||
-    (!isLong && discountPremium === "premium")
-      ? 15
-      : 0;
-  if (dpBonus > 0) reasons.push(`${discountPremium} zone`);
-
-  // 6) Distance band — not too tight, not too far
-  const distScore =
-    c.distance <= atr15 * 0.1
-      ? 5
-      : c.distance <= atr15 * 0.5
-        ? 15
-        : c.distance <= atr15 * 1.0
-          ? 10
-          : 3;
-
-  // 7) Source bonus
-  const sourceBonus =
-    c.source === "zone"
-      ? 20
-      : c.source === "fvg"
-        ? 18
-        : c.source === "ob"
-          ? 18
-          : c.source === "sweep"
-            ? 16
-            : c.source === "zone-mid"
-              ? 10
-              : c.source === "swing"
-                ? 8
-                : 4;
-
-  // 8) Fallback penalty
-  const fallbackPenalty = c.fallback ? -20 : 0;
-
-  // Composite PA score (0-100)
-  const paScore = Math.max(
-    0,
-    Math.min(
-      100,
-      sourceBonus +
-        impulseStrength * 20 +
-        freshness * 15 +
-        sweepProximity * 15 +
-        confluence * 5 +
-        dpBonus +
-        distScore +
-        fallbackPenalty,
-    ),
-  );
-
-  return {
-    ...c,
-    paScore,
-    freshness,
-    impulseStrength,
-    sweepProximity,
-    confluence,
-    discountPremium,
-    reasons,
-  };
-}
-
-interface RetestResult {
-  level: RetestCandidate;
   notes: string[];
-  considered: string[];
-  ranked: RetestCandidate[];
 }
 
-function findBestRetest(args: {
+function chooseBestOB(args: {
   direction: SignalDirection;
   currentPrice: number;
-  atr5: number;
-  atr15: number;
+  obs: DetectedOB[];
+  atrTf: number;
   spec: PairSpec;
-  m15Candles: Candle[];
-  m15Zones: SupplyDemandZone[];
-  fvgs: any[];
-  orderBlocks: any[];
-  sweepMSS: SweepMSSResult | null;
-  m5Candles: Candle[];
-  fibLow: number;
-  fibHigh: number;
-  fibEquilibrium: number;
-}): RetestResult {
-  const {
-    direction,
-    currentPrice,
-    atr5,
-    atr15,
-    spec,
-    m15Candles,
-    m15Zones,
-    fvgs,
-    orderBlocks,
-    sweepMSS,
-    m5Candles,
-    fibLow,
-    fibHigh,
-    fibEquilibrium,
-  } = args;
+  maxDist: number;
+}): SelectedOB | null {
+  const { direction, currentPrice, obs, atrTf, spec, maxDist } = args;
+  const wantType = direction === "long" ? "bullish" : "bearish";
 
-  const isLong = direction === "long";
-  const wantZoneType = isLong ? "demand" : "supply";
-  const maxDist = Math.max(atr15 * spec.maxRetestAtrMul, spec.maxRetestAbs);
+  const candidates = obs.filter((o) => o.type === wantType && !o.mitigated);
+  if (!candidates.length) return null;
 
-  const isPullbackSide = (p: number) =>
-    isLong ? p < currentPrice : p > currentPrice;
+  const buffer = Math.max(atrTf * spec.obBufferAtrMul, spec.obBufferAbs);
 
-  const raw: Array<Omit<RetestCandidate, "paScore" | "freshness" | "impulseStrength" | "sweepProximity" | "confluence" | "discountPremium" | "reasons">> = [];
+  const usable = candidates
+    .map((ob) => {
+      const entry =
+        wantType === "bullish" ? ob.top + buffer : ob.bottom - buffer;
+      const stopLoss =
+        wantType === "bullish" ? ob.bottom - buffer : ob.top + buffer;
+      const distance = Math.abs(currentPrice - entry);
+      const isCorrectSide =
+        wantType === "bullish" ? entry < currentPrice : entry > currentPrice;
+      return { ob, entry, stopLoss, distance, isCorrectSide };
+    })
+    .filter((c) => c.isCorrectSide && c.distance <= maxDist)
+    .sort((a, b) => a.distance - b.distance);
 
-  // 1) 15m zone edge
-  for (const z of m15Zones) {
-    if (z.type !== wantZoneType) continue;
-    const edge = isLong ? z.bottom : z.top;
-    if (!isPullbackSide(edge)) continue;
-    const d = Math.abs(currentPrice - edge);
-    if (d > maxDist) continue;
-    raw.push({
-      price: edge,
-      label: `15m ${wantZoneType} zone edge`,
-      source: "zone",
-      distance: d,
-      fallback: false,
-    });
-  }
+  if (!usable.length) return null;
 
-  // 2) 15m FVG
-  for (const f of fvgs) {
-    const top = Math.max(f?.top ?? f?.high ?? 0, f?.bottom ?? f?.low ?? 0);
-    const bottom = Math.min(f?.top ?? f?.high ?? 0, f?.bottom ?? f?.low ?? 0);
-    if (!Number.isFinite(top) || !Number.isFinite(bottom) || top <= bottom)
-      continue;
-    const dir = String(f?.direction ?? f?.type ?? "bullish").toLowerCase();
-    const isBullFvg = dir.includes("bull") || dir === "long";
-    if (isLong && !isBullFvg) continue;
-    if (!isLong && isBullFvg) continue;
-    const level = isLong ? top : bottom;
-    if (!isPullbackSide(level)) continue;
-    const d = Math.abs(currentPrice - level);
-    if (d > maxDist) continue;
-    raw.push({
-      price: level,
-      label: `15m ${isBullFvg ? "bullish" : "bearish"} FVG ${isLong ? "top" : "bottom"}`,
-      source: "fvg",
-      distance: d,
-      fallback: false,
-    });
-  }
-
-  // 3) 15m OB
-  for (const o of orderBlocks) {
-    const top = Math.max(o?.top ?? o?.high ?? 0, o?.bottom ?? o?.low ?? 0);
-    const bottom = Math.min(o?.top ?? o?.high ?? 0, o?.bottom ?? o?.low ?? 0);
-    if (!Number.isFinite(top) || !Number.isFinite(bottom) || top <= bottom)
-      continue;
-    const dir = String(o?.direction ?? o?.type ?? "bullish").toLowerCase();
-    const isBullOb = dir.includes("bull") || dir === "long";
-    if (isLong && !isBullOb) continue;
-    if (!isLong && isBullOb) continue;
-    const level = isLong ? top : bottom;
-    if (!isPullbackSide(level)) continue;
-    const d = Math.abs(currentPrice - level);
-    if (d > maxDist) continue;
-    raw.push({
-      price: level,
-      label: `15m ${isBullOb ? "bullish" : "bearish"} OB ${isLong ? "top" : "bottom"}`,
-      source: "ob",
-      distance: d,
-      fallback: false,
-    });
-  }
-
-  // 4) Swept 5m liquidity level
-  if (sweepMSS?.found && sweepMSS.sweptLevel != null) {
-    const level = sweepMSS.sweptLevel;
-    if (isPullbackSide(level)) {
-      const d = Math.abs(currentPrice - level);
-      if (d <= maxDist) {
-        raw.push({
-          price: level,
-          label: `swept 5m ${isLong ? "low" : "high"}`,
-          source: "sweep",
-          distance: d,
-          fallback: false,
-        });
-      }
+  usable.sort((a, b) => {
+    if (Math.abs(a.distance - b.distance) > atrTf * 0.1) {
+      return a.distance - b.distance;
     }
-  }
+    return b.ob.displacedAtrRatio - a.ob.displacedAtrRatio;
+  });
 
-  // 5) 15m zone midpoint if within 0.5×ATR15
-  for (const z of m15Zones) {
-    if (z.type !== wantZoneType) continue;
-    const mid = (z.top + z.bottom) / 2;
-    if (!isPullbackSide(mid)) continue;
-    const d = Math.abs(currentPrice - mid);
-    if (d > atr15 * 0.5) continue;
-    raw.push({
-      price: mid,
-      label: `15m ${wantZoneType} zone mid`,
-      source: "zone-mid",
-      distance: d,
-      fallback: false,
-    });
-  }
-
-  // Score every candidate
-  const scored: RetestCandidate[] = raw.map((c) =>
-    scoreRetestCandidate(c, {
-      direction,
-      currentPrice,
-      atr15,
-      spec,
-      m15Candles,
-      m15Zones,
-      fvgs,
-      orderBlocks,
-      sweepMSS,
-      fibLow,
-      fibHigh,
-      fibEquilibrium,
-    }),
-  );
-
-  // Pick highest PA score
-  if (scored.length > 0) {
-    scored.sort((a, b) => b.paScore - a.paScore);
-    const best = scored[0];
-    const notes = [
-      `PA retest chosen: ${best.label} @ ${roundToPair(spec, best.price)} · PA score ${best.paScore}/100`,
-      `PA factors: impulse=${(best.impulseStrength * 100).toFixed(0)}% · fresh=${(best.freshness * 100).toFixed(0)}% · sweep=${(best.sweepProximity * 100).toFixed(0)}% · confluence=${best.confluence} · ${best.discountPremium}`,
-      ...(best.reasons.length ? [`Why: ${best.reasons.join(", ")}`] : []),
-    ];
-    const considered = scored
-      .slice(0, 5)
-      .map(
-        (c) =>
-          `${c.label} @ ${roundToPair(spec, c.price)} → PA ${c.paScore} (src ${c.source}${c.fallback ? ", fallback" : ""})`,
-      );
-    return { level: best, notes, considered, ranked: scored };
-  }
-
-  // 6) Fallback: recent 5m swing low/high
-  const m5Swings = detectSwingPoints(m5Candles.slice(-40), 2);
-  const wantKind = isLong ? "low" : "high";
-  const swingCandidates = m5Swings
-    .filter((s) => s.kind === wantKind)
-    .map((s) => s.price)
-    .filter((p) => isPullbackSide(p))
-    .sort((a, b) => Math.abs(currentPrice - a) - Math.abs(currentPrice - b));
-
-  if (swingCandidates.length > 0) {
-    const level = swingCandidates[0];
-    const d = Math.abs(currentPrice - level);
-    const fallback = scoreRetestCandidate(
-      {
-        price: level,
-        label: `recent 5m swing ${isLong ? "low" : "high"}`,
-        source: "swing",
-        distance: d,
-        fallback: true,
-      },
-      {
-        direction,
-        currentPrice,
-        atr15,
-        spec,
-        m15Candles,
-        m15Zones,
-        fvgs,
-        orderBlocks,
-        sweepMSS,
-        fibLow,
-        fibHigh,
-        fibEquilibrium,
-      },
-    );
-    return {
-      level: fallback,
-      notes: [
-        `PA retest (fallback): ${fallback.label} @ ${roundToPair(spec, level)} · PA ${fallback.paScore}/100 (no formal POI close enough)`,
-      ],
-      considered: [],
-      ranked: [fallback],
-    };
-  }
-
-  // 7) Last resort: 0.5×ATR5 pullback from current price
-  const pullbackStep = Math.max(atr5 * 0.5, spec.maxRetestAbs * 0.25);
-  const synth =
-    direction === "long"
-      ? currentPrice - pullbackStep
-      : currentPrice + pullbackStep;
-  const d = Math.abs(currentPrice - synth);
-  const synthLevel = scoreRetestCandidate(
-    {
-      price: synth,
-      label: `0.5×ATR5 pullback (synthetic)`,
-      source: "synthetic",
-      distance: d,
-      fallback: true,
-    },
-    {
-      direction,
-      currentPrice,
-      atr15,
-      spec,
-      m15Candles,
-      m15Zones,
-      fvgs,
-      orderBlocks,
-      sweepMSS,
-      fibLow,
-      fibHigh,
-      fibEquilibrium,
-    },
-  );
-  return {
-    level: synthLevel,
-    notes: [
-      `PA retest (synthetic): 0.5×ATR5 pullback @ ${roundToPair(spec, synth)} · PA ${synthLevel.paScore}/100`,
-    ],
-    considered: [],
-    ranked: [synthLevel],
-  };
-}
-
-// ===== ADAPTIVE 5-CANDLE LOOKBACK SL =======================================
-
-interface FiveCandleSl {
-  tf: "M15" | "M30" | "H1";
-  anchor: number | null;
-  rawAnchor: number | null;
-  atr: number;
-  buffer: number;
-  candidate: number | null;
-  distance: number;
-  passesChopTest: boolean;
-  available: boolean;
-  impulseExcluded: boolean;
-  impulseRatio: number;
-}
-
-function computeFiveCandleSl(
-  tf: "M15" | "M30" | "H1",
-  tfCandles: Candle[],
-  direction: SignalDirection,
-  entry: number,
-  spec: PairSpec,
-): FiveCandleSl {
-  const empty: FiveCandleSl = {
-    tf,
-    anchor: null,
-    rawAnchor: null,
-    atr: 0,
-    buffer: 0,
-    candidate: null,
-    distance: 0,
-    passesChopTest: false,
-    available: false,
-    impulseExcluded: false,
-    impulseRatio: 0,
-  };
-  if (!tfCandles || tfCandles.length < 5) return empty;
-
-  const window = tfCandles.slice(-5);
-
-  const rawAnchor =
-    direction === "long"
-      ? Math.min(...window.map((c) => c.low))
-      : Math.max(...window.map((c) => c.high));
-
-  const ranges = window.map((c) => c.high - c.low);
-  const totalRange = ranges.reduce((s, r) => s + r, 0);
-  const maxIdx = ranges.reduce(
-    (best, r, i) => (r > ranges[best] ? i : best),
-    0,
-  );
-  const maxRange = ranges[maxIdx] ?? 0;
-  const impulseRatio = totalRange > 0 ? maxRange / totalRange : 0;
-
-  let anchor = rawAnchor;
-  let impulseExcluded = false;
-  if (impulseRatio > 0.40) {
-    const remaining = window.filter((_, i) => i !== maxIdx);
-    if (remaining.length >= 4) {
-      anchor =
-        direction === "long"
-          ? Math.min(...remaining.map((c) => c.low))
-          : Math.max(...remaining.map((c) => c.high));
-      impulseExcluded = true;
-    }
-  }
-
-  const atr = calcATR(tfCandles, 14);
-  const buffer = Math.max(atr * spec.slBufferAtrMul, spec.slBufferAbs);
-  const candidate =
-    direction === "long" ? anchor - buffer : anchor + buffer;
-  const distance = Math.abs(entry - candidate);
-  const passesChopTest = atr > 0 && distance >= atr * 1.5;
+  const chosen = usable[0];
+  const notes = [
+    `OB: unmitigated ${wantType} ${chosen.ob.type === "bullish" ? "demand" : "supply"} ${roundToPair(spec, chosen.ob.bottom)} – ${roundToPair(spec, chosen.ob.top)} · range ${roundToPair(spec, chosen.ob.top - chosen.ob.bottom)} (${(chosen.ob.rangeAtrRatio * 100).toFixed(0)}% ATR) · displaced ${(chosen.ob.displacedAtrRatio * 100).toFixed(0)}% ATR`,
+    `Entry = OB ${wantType === "bullish" ? "top" : "bottom"} ${wantType === "bullish" ? "+" : "−"} buffer (${roundToPair(spec, buffer)})`,
+    `SL = OB ${wantType === "bullish" ? "bottom − buffer" : "top + buffer"} · SL distance = ${roundToPair(spec, Math.abs(chosen.stopLoss - chosen.entry))}`,
+  ];
 
   return {
-    tf,
-    anchor,
-    rawAnchor,
-    atr,
+    ob: chosen.ob,
+    entry: chosen.entry,
+    stopLoss: chosen.stopLoss,
     buffer,
-    candidate,
-    distance,
-    passesChopTest,
-    available: true,
-    impulseExcluded,
-    impulseRatio,
+    distance: chosen.distance,
+    notes,
   };
 }
 
-interface AdaptiveSlResult {
-  candidate: number | null;
-  chosenTf: "M15" | "M30" | "H1" | null;
-  chosenAtr: number;
-  chosenAnchor: number | null;
-  buffer: number;
-  allChoppy: boolean;
-  fallthroughLog: string[];
-  m15: FiveCandleSl;
-  m30: FiveCandleSl;
-  h1: FiveCandleSl;
-}
+// ===== FIXED R-MULTIPLE TARGETS ============================================
 
-function chooseAdaptiveSl(
-  m15: Candle[],
-  m30: Candle[],
-  h1: Candle[],
-  direction: SignalDirection,
-  entry: number,
-  spec: PairSpec,
-): AdaptiveSlResult {
-  const l15 = computeFiveCandleSl("M15", m15, direction, entry, spec);
-  const l30 = computeFiveCandleSl("M30", m30, direction, entry, spec);
-  const l1h = computeFiveCandleSl("H1", h1, direction, entry, spec);
-
-  const log: string[] = [];
-  let chosen: FiveCandleSl | null = null;
-  let allChoppy = false;
-
-  const swingLabel = direction === "long" ? "low" : "high";
-  const fmt = (lb: FiveCandleSl, label: string) => {
-    const imp = lb.impulseExcluded
-      ? ` · impulse-excluded (${(lb.impulseRatio * 100).toFixed(0)}% > 40%)`
-      : "";
-    return `${label} 5c-${swingLabel}=${roundToPair(spec, lb.anchor!)} (raw ${roundToPair(spec, lb.rawAnchor!)}) · dist ${roundToPair(spec, lb.distance)}${imp}`;
-  };
-
-  const tryPick = (lb: FiveCandleSl, name: string): boolean => {
-    if (!lb.available) return false;
-    if (lb.passesChopTest) {
-      chosen = lb;
-      log.push(
-        `${fmt(lb, `${name} clean`)} ≥ 1.5×ATR_${name} ${roundToPair(spec, lb.atr * 1.5)} → using ${name}`,
-      );
-      return true;
-    }
-    log.push(
-      `${fmt(lb, `${name} choppy`)} < 1.5×ATR_${name} ${roundToPair(spec, lb.atr * 1.5)} → escalate`,
-    );
-    return false;
-  };
-
-  if (!tryPick(l15, "M15")) {
-    if (!tryPick(l30, "M30")) {
-      if (!tryPick(l1h, "H1")) {
-        const avail = [l15, l30, l1h].filter((x) => x.available);
-        if (avail.length) {
-          chosen = avail.reduce((a, b) => (a.distance >= b.distance ? a : b));
-          allChoppy = true;
-          log.push(`All TF choppy → using widest (${fmt(chosen, chosen.tf)})`);
-        }
-      }
-    }
-  }
-
-  if (!chosen) {
-    return {
-      candidate: null,
-      chosenTf: null,
-      chosenAtr: 0,
-      chosenAnchor: null,
-      buffer: 0,
-      allChoppy: false,
-      fallthroughLog: log,
-      m15: l15,
-      m30: l30,
-      h1: l1h,
-    };
-  }
-
-  return {
-    candidate: chosen.candidate,
-    chosenTf: chosen.tf,
-    chosenAtr: chosen.atr,
-    chosenAnchor: chosen.anchor,
-    buffer: chosen.buffer,
-    allChoppy,
-    fallthroughLog: log,
-    m15: l15,
-    m30: l30,
-    h1: l1h,
-  };
-}
-
-// ===== FIBONACCI TREND TARGETS ==============================================
-
-function buildTrendFibonacci(
-  candles: Candle[],
+function buildRMultipleFibonacci(
   direction: SignalDirection,
   entry: number,
   stopLoss: number,
-  minTpDistance: number,
 ): FibonacciData {
-  const swings = detectSwingPoints(candles.slice(-60), 2);
+  const risk = Math.abs(entry - stopLoss) || 1;
   const dirSign = direction === "long" ? 1 : -1;
 
-  let swingStart = 0;
-  let swingEnd = 0;
+  const tp1 = entry + dirSign * risk * 1.5;
+  const tp2 = entry + dirSign * risk * 2.0;
+  const tp3 = entry + dirSign * risk * 3.5;
+  const tp4 = entry + dirSign * risk * 3.5; // mirror TP3 for UI compatibility
 
-  if (direction === "long") {
-    const lowSwings = swings
-      .filter((s) => s.kind === "low")
-      .sort((a, b) => b.index - a.index);
-    const highSwings = swings
-      .filter((s) => s.kind === "high")
-      .sort((a, b) => b.index - a.index);
-    const startSwing =
-      lowSwings.find((s) => highSwings.some((h) => h.index > s.index)) ??
-      lowSwings[0];
-    const endSwing =
-      highSwings.find((h) => startSwing && h.index > startSwing.index) ??
-      highSwings[0];
-    swingStart =
-      startSwing?.price ?? Math.min(...candles.slice(-40).map((c) => c.low));
-    swingEnd =
-      endSwing?.price ?? Math.max(...candles.slice(-40).map((c) => c.high));
-  } else {
-    const highSwings = swings
-      .filter((s) => s.kind === "high")
-      .sort((a, b) => b.index - a.index);
-    const lowSwings = swings
-      .filter((s) => s.kind === "low")
-      .sort((a, b) => b.index - a.index);
-    const startSwing =
-      highSwings.find((s) => lowSwings.some((l) => l.index > s.index)) ??
-      highSwings[0];
-    const endSwing =
-      lowSwings.find((l) => startSwing && l.index > startSwing.index) ??
-      lowSwings[0];
-    swingStart =
-      startSwing?.price ?? Math.max(...candles.slice(-40).map((c) => c.high));
-    swingEnd =
-      endSwing?.price ?? Math.min(...candles.slice(-40).map((c) => c.low));
-  }
-
-  if (direction === "long" && swingEnd <= swingStart) {
-    swingEnd =
-      swingStart + Math.max(Math.abs(entry - stopLoss) * 2, minTpDistance * 2);
-  }
-  if (direction === "short" && swingEnd >= swingStart) {
-    swingEnd =
-      swingStart - Math.max(Math.abs(entry - stopLoss) * 2, minTpDistance * 2);
-  }
-
-  const range =
-    Math.abs(swingEnd - swingStart) || Math.abs(entry - stopLoss) * 2;
-
-  const ret_0_5 = swingEnd - dirSign * range * 0.5;
-  const ret_0_618 = swingEnd - dirSign * range * 0.618;
-
-  const extRaw = (ratio: number) => swingStart + dirSign * range * ratio;
-
-  const ensureBeyond = (raw: number, minRatio: number) => {
-    const fallback =
-      entry + dirSign * Math.max(range * minRatio, minTpDistance);
-    if (direction === "long") return raw > entry + minTpDistance ? raw : fallback;
-    return raw < entry - minTpDistance ? raw : fallback;
-  };
-
-  const ext_1_272 = ensureBeyond(extRaw(1.272), 1.272);
-  const ext_1_618 = ensureBeyond(extRaw(1.618), 1.618);
-  const ext_2_0 = ensureBeyond(extRaw(2.0), 2.0);
-  const ext_2_618 = ensureBeyond(extRaw(2.618), 2.618);
-  const ext_4_236 = ensureBeyond(extRaw(4.236), 4.236);
-
-  const ordered = (vals: number[]) => {
-    const sorted =
-      direction === "long"
-        ? [...vals].sort((a, b) => a - b)
-        : [...vals].sort((a, b) => b - a);
-    return sorted;
-  };
-  const [tp1, tp2, tp3, tp4] = ordered([
-    ext_1_272,
-    ext_1_618,
-    ext_2_618,
-    ext_4_236,
-  ]);
+  // Fill the fib fields with the R-multiples as well so the chart/UI stays happy
+  const swingStart =
+    direction === "long" ? entry - risk * 2 : entry + risk * 2;
+  const swingEnd = direction === "long" ? entry : entry;
+  const range = Math.abs(swingEnd - swingStart) || risk * 2;
 
   return {
     swingStart,
     swingEnd,
     range,
     direction,
-    ret_0_5,
-    ret_0_618,
-    ext_1_272,
-    ext_1_618,
-    ext_2_0,
-    ext_2_618,
-    ext_4_236,
+    ret_0_5: entry - dirSign * risk * 0.5,
+    ret_0_618: entry - dirSign * risk * 0.618,
+    ext_1_272: tp1,
+    ext_1_618: tp2,
+    ext_2_0: tp3,
+    ext_2_618: tp3,
+    ext_4_236: tp4,
     tp1,
     tp2,
     tp3,
@@ -1289,10 +589,10 @@ export function buildInstitutionalSignal(
   const h4 =
     input.h4Candles && input.h4Candles.length >= 20 ? input.h4Candles : [];
 
-  if (!m5.length && !m15.length && !m30.length) {
+  if (!m15.length && !m5.length) {
     return {
       setup: null,
-      reason: "Not enough candles (need 5m, 15m, or 30m).",
+      reason: "Not enough candles (need 15m or 5m).",
       notes: [],
     };
   }
@@ -1300,7 +600,6 @@ export function buildInstitutionalSignal(
     return { setup: null, reason: "Current price is not valid.", notes: [] };
   }
 
-  // -------- 4H BIAS --------
   let h4Trend = "neutral";
   if (h4.length) {
     h4Trend = String(
@@ -1314,16 +613,17 @@ export function buildInstitutionalSignal(
     ? directionFromUsdStrength(pair, usdStrength.bias)
     : null;
 
-  let direction: SignalDirection;
-  let directionSource: "H4" | "usd-strength" | "M15" | "M5-momentum";
-
-  const h4Dir = directionFromTrend(h4Trend);
   const m15Trend = m15.length
     ? String(
         (mtf?.m15Structure ?? detectMarketStructure(m15)).trend ?? "neutral",
       )
     : "neutral";
+
+  const h4Dir = directionFromTrend(h4Trend);
   const m15Dir = directionFromTrend(m15Trend);
+
+  let direction: SignalDirection;
+  let directionSource: "H4" | "usd-strength" | "M15" | "M5-momentum";
 
   if (h4Dir) {
     direction = h4Dir;
@@ -1341,175 +641,141 @@ export function buildInstitutionalSignal(
     directionSource = "M5-momentum";
   }
 
-  // -------- ATRs --------
   const atr5 = m5.length ? calcATR(m5, 14) : 0;
   const atr15 = m15.length ? calcATR(m15, 14) : 0;
   const refAtr5 = atr5 || atr15 || calcATR(input.candles, 14);
   const refAtr15 = atr15 || atr5 || calcATR(input.candles, 14);
 
-  // -------- TRIGGER --------
-  const sweepMSS = m5.length
-    ? detectSweepAndMSS(m5, direction, refAtr5, spec)
-    : null;
+  const detectedOBs = detectUnmitigatedOBs(m15, refAtr15);
+  const unmitigated = detectedOBs.filter((o) => !o.mitigated);
 
   const warnings: string[] = [];
+  const maxDist = Math.max(refAtr15 * spec.maxEntryAtrMul, spec.maxEntryAbs);
 
-  // -------- Fibonacci context (for discount/premium check) --------
-  const fibCandles =
-    m15.length >= 30 ? m15 : m5.length >= 30 ? m5 : input.candles;
-  const fibPre = buildTrendFibonacci(
-    fibCandles,
+  let selected = chooseBestOB({
     direction,
     currentPrice,
-    currentPrice + (direction === "long" ? -refAtr5 : refAtr5),
-    refAtr5 * 0.4,
-  );
-  const fibLow = Math.min(fibPre.swingStart, fibPre.swingEnd);
-  const fibHigh = Math.max(fibPre.swingStart, fibPre.swingEnd);
-  const fibEquilibrium = (fibLow + fibHigh) / 2;
-
-  // -------- RETEST LEVEL via advanced PA scoring --------
-  const m15Zones = mtf?.m15Zones ?? input.m15Overlays?.sdZones ?? [];
-  const fvgs: any[] =
-    input.m15Overlays?.fvgs ?? (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
-  const orderBlocks: any[] =
-    input.m15Overlays?.orderBlocks ??
-    (input.overlays as any)?.orderBlocks ??
-    mtf?.orderBlocks ??
-    [];
-
-  const retest = findBestRetest({
-    direction,
-    currentPrice,
-    atr5: refAtr5,
-    atr15: refAtr15,
+    obs: unmitigated,
+    atrTf: refAtr15,
     spec,
-    m15Candles: m15.length ? m15 : input.candles,
-    m15Zones,
-    fvgs,
-    orderBlocks,
-    sweepMSS,
-    m5Candles: m5.length ? m5 : input.candles,
-    fibLow,
-    fibHigh,
-    fibEquilibrium,
+    maxDist,
   });
 
-  const entryE = retest.level.price;
-  const entryLevel: "retest" = "retest";
-  const zoneSource = retest.level.source;
-
-  // -------- ADAPTIVE SL: M15 → M30 → H1 exact 5-candle lookback --------
-  const adaptive = chooseAdaptiveSl(m15, m30, h1, direction, entryE, spec);
-  warnings.push(`ℹ️ SL adaptive: ${adaptive.fallthroughLog.join(" · ")}`);
-
-  const chosenTf = adaptive.chosenTf;
-  const chosenAtr = adaptive.chosenAtr;
-  const chosenAnchor = adaptive.chosenAnchor;
-  const buffer = adaptive.buffer;
-  const adaptiveCandidate = adaptive.candidate;
-
-  let sweepCandidate: number | null = null;
-  if (sweepMSS && sweepMSS.found && sweepMSS.sweptExtreme != null) {
-    sweepCandidate =
-      direction === "long"
-        ? sweepMSS.sweptExtreme - buffer
-        : sweepMSS.sweptExtreme + buffer;
-  }
-
-  let stopLossE: number;
-  let slBasis:
-    | "m15-5c-swing"
-    | "m30-5c-swing"
-    | "h1-5c-swing"
-    | "adaptive+sweep5m"
-    | "sweep5m"
-    | "floor"
-    | "cap";
-
-  const candidates: { price: number; basis: "adaptive" | "sweep5m" }[] = [];
-  if (adaptiveCandidate != null) {
-    candidates.push({ price: adaptiveCandidate, basis: "adaptive" });
-  }
-  if (sweepCandidate != null) {
-    candidates.push({ price: sweepCandidate, basis: "sweep5m" });
-  }
-
-  if (candidates.length === 0) {
-    const floor0 = Math.max(refAtr5 * spec.slFloorAtrMul, spec.slFloorAbs);
-    stopLossE = direction === "long" ? entryE - floor0 : entryE + floor0;
-    slBasis = "floor";
-    warnings.push("⚠️ No adaptive SL available — using ATR5 floor");
-  } else if (candidates.length === 1) {
-    stopLossE = candidates[0].price;
-    if (candidates[0].basis === "adaptive") {
-      slBasis =
-        chosenTf === "M15"
-          ? "m15-5c-swing"
-          : chosenTf === "M30"
-            ? "m30-5c-swing"
-            : "h1-5c-swing";
-    } else {
-      slBasis = "sweep5m";
+  if (!selected) {
+    const altDir: SignalDirection = direction === "long" ? "short" : "long";
+    const altSelected = chooseBestOB({
+      direction: altDir,
+      currentPrice,
+      obs: unmitigated,
+      atrTf: refAtr15,
+      spec,
+      maxDist,
+    });
+    if (altSelected) {
+      selected = altSelected;
+      direction = altDir;
+      directionSource = "M15";
+      warnings.push(
+        `ℹ️ Direction flipped to ${altDir.toUpperCase()} — no unmitigated OB in bias direction within ${roundToPair(spec, maxDist)}, opposite OB found`,
+      );
     }
-  } else {
-    const a = candidates[0].price;
-    const b = candidates[1].price;
-    stopLossE = direction === "long" ? Math.min(a, b) : Math.max(a, b);
-    slBasis = "adaptive+sweep5m";
   }
 
-  const floorDist = Math.max(refAtr5 * spec.slFloorAtrMul, spec.slFloorAbs);
-  const capTfAtr = chosenAtr || refAtr15;
-  const capDist = Math.max(
-    capTfAtr * spec.slCapAtrTfMul,
-    refAtr5 * spec.slCapAtr5Mul,
-  );
-
-  const dist = Math.abs(entryE - stopLossE);
-  if (dist < floorDist) {
-    stopLossE = direction === "long" ? entryE - floorDist : entryE + floorDist;
-    slBasis = "floor";
-    warnings.push(
-      `⚠️ SL widened to floor max(${spec.slFloorAtrMul}×ATR5, ${spec.slFloorAbs}) = ${roundToPair(spec, floorDist)}`,
-    );
-  } else if (dist > capDist) {
-    stopLossE = direction === "long" ? entryE - capDist : entryE + capDist;
-    slBasis = "cap";
-    warnings.push(
-      `⚠️ SL tightened to cap max(${spec.slCapAtrTfMul}×ATR_${chosenTf ?? "TF"}, ${spec.slCapAtr5Mul}×ATR5) = ${roundToPair(spec, capDist)}`,
-    );
+  if (!selected) {
+    selected = chooseBestOB({
+      direction,
+      currentPrice,
+      obs: unmitigated,
+      atrTf: refAtr15,
+      spec,
+      maxDist: Infinity,
+    });
+    if (selected) {
+      warnings.push(
+        `⚠️ OB far from price (${roundToPair(spec, selected.distance)}) — distance cap relaxed`,
+      );
+    }
   }
 
-  if (
-    (direction === "long" && stopLossE >= entryE) ||
-    (direction === "short" && stopLossE <= entryE)
-  ) {
-    stopLossE = direction === "long" ? entryE - floorDist : entryE + floorDist;
-    slBasis = "floor";
+  let synthetic = false;
+  if (!selected) {
+    const wantType = direction === "long" ? "bullish" : "bearish";
+    const window = m15.slice(-5);
+    if (window.length < 5) {
+      return {
+        setup: null,
+        reason: "Not enough 15m candles to derive an OB or fallback.",
+        notes: [],
+      };
+    }
+    const obTop = Math.max(...window.map((c) => c.high));
+    const obBottom = Math.min(...window.map((c) => c.low));
+    const buffer = Math.max(refAtr15 * spec.obBufferAtrMul, spec.obBufferAbs);
+    const entry =
+      direction === "long" ? obTop + buffer : obBottom - buffer;
+    const stopLoss =
+      direction === "long" ? obBottom - buffer : obTop + buffer;
+
+    const fallbackOb: DetectedOB = {
+      type: wantType,
+      top: obTop,
+      bottom: obBottom,
+      formedAt: window[window.length - 1].time,
+      formedAtIdx: m15.length - 1,
+      swingHigh: obTop,
+      swingLow: obBottom,
+      mitigated: false,
+      mitigatedAtIdx: null,
+      rangeAtrRatio: (obTop - obBottom) / (refAtr15 || 1),
+      displacedAtrRatio: 0,
+    };
+    selected = {
+      ob: fallbackOb,
+      entry,
+      stopLoss,
+      buffer,
+      distance: Math.abs(currentPrice - entry),
+      notes: [
+        `⚠️ No unmitigated OB found — using 5-candle 15m range as synthetic OB`,
+      ],
+    };
+    synthetic = true;
   }
 
-  // -------- ORDER TYPE: always LIMIT --------
+  const ob = selected.ob;
+  const obType = ob.type;
+  const finalDir: SignalDirection = obType === "bullish" ? "long" : "short";
+  if (finalDir !== direction) {
+    direction = finalDir;
+    directionSource = "M15";
+  }
+
+  const entryE = selected.entry;
+  const stopLossE = selected.stopLoss;
+  const buffer = selected.buffer;
+
+  const isLimitSide =
+    direction === "long" ? entryE < currentPrice : entryE > currentPrice;
+  if (!isLimitSide) {
+    return {
+      setup: null,
+      reason: `OB entry ${roundToPair(spec, entryE)} is not on the ${direction === "long" ? "pullback below price" : "pullback above price"} side (current price ${roundToPair(spec, currentPrice)}).`,
+      notes: selected.notes,
+    };
+  }
+
   const orderType: OrderType = "limit";
   const signalLabel: SignalLabel =
     direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
 
-  // -------- TARGETS: Fibonacci on the chosen TF's impulse leg --------
-  const risk = Math.abs(entryE - stopLossE);
-  const minTpDist = Math.max(refAtr5 * 0.4, risk * 0.8);
-  const fib = buildTrendFibonacci(
-    fibCandles,
-    direction,
-    entryE,
-    stopLossE,
-    minTpDist,
-  );
-
+  // -------- FIXED R-MULTIPLE TARGETS: 1.5R / 2.0R / 3.5R / 3.5R --------
+  const fib = buildRMultipleFibonacci(direction, entryE, stopLossE);
   const tp1 = fib.tp1;
   const tp2 = fib.tp2;
   const tp3 = fib.tp3;
   const tp4 = fib.tp4;
 
+  const risk = Math.abs(entryE - stopLossE);
   const toPips = (p: number) =>
     Math.round(Math.abs(p - entryE) / spec.pipSize);
   const riskPips = Math.max(1, Math.round(risk / spec.pipSize));
@@ -1527,7 +793,6 @@ export function buildInstitutionalSignal(
     rr(rewardPips[3]),
   ];
 
-  // -------- SCORING & CONFIDENCE --------
   const session = getSession();
   const sessionGood =
     session === "london" || session === "ny" || session === "overlap";
@@ -1541,87 +806,44 @@ export function buildInstitutionalSignal(
       ? true
       : usdDirection != null && usdDirection === direction;
 
-  // Composite final score = 50% PA retest quality + 50% context
-  const contextScore = (() => {
-    let s = 40;
-    if (directionSource === "H4") s += 15;
-    if (m15Aligned) s += 15;
-    if (usdAligned) s += 5;
-    if (sweepMSS?.found) s += 15;
-    if (
-      slBasis === "m15-5c-swing" ||
-      slBasis === "m30-5c-swing" ||
-      slBasis === "h1-5c-swing" ||
-      slBasis === "adaptive+sweep5m"
-    ) {
-      s += 10;
-    }
+  const obQuality = (() => {
+    let s = 50;
+    if (!synthetic) s += 15;
+    if (ob.rangeAtrRatio >= 0.6) s += 10;
+    if (ob.displacedAtrRatio >= 1.0) s += 10;
+    if (m15Aligned) s += 10;
     if (sessionGood) s += 5;
-    if (adaptive.allChoppy) s -= 10;
+    if (directionSource === "H4") s += 10;
+    if (synthetic) s -= 25;
     return Math.max(0, Math.min(100, s));
   })();
 
-  const finalScore = Math.round(
-    contextScore * 0.5 + retest.level.paScore * 0.5,
-  );
-  const score = Math.max(0, Math.min(100, finalScore));
-
+  const score = obQuality;
   let confidence: Confidence;
-  if (score >= 80 && !retest.level.fallback && sweepMSS?.found && m15Aligned) {
-    confidence = "HIGH";
-  } else if (score >= 55 && !retest.level.fallback) {
-    confidence = "MEDIUM";
-  } else if (score >= 55) {
-    confidence = "MEDIUM";
-  } else {
-    confidence = "WEAK";
-  }
+  if (score >= 75 && !synthetic) confidence = "HIGH";
+  else if (score >= 55) confidence = "MEDIUM";
+  else confidence = "WEAK";
 
-  // NEVER reject — always return the signal
-  if (retest.level.fallback) {
+  if (synthetic) {
     warnings.push(
-      `⚠️ Fallback retest level (${retest.level.label}) — no formal 15m POI/FVG/OB/sweep on the pullback side`,
-    );
-  }
-  if (adaptive.allChoppy) {
-    warnings.push(
-      "⚠️ All SL timeframes (M15/M30/H1) choppy — using widest anchor; consider reducing size",
+      "⚠️ Synthetic fallback OB — no unmitigated OB exists on 15m; consider skipping",
     );
   }
   if (directionSource !== "H4") {
     warnings.push(`ℹ️ Bias source: ${directionSource}`);
   }
 
-  const entryNote = `PA RETEST: ${retest.level.label}`;
+  const slNote = `OB ${direction === "long" ? "bottom − buffer" : "top + buffer"} · buffer = max(${spec.obBufferAtrMul}×ATR15, ${spec.obBufferAbs}) = ${roundToPair(spec, buffer)}`;
+  const lastTimeCandle = m15[m15.length - 1];
 
-  const slNote =
-    slBasis === "m15-5c-swing"
-      ? `M15 last-5-candle ${direction === "long" ? "low" : "high"} ± max(${spec.slBufferAtrMul}×ATR_M15, ${spec.slBufferAbs})`
-      : slBasis === "m30-5c-swing"
-        ? `M30 last-5-candle ${direction === "long" ? "low" : "high"} ± max(${spec.slBufferAtrMul}×ATR_M30, ${spec.slBufferAbs})`
-        : slBasis === "h1-5c-swing"
-          ? `H1 last-5-candle ${direction === "long" ? "low" : "high"} ± max(${spec.slBufferAtrMul}×ATR_H1, ${spec.slBufferAbs})`
-          : slBasis === "adaptive+sweep5m"
-            ? `wider of ${chosenTf}-last-5c and 5m sweep extreme ± buffer`
-            : slBasis === "sweep5m"
-              ? `5m sweep extreme ± buffer`
-              : slBasis === "floor"
-                ? `floor max(${spec.slFloorAtrMul}×ATR5, ${spec.slFloorAbs})`
-                : `cap max(${spec.slCapAtrTfMul}×ATR_${chosenTf ?? "TF"}, ${spec.slCapAtr5Mul}×ATR5)`;
-
-  const lastTimeCandle = m5.length
-    ? m5[m5.length - 1]
-    : input.candles[input.candles.length - 1];
-
-  const microZoneHalf = Math.max(refAtr5 * 0.35, spec.slFloorAbs);
   const microZone: SupplyDemandZone = {
     type: direction === "long" ? "demand" : "supply",
-    top: entryE + (direction === "long" ? microZoneHalf * 0.4 : microZoneHalf),
-    bottom: entryE - (direction === "long" ? microZoneHalf : microZoneHalf * 0.4),
+    top: ob.top,
+    bottom: ob.bottom,
     index: 0,
-    formedAt: lastTimeCandle.time,
-    swingHigh: entryE + microZoneHalf,
-    swingLow: entryE - microZoneHalf,
+    formedAt: ob.formedAt,
+    swingHigh: ob.swingHigh,
+    swingLow: ob.swingLow,
     distanceToPrice: 0,
     atZone: true,
   } as SupplyDemandZone;
@@ -1646,20 +868,20 @@ export function buildInstitutionalSignal(
       confidence,
       score,
       notes: [
-        `PA+SMC SNIPER RETEST — always returns a LIMIT entry`,
+        `LUXALGO SMC-CLONE OB ENGINE — unmitigated order blocks only`,
+        `Targets: TP1 = 1.5×SL · TP2 = 2.0×SL · TP3 = 3.5×SL · TP4 = 3.5×SL`,
         `Asset class: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals}`,
         `Bias: 4H ${h4Trend.toUpperCase()} (${directionSource}) · M15 ${m15Trend.toUpperCase()}${m15Aligned ? " ✓" : " ✗"} · Session ${session}${sessionGood ? " ✓" : " ✗"}`,
-        `Entry: ${roundToPair(spec, entryE)} · ${signalLabel} · ${entryNote} (${roundToPair(spec, retest.level.distance)} from current price ${roundToPair(spec, currentPrice)})`,
-        ...(sweepMSS?.notes ?? []),
-        ...retest.notes,
-        ...(retest.considered.length ? [`Top retest candidates: ${retest.considered.join(" | ")}`] : []),
-        `SL adaptive: ${adaptive.fallthroughLog.join(" · ")}`,
-        `SL anchors: chosen=${chosenTf ?? "none"} last-5c-${direction === "long" ? "low" : "high"}=${chosenAnchor != null ? roundToPair(spec, chosenAnchor) : "—"} · swept5m=${sweepMSS?.sweptExtreme != null ? roundToPair(spec, sweepMSS.sweptExtreme) : "—"} · buffer=${roundToPair(spec, buffer)}`,
-        `SL: ${roundToPair(spec, stopLossE)} (${slBasis} · ${slNote})`,
-        `Fib anchors: ${roundToPair(spec, fib.swingStart)} → ${roundToPair(spec, fib.swingEnd)} (range ${roundToPair(spec, fib.range)})`,
-        `TP1: ${roundToPair(spec, tp1)} (1.272 ext) · TP2: ${roundToPair(spec, tp2)} (1.618 ext) · TP3: ${roundToPair(spec, tp3)} (2.618 ext) · TP4: ${roundToPair(spec, tp4)} (4.236 ext)`,
+        `OB: ${ob.type.toUpperCase()} ${roundToPair(spec, ob.bottom)} – ${roundToPair(spec, ob.top)} · unmitigated=${!ob.mitigated} · rangeATR=${(ob.rangeAtrRatio * 100).toFixed(0)}% · displacedATR=${(ob.displacedAtrRatio * 100).toFixed(0)}%`,
+        ...selected.notes,
+        `Entry = OB ${direction === "long" ? "top + buffer" : "bottom − buffer"} = ${roundToPair(spec, entryE)} (dist ${roundToPair(spec, selected.distance)} from price ${roundToPair(spec, currentPrice)})`,
+        `SL = ${roundToPair(spec, stopLossE)} (${slNote})`,
+        `TP1 = entry ± 1.5×risk = ${roundToPair(spec, tp1)}`,
+        `TP2 = entry ± 2.0×risk = ${roundToPair(spec, tp2)}`,
+        `TP3 = entry ± 3.5×risk = ${roundToPair(spec, tp3)}`,
+        `TP4 = entry ± 3.5×risk = ${roundToPair(spec, tp4)}`,
         `R:R → TP1 ${riskReward[0]} · TP2 ${riskReward[1]} · TP3 ${riskReward[2]} · TP4 ${riskReward[3]}`,
-        `Score: context=${contextScore}/100 · PA retest=${retest.level.paScore}/100 · final=${score}/100`,
+        `Score: OB quality ${score}/100 · ${confidence}`,
         ...warnings,
       ],
       zone: microZone,
@@ -1682,112 +904,40 @@ export function buildInstitutionalSignal(
       },
       setupStatus: "ready",
       institutional: {
-        alwaysSignal: true,
-        paScoredRetest: true,
+        engine: "luxalgo-smc-ob-clone",
+        unmitigatedOBOnly: true,
+        synthetic,
         assetClass: spec.cls,
         pipSize: spec.pipSize,
         decimals: spec.decimals,
-        analysisTimeframe: "4H",
-        setupTimeframe: chosenTf ?? "M15",
-        entryTimeframe: "5m",
-        entryLevel,
-        zoneSource,
-        retestLevel: {
-          price: retest.level.price,
-          label: retest.level.label,
-          source: retest.level.source,
-          distance: retest.level.distance,
-          fallback: retest.level.fallback,
-          paScore: retest.level.paScore,
-          freshness: retest.level.freshness,
-          impulseStrength: retest.level.impulseStrength,
-          sweepProximity: retest.level.sweepProximity,
-          confluence: retest.level.confluence,
-          discountPremium: retest.level.discountPremium,
-          reasons: retest.level.reasons,
-          candidates: retest.considered,
+        ob: {
+          type: ob.type,
+          top: roundToPair(spec, ob.top),
+          bottom: roundToPair(spec, ob.bottom),
+          formedAt: ob.formedAt,
+          rangeAtrRatio: ob.rangeAtrRatio,
+          displacedAtrRatio: ob.displacedAtrRatio,
+          mitigated: ob.mitigated,
         },
-        slBasis,
-        slChosenTf: chosenTf,
-        slAllChoppy: adaptive.allChoppy,
+        obBuffer: roundToPair(spec, buffer),
         directionSource,
         h4Trend,
         m15Trend,
         m15Aligned,
         usdAligned,
         sniperMode: mode,
-        slAdaptive: {
-          m15: {
-            anchor: adaptive.m15.anchor,
-            rawAnchor: adaptive.m15.rawAnchor,
-            impulseExcluded: adaptive.m15.impulseExcluded,
-            impulseRatio: adaptive.m15.impulseRatio,
-            atr: adaptive.m15.atr,
-            buffer: adaptive.m15.buffer,
-            candidate: adaptive.m15.candidate,
-            distance: adaptive.m15.distance,
-            passes: adaptive.m15.passesChopTest,
-            available: adaptive.m15.available,
-          },
-          m30: {
-            anchor: adaptive.m30.anchor,
-            rawAnchor: adaptive.m30.rawAnchor,
-            impulseExcluded: adaptive.m30.impulseExcluded,
-            impulseRatio: adaptive.m30.impulseRatio,
-            atr: adaptive.m30.atr,
-            buffer: adaptive.m30.buffer,
-            candidate: adaptive.m30.candidate,
-            distance: adaptive.m30.distance,
-            passes: adaptive.m30.passesChopTest,
-            available: adaptive.m30.available,
-          },
-          h1: {
-            anchor: adaptive.h1.anchor,
-            rawAnchor: adaptive.h1.rawAnchor,
-            impulseExcluded: adaptive.h1.impulseExcluded,
-            impulseRatio: adaptive.h1.impulseRatio,
-            atr: adaptive.h1.atr,
-            buffer: adaptive.h1.buffer,
-            candidate: adaptive.h1.candidate,
-            distance: adaptive.h1.distance,
-            passes: adaptive.h1.passesChopTest,
-            available: adaptive.h1.available,
-          },
-          chosenTf,
-          allChoppy: adaptive.allChoppy,
-        },
-        sweepMSS: sweepMSS
-          ? {
-              found: sweepMSS.found,
-              sweptExtreme: sweepMSS.sweptExtreme,
-              sweptLevel: sweepMSS.sweptLevel,
-              sweptKind: sweepMSS.sweptKind,
-              mssLevel: sweepMSS.mssLevel,
-              mssCandleIndex: sweepMSS.mssCandleIndex,
-            }
-          : null,
-        tpMethod: "fibonacci-trend-extension",
-        tpRatios: [1.272, 1.618, 2.618, 4.236],
+        tpMethod: "fixed-r-multiple",
+        tpMultiples: [1.5, 2.0, 3.5, 3.5],
         confidenceFactors: {
           h4Bias: directionSource === "H4",
           m15Aligned,
-          sweepMSS: !!sweepMSS?.found,
-          slBehindLiquidity:
-            slBasis === "m15-5c-swing" ||
-            slBasis === "m30-5c-swing" ||
-            slBasis === "h1-5c-swing" ||
-            slBasis === "adaptive+sweep5m" ||
-            slBasis === "sweep5m",
           sessionGood,
-          allChoppy: adaptive.allChoppy,
-          fallbackRetest: retest.level.fallback,
-          contextScore,
-          paScore: retest.level.paScore,
-          finalScore: score,
+          synthetic,
+          obQuality,
         },
       },
     },
-    reason: `PA+SMC SNIPER [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} (${retest.level.label} · PA ${retest.level.paScore}/100${retest.level.fallback ? " · fallback" : ""}) · SL ${roundToPair(spec, stopLossE)} (${slBasis}, ${chosenTf ?? "—"}) · TP1 ${roundToPair(spec, tp1)} / TP2 ${roundToPair(spec, tp2)} / TP3 ${roundToPair(spec, tp3)} · ${confidence} (${score}/100)`,
+    reason: `LUXALGO SMC OB [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} (OB ${ob.type} ${roundToPair(spec, ob.bottom)}–${roundToPair(spec, ob.top)}) · SL ${roundToPair(spec, stopLossE)} · TP1 ${roundToPair(spec, tp1)} (1.5R) / TP2 ${roundToPair(spec, tp2)} (2R) / TP3 ${roundToPair(spec, tp3)} (3.5R) · ${confidence} (${score}/100)`,
     notes: warnings,
   };
 }

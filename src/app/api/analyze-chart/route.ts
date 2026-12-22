@@ -1,8 +1,9 @@
 // src/app/api/analyze-chart/route.ts
 // POST /api/analyze-chart
 // - timeframe from body, default "15m"
-// - fetches 4H / 1H / 30m / 15m / 5m for adaptive SL + 5m trigger
-// - calls buildInstitutionalSignal, shapes the response for LiveChart.tsx
+// - fetches 4H / 1H / 30m / 15m / 5m and builds MTF context for the
+//   LuxAlgo SMC Order Block engine
+// - shapes the response for LiveChart.tsx
 
 import { NextResponse } from "next/server";
 import type { Candle } from "@/lib/data/candles";
@@ -97,13 +98,12 @@ export async function POST(request: Request) {
   const overlays = await safeOverlays(pair, candles);
   const currentPrice = candles[candles.length - 1].close;
 
-  // Adaptive SL needs M15 + M30 + H1; trigger needs M5; bias needs 4H
   const [h4Candles, h1Candles, m30Candles, m15Candles, m5Candles] =
     await Promise.all([
       safeCandles(pair, "4H", 200),
       safeCandles(pair, "1H", 300),
       safeCandles(pair, "30m", 300),
-      safeCandles(pair, "15m", 300),
+      safeCandles(pair, "15m", 400),
       safeCandles(pair, "5m", 300),
     ]);
 
@@ -159,7 +159,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         status: "neutral",
-        message: result.reason || "No valid APA setup.",
+        message: result.reason || "No valid OB setup.",
         notes: result.notes ?? [],
         pair,
         timeframe,
