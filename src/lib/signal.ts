@@ -1,19 +1,24 @@
 // src/lib/signal.ts
-// ALWAYS-SIGNAL SNIPER RETEST ENGINE
+// ADVANCED PRICE ACTION + SMC + SNIPER RETEST ENGINE
+// Always returns a signal (BUY LIMIT / SELL LIMIT) — never neutral.
 //
-// Guarantees a signal on every Analyze click (unless data is invalid).
-// Entry is ALWAYS a pending LIMIT at a predicted retest area on the pullback
-// side of current price:
-//   1. 15m zone edge (bottom of demand / top of supply)
-//   2. 15m FVG (bullish top / bearish bottom)
-//   3. 15m OB edge
-//   4. Swept 5m liquidity level (from sweep+MSS)
-//   5. Recent 5m swing low / swing high
-//   6. 0.5×ATR5 pullback from current price (last-resort synthetic retest)
+// Entry = highest PA-scored retest level (zone/FVG/OB/sweep/swing/synthetic).
+//   Every candidate is scored on:
+//     · Impulse departure strength (body/range, body/wick)
+//     · Freshness (untested = strong, previously tapped = weaker)
+//     · Liquidity sweep behind the level (sweep+MSS proximity)
+//     · Confluence count (stacked FVG + OB + zone + Fib + liquidity)
+//     · Range position (discount for BUY / premium for SELL)
+//     · Distance vs ATR (not too far, not too tight)
 //
-// Always LIMIT orders. Never STOP. WEAK is returned (not rejected).
-// SL: adaptive 5-candle lookback swing (M15→M30→H1 by 1.5×ATR chop test)
-// TPs: Fibonacci extensions 1.272 / 1.618 / 2.618 / 4.236 on chosen-TF impulse leg
+// SL (my recommendation, Exness-MT5 safe):
+//   5-candle lookback swing extreme on chosen TF (M15 → M30 → H1 by 1.5×ATR chop test)
+//   + 1.0×ATR(TF) buffer (floored to pair abs)
+//   Wider of that and the 5m swept extreme ± buffer
+//   Clamped by floor max(1.0×ATR5, pair abs) and cap max(2.5×ATR_TF, 3×ATR5)
+//
+// TPs: Fibonacci trend extensions 1.272 / 1.618 / 2.618 / 4.236
+// Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -482,9 +487,9 @@ function detectSweepAndMSS(
   };
 }
 
-// ===== RETEST LEVEL SELECTION (ALWAYS FINDS ONE) ===========================
+// ===== ADVANCED PRICE-ACTION RETEST SCORING ===============================
 
-interface RetestLevel {
+interface RetestCandidate {
   price: number;
   label: string;
   source:
@@ -497,25 +502,221 @@ interface RetestLevel {
     | "synthetic";
   distance: number;
   fallback: boolean;
+  // PA quality
+  paScore: number; // 0-100
+  freshness: number; // 0-1, 1 = fresh
+  impulseStrength: number; // 0-1
+  sweepProximity: number; // 0-1
+  confluence: number; // count 0-5
+  discountPremium: "discount" | "premium" | "equilibrium";
+  reasons: string[];
+}
+
+function scoreRetestCandidate(
+  c: {
+    price: number;
+    label: string;
+    source: RetestCandidate["source"];
+    distance: number;
+    fallback: boolean;
+  },
+  ctx: {
+    direction: SignalDirection;
+    currentPrice: number;
+    atr15: number;
+    spec: PairSpec;
+    m15Candles: Candle[];
+    m15Zones: SupplyDemandZone[];
+    fvgs: any[];
+    orderBlocks: any[];
+    sweepMSS: SweepMSSResult | null;
+    fibLow: number;
+    fibHigh: number;
+    fibEquilibrium: number;
+  },
+): RetestCandidate {
+  const {
+    direction,
+    currentPrice,
+    atr15,
+    spec,
+    m15Candles,
+    m15Zones,
+    fvgs,
+    orderBlocks,
+    sweepMSS,
+    fibLow,
+    fibHigh,
+    fibEquilibrium,
+  } = ctx;
+  const isLong = direction === "long";
+
+  const reasons: string[] = [];
+
+  // 1) Impulse departure strength: check the candle that created/left the level
+  let impulseStrength = 0.4;
+  if (m15Candles && m15Candles.length >= 5) {
+    const last = m15Candles[m15Candles.length - 1];
+    const range = last.high - last.low || 1e-9;
+    const body = Math.abs(last.close - last.open);
+    const bodyRatio = body / range;
+    const upperWick = last.high - Math.max(last.open, last.close);
+    const lowerWick = Math.min(last.open, last.close) - last.low;
+    const bigWick = isLong ? lowerWick : upperWick;
+    const wickRatio = bigWick / range;
+    const isImpulsive = isLong ? last.close > last.open : last.close < last.open;
+    impulseStrength = isImpulsive
+      ? Math.min(1, bodyRatio * 1.2 + wickRatio * 0.3)
+      : Math.max(0.2, 0.6 - wickRatio);
+    if (impulseStrength >= 0.6) {
+      reasons.push(`impulse body ${(bodyRatio * 100).toFixed(0)}%`);
+    }
+  }
+
+  // 2) Freshness — count how many times price has recently tapped this level
+  let touches = 0;
+  if (m15Candles && m15Candles.length >= 10) {
+    const slice = m15Candles.slice(-20);
+    for (const c2 of slice) {
+      const near = Math.abs(
+        (isLong ? Math.min(c2.low, c2.close) : Math.max(c2.high, c2.close)) -
+          c.price,
+      ) <= atr15 * 0.15;
+      if (near) touches++;
+    }
+  }
+  const freshness = touches === 0 ? 1 : touches === 1 ? 0.7 : touches === 2 ? 0.45 : 0.25;
+  if (touches === 0) reasons.push("fresh (never touched)");
+  else if (touches >= 3) reasons.push(`${touches} prior taps (weak)`);
+
+  // 3) Sweep proximity — is the retest level near a recent swept level?
+  let sweepProximity = 0;
+  if (sweepMSS?.found && sweepMSS.sweptLevel != null) {
+    const d = Math.abs(c.price - sweepMSS.sweptLevel);
+    sweepProximity = Math.max(0, 1 - d / (atr15 * 0.8));
+    if (sweepProximity >= 0.6) reasons.push("near swept liquidity");
+  }
+
+  // 4) Confluence — how many other levels are within 0.3×ATR15?
+  const band = atr15 * 0.3;
+  let confluence = 0;
+  const hasZone = m15Zones.some(
+    (z) =>
+      c.price >= Math.min(z.top, z.bottom) - band &&
+      c.price <= Math.max(z.top, z.bottom) + band,
+  );
+  if (hasZone) confluence++;
+  const hasFvg = fvgs.some((f) => {
+    const top = Math.max(f?.top ?? f?.high ?? 0, f?.bottom ?? f?.low ?? 0);
+    const bottom = Math.min(f?.top ?? f?.high ?? 0, f?.bottom ?? f?.low ?? 0);
+    return c.price >= bottom - band && c.price <= top + band;
+  });
+  if (hasFvg) confluence++;
+  const hasOb = orderBlocks.some((o) => {
+    const top = Math.max(o?.top ?? o?.high ?? 0, o?.bottom ?? o?.low ?? 0);
+    const bottom = Math.min(o?.top ?? o?.high ?? 0, o?.bottom ?? o?.low ?? 0);
+    return c.price >= bottom - band && c.price <= top + band;
+  });
+  if (hasOb) confluence++;
+  if (sweepProximity >= 0.4) confluence++;
+  if (sweepMSS?.found && sweepMSS.sweptExtreme != null) {
+    if (Math.abs(c.price - sweepMSS.sweptExtreme) <= band) confluence++;
+  }
+  if (confluence >= 2) reasons.push(`confluence ×${confluence}`);
+
+  // 5) Discount/Premium — retest in discount for BUY, premium for SELL
+  let discountPremium: RetestCandidate["discountPremium"] = "equilibrium";
+  if (fibHigh > fibLow) {
+    const pos = (c.price - fibLow) / (fibHigh - fibLow);
+    if (pos <= 0.4) discountPremium = "discount";
+    else if (pos >= 0.6) discountPremium = "premium";
+  }
+  const dpBonus =
+    (isLong && discountPremium === "discount") ||
+    (!isLong && discountPremium === "premium")
+      ? 15
+      : 0;
+  if (dpBonus > 0) reasons.push(`${discountPremium} zone`);
+
+  // 6) Distance band — not too tight, not too far
+  const distScore =
+    c.distance <= atr15 * 0.1
+      ? 5
+      : c.distance <= atr15 * 0.5
+        ? 15
+        : c.distance <= atr15 * 1.0
+          ? 10
+          : 3;
+
+  // 7) Source bonus
+  const sourceBonus =
+    c.source === "zone"
+      ? 20
+      : c.source === "fvg"
+        ? 18
+        : c.source === "ob"
+          ? 18
+          : c.source === "sweep"
+            ? 16
+            : c.source === "zone-mid"
+              ? 10
+              : c.source === "swing"
+                ? 8
+                : 4;
+
+  // 8) Fallback penalty
+  const fallbackPenalty = c.fallback ? -20 : 0;
+
+  // Composite PA score (0-100)
+  const paScore = Math.max(
+    0,
+    Math.min(
+      100,
+      sourceBonus +
+        impulseStrength * 20 +
+        freshness * 15 +
+        sweepProximity * 15 +
+        confluence * 5 +
+        dpBonus +
+        distScore +
+        fallbackPenalty,
+    ),
+  );
+
+  return {
+    ...c,
+    paScore,
+    freshness,
+    impulseStrength,
+    sweepProximity,
+    confluence,
+    discountPremium,
+    reasons,
+  };
 }
 
 interface RetestResult {
-  level: RetestLevel;
+  level: RetestCandidate;
   notes: string[];
   considered: string[];
+  ranked: RetestCandidate[];
 }
 
-function findRetestLevel(args: {
+function findBestRetest(args: {
   direction: SignalDirection;
   currentPrice: number;
   atr5: number;
   atr15: number;
   spec: PairSpec;
+  m15Candles: Candle[];
   m15Zones: SupplyDemandZone[];
   fvgs: any[];
   orderBlocks: any[];
   sweepMSS: SweepMSSResult | null;
   m5Candles: Candle[];
+  fibLow: number;
+  fibHigh: number;
+  fibEquilibrium: number;
 }): RetestResult {
   const {
     direction,
@@ -523,23 +724,25 @@ function findRetestLevel(args: {
     atr5,
     atr15,
     spec,
+    m15Candles,
     m15Zones,
     fvgs,
     orderBlocks,
     sweepMSS,
     m5Candles,
+    fibLow,
+    fibHigh,
+    fibEquilibrium,
   } = args;
 
   const isLong = direction === "long";
   const wantZoneType = isLong ? "demand" : "supply";
   const maxDist = Math.max(atr15 * spec.maxRetestAtrMul, spec.maxRetestAbs);
 
-  const notes: string[] = [];
-  const considered: string[] = [];
-  const candidates: RetestLevel[] = [];
-
   const isPullbackSide = (p: number) =>
     isLong ? p < currentPrice : p > currentPrice;
+
+  const raw: Array<Omit<RetestCandidate, "paScore" | "freshness" | "impulseStrength" | "sweepProximity" | "confluence" | "discountPremium" | "reasons">> = [];
 
   // 1) 15m zone edge
   for (const z of m15Zones) {
@@ -548,7 +751,7 @@ function findRetestLevel(args: {
     if (!isPullbackSide(edge)) continue;
     const d = Math.abs(currentPrice - edge);
     if (d > maxDist) continue;
-    candidates.push({
+    raw.push({
       price: edge,
       label: `15m ${wantZoneType} zone edge`,
       source: "zone",
@@ -571,7 +774,7 @@ function findRetestLevel(args: {
     if (!isPullbackSide(level)) continue;
     const d = Math.abs(currentPrice - level);
     if (d > maxDist) continue;
-    candidates.push({
+    raw.push({
       price: level,
       label: `15m ${isBullFvg ? "bullish" : "bearish"} FVG ${isLong ? "top" : "bottom"}`,
       source: "fvg",
@@ -594,7 +797,7 @@ function findRetestLevel(args: {
     if (!isPullbackSide(level)) continue;
     const d = Math.abs(currentPrice - level);
     if (d > maxDist) continue;
-    candidates.push({
+    raw.push({
       price: level,
       label: `15m ${isBullOb ? "bullish" : "bearish"} OB ${isLong ? "top" : "bottom"}`,
       source: "ob",
@@ -604,12 +807,12 @@ function findRetestLevel(args: {
   }
 
   // 4) Swept 5m liquidity level
-  if (sweepMSS && sweepMSS.found && sweepMSS.sweptLevel != null) {
+  if (sweepMSS?.found && sweepMSS.sweptLevel != null) {
     const level = sweepMSS.sweptLevel;
     if (isPullbackSide(level)) {
       const d = Math.abs(currentPrice - level);
       if (d <= maxDist) {
-        candidates.push({
+        raw.push({
           price: level,
           label: `swept 5m ${isLong ? "low" : "high"}`,
           source: "sweep",
@@ -627,7 +830,7 @@ function findRetestLevel(args: {
     if (!isPullbackSide(mid)) continue;
     const d = Math.abs(currentPrice - mid);
     if (d > atr15 * 0.5) continue;
-    candidates.push({
+    raw.push({
       price: mid,
       label: `15m ${wantZoneType} zone mid`,
       source: "zone-mid",
@@ -636,24 +839,43 @@ function findRetestLevel(args: {
     });
   }
 
-  considered.push(
-    ...candidates.map(
-      (c) =>
-        `${c.label} @ ${roundToPair(spec, c.price)} (dist ${roundToPair(spec, c.distance)})`,
-    ),
+  // Score every candidate
+  const scored: RetestCandidate[] = raw.map((c) =>
+    scoreRetestCandidate(c, {
+      direction,
+      currentPrice,
+      atr15,
+      spec,
+      m15Candles,
+      m15Zones,
+      fvgs,
+      orderBlocks,
+      sweepMSS,
+      fibLow,
+      fibHigh,
+      fibEquilibrium,
+    }),
   );
 
-  // If we have a real structural retest → pick the closest
-  if (candidates.length > 0) {
-    candidates.sort((a, b) => a.distance - b.distance);
-    const best = candidates[0];
-    notes.push(
-      `Retest level chosen: ${best.label} @ ${roundToPair(spec, best.price)} (${roundToPair(spec, best.distance)} from price)`,
-    );
-    return { level: best, notes, considered };
+  // Pick highest PA score
+  if (scored.length > 0) {
+    scored.sort((a, b) => b.paScore - a.paScore);
+    const best = scored[0];
+    const notes = [
+      `PA retest chosen: ${best.label} @ ${roundToPair(spec, best.price)} · PA score ${best.paScore}/100`,
+      `PA factors: impulse=${(best.impulseStrength * 100).toFixed(0)}% · fresh=${(best.freshness * 100).toFixed(0)}% · sweep=${(best.sweepProximity * 100).toFixed(0)}% · confluence=${best.confluence} · ${best.discountPremium}`,
+      ...(best.reasons.length ? [`Why: ${best.reasons.join(", ")}`] : []),
+    ];
+    const considered = scored
+      .slice(0, 5)
+      .map(
+        (c) =>
+          `${c.label} @ ${roundToPair(spec, c.price)} → PA ${c.paScore} (src ${c.source}${c.fallback ? ", fallback" : ""})`,
+      );
+    return { level: best, notes, considered, ranked: scored };
   }
 
-  // 6) FALLBACK: recent 5m swing low/high on the pullback side
+  // 6) Fallback: recent 5m swing low/high
   const m5Swings = detectSwingPoints(m5Candles.slice(-40), 2);
   const wantKind = isLong ? "low" : "high";
   const swingCandidates = m5Swings
@@ -665,37 +887,77 @@ function findRetestLevel(args: {
   if (swingCandidates.length > 0) {
     const level = swingCandidates[0];
     const d = Math.abs(currentPrice - level);
-    const fb: RetestLevel = {
-      price: level,
-      label: `recent 5m swing ${isLong ? "low" : "high"}`,
-      source: "swing",
-      distance: d,
-      fallback: true,
-    };
-    notes.push(
-      `Retest level chosen (fallback): recent 5m swing ${isLong ? "low" : "high"} @ ${roundToPair(spec, level)} (${roundToPair(spec, d)} from price)`,
+    const fallback = scoreRetestCandidate(
+      {
+        price: level,
+        label: `recent 5m swing ${isLong ? "low" : "high"}`,
+        source: "swing",
+        distance: d,
+        fallback: true,
+      },
+      {
+        direction,
+        currentPrice,
+        atr15,
+        spec,
+        m15Candles,
+        m15Zones,
+        fvgs,
+        orderBlocks,
+        sweepMSS,
+        fibLow,
+        fibHigh,
+        fibEquilibrium,
+      },
     );
-    return { level: fb, notes, considered };
+    return {
+      level: fallback,
+      notes: [
+        `PA retest (fallback): ${fallback.label} @ ${roundToPair(spec, level)} · PA ${fallback.paScore}/100 (no formal POI close enough)`,
+      ],
+      considered: [],
+      ranked: [fallback],
+    };
   }
 
-  // 7) LAST RESORT: 0.5×ATR5 pullback from current price (always available)
+  // 7) Last resort: 0.5×ATR5 pullback from current price
   const pullbackStep = Math.max(atr5 * 0.5, spec.maxRetestAbs * 0.25);
   const synth =
     direction === "long"
       ? currentPrice - pullbackStep
       : currentPrice + pullbackStep;
   const d = Math.abs(currentPrice - synth);
-  const synthLevel: RetestLevel = {
-    price: synth,
-    label: `0.5×ATR5 pullback (synthetic retest)`,
-    source: "synthetic",
-    distance: d,
-    fallback: true,
-  };
-  notes.push(
-    `Retest level chosen (synthetic fallback): 0.5×ATR5 pullback @ ${roundToPair(spec, synth)} (${roundToPair(spec, d)} from price)`,
+  const synthLevel = scoreRetestCandidate(
+    {
+      price: synth,
+      label: `0.5×ATR5 pullback (synthetic)`,
+      source: "synthetic",
+      distance: d,
+      fallback: true,
+    },
+    {
+      direction,
+      currentPrice,
+      atr15,
+      spec,
+      m15Candles,
+      m15Zones,
+      fvgs,
+      orderBlocks,
+      sweepMSS,
+      fibLow,
+      fibHigh,
+      fibEquilibrium,
+    },
   );
-  return { level: synthLevel, notes, considered };
+  return {
+    level: synthLevel,
+    notes: [
+      `PA retest (synthetic): 0.5×ATR5 pullback @ ${roundToPair(spec, synth)} · PA ${synthLevel.paScore}/100`,
+    ],
+    considered: [],
+    ranked: [synthLevel],
+  };
 }
 
 // ===== ADAPTIVE 5-CANDLE LOOKBACK SL =======================================
@@ -846,9 +1108,7 @@ function chooseAdaptiveSl(
         if (avail.length) {
           chosen = avail.reduce((a, b) => (a.distance >= b.distance ? a : b));
           allChoppy = true;
-          log.push(
-            `All TF choppy → using widest (${fmt(chosen, chosen.tf)})`,
-          );
+          log.push(`All TF choppy → using widest (${fmt(chosen, chosen.tf)})`);
         }
       }
     }
@@ -1094,7 +1354,21 @@ export function buildInstitutionalSignal(
 
   const warnings: string[] = [];
 
-  // -------- RETEST LEVEL (always finds one) --------
+  // -------- Fibonacci context (for discount/premium check) --------
+  const fibCandles =
+    m15.length >= 30 ? m15 : m5.length >= 30 ? m5 : input.candles;
+  const fibPre = buildTrendFibonacci(
+    fibCandles,
+    direction,
+    currentPrice,
+    currentPrice + (direction === "long" ? -refAtr5 : refAtr5),
+    refAtr5 * 0.4,
+  );
+  const fibLow = Math.min(fibPre.swingStart, fibPre.swingEnd);
+  const fibHigh = Math.max(fibPre.swingStart, fibPre.swingEnd);
+  const fibEquilibrium = (fibLow + fibHigh) / 2;
+
+  // -------- RETEST LEVEL via advanced PA scoring --------
   const m15Zones = mtf?.m15Zones ?? input.m15Overlays?.sdZones ?? [];
   const fvgs: any[] =
     input.m15Overlays?.fvgs ?? (input.overlays as any)?.fvgs ?? mtf?.fvgs ?? [];
@@ -1104,17 +1378,21 @@ export function buildInstitutionalSignal(
     mtf?.orderBlocks ??
     [];
 
-  const retest = findRetestLevel({
+  const retest = findBestRetest({
     direction,
     currentPrice,
     atr5: refAtr5,
     atr15: refAtr15,
     spec,
+    m15Candles: m15.length ? m15 : input.candles,
     m15Zones,
     fvgs,
     orderBlocks,
     sweepMSS,
     m5Candles: m5.length ? m5 : input.candles,
+    fibLow,
+    fibHigh,
+    fibEquilibrium,
   });
 
   const entryE = retest.level.price;
@@ -1181,7 +1459,6 @@ export function buildInstitutionalSignal(
     slBasis = "adaptive+sweep5m";
   }
 
-  // Floor & cap
   const floorDist = Math.max(refAtr5 * spec.slFloorAtrMul, spec.slFloorAbs);
   const capTfAtr = chosenAtr || refAtr15;
   const capDist = Math.max(
@@ -1220,16 +1497,6 @@ export function buildInstitutionalSignal(
   // -------- TARGETS: Fibonacci on the chosen TF's impulse leg --------
   const risk = Math.abs(entryE - stopLossE);
   const minTpDist = Math.max(refAtr5 * 0.4, risk * 0.8);
-  const fibCandles =
-    chosenTf === "H1" && h1.length >= 30
-      ? h1
-      : chosenTf === "M30" && m30.length >= 30
-        ? m30
-        : m15.length >= 30
-          ? m15
-          : m5.length >= 30
-            ? m5
-            : input.candles;
   const fib = buildTrendFibonacci(
     fibCandles,
     direction,
@@ -1274,48 +1541,43 @@ export function buildInstitutionalSignal(
       ? true
       : usdDirection != null && usdDirection === direction;
 
-  let score = 55;
-  if (directionSource === "H4") score += 15;
-  if (m15Aligned) score += 15;
-  if (usdAligned) score += 5;
-  if (sweepMSS?.found) score += 15;
-  if (
-    slBasis === "m15-5c-swing" ||
-    slBasis === "m30-5c-swing" ||
-    slBasis === "h1-5c-swing" ||
-    slBasis === "adaptive+sweep5m"
-  ) {
-    score += 10;
-  }
-  if (sessionGood) score += 5;
-  if (retest.level.fallback) score -= 15;
-  if (adaptive.allChoppy) score -= 10;
+  // Composite final score = 50% PA retest quality + 50% context
+  const contextScore = (() => {
+    let s = 40;
+    if (directionSource === "H4") s += 15;
+    if (m15Aligned) s += 15;
+    if (usdAligned) s += 5;
+    if (sweepMSS?.found) s += 15;
+    if (
+      slBasis === "m15-5c-swing" ||
+      slBasis === "m30-5c-swing" ||
+      slBasis === "h1-5c-swing" ||
+      slBasis === "adaptive+sweep5m"
+    ) {
+      s += 10;
+    }
+    if (sessionGood) s += 5;
+    if (adaptive.allChoppy) s -= 10;
+    return Math.max(0, Math.min(100, s));
+  })();
 
-  score = Math.max(0, Math.min(100, score));
+  const finalScore = Math.round(
+    contextScore * 0.5 + retest.level.paScore * 0.5,
+  );
+  const score = Math.max(0, Math.min(100, finalScore));
 
   let confidence: Confidence;
-  if (
-    !retest.level.fallback &&
-    sweepMSS?.found &&
-    m15Aligned &&
-    !adaptive.allChoppy
-  ) {
+  if (score >= 80 && !retest.level.fallback && sweepMSS?.found && m15Aligned) {
     confidence = "HIGH";
-  } else if (
-    !retest.level.fallback &&
-    (sweepMSS?.found || m15Aligned)
-  ) {
+  } else if (score >= 55 && !retest.level.fallback) {
     confidence = "MEDIUM";
-  } else if (
-    retest.level.fallback &&
-    (sweepMSS?.found || m15Aligned)
-  ) {
+  } else if (score >= 55) {
     confidence = "MEDIUM";
   } else {
     confidence = "WEAK";
   }
 
-  // NEVER reject — always return the signal (WEAK stays visible)
+  // NEVER reject — always return the signal
   if (retest.level.fallback) {
     warnings.push(
       `⚠️ Fallback retest level (${retest.level.label}) — no formal 15m POI/FVG/OB/sweep on the pullback side`,
@@ -1330,7 +1592,7 @@ export function buildInstitutionalSignal(
     warnings.push(`ℹ️ Bias source: ${directionSource}`);
   }
 
-  const entryNote = `SNIPER RETEST: ${retest.level.label}`;
+  const entryNote = `PA RETEST: ${retest.level.label}`;
 
   const slNote =
     slBasis === "m15-5c-swing"
@@ -1384,18 +1646,20 @@ export function buildInstitutionalSignal(
       confidence,
       score,
       notes: [
-        `ALWAYS-SIGNAL SNIPER RETEST ENGINE — every Analyze returns a LIMIT entry`,
+        `PA+SMC SNIPER RETEST — always returns a LIMIT entry`,
         `Asset class: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals}`,
         `Bias: 4H ${h4Trend.toUpperCase()} (${directionSource}) · M15 ${m15Trend.toUpperCase()}${m15Aligned ? " ✓" : " ✗"} · Session ${session}${sessionGood ? " ✓" : " ✗"}`,
         `Entry: ${roundToPair(spec, entryE)} · ${signalLabel} · ${entryNote} (${roundToPair(spec, retest.level.distance)} from current price ${roundToPair(spec, currentPrice)})`,
         ...(sweepMSS?.notes ?? []),
         ...retest.notes,
+        ...(retest.considered.length ? [`Top retest candidates: ${retest.considered.join(" | ")}`] : []),
         `SL adaptive: ${adaptive.fallthroughLog.join(" · ")}`,
         `SL anchors: chosen=${chosenTf ?? "none"} last-5c-${direction === "long" ? "low" : "high"}=${chosenAnchor != null ? roundToPair(spec, chosenAnchor) : "—"} · swept5m=${sweepMSS?.sweptExtreme != null ? roundToPair(spec, sweepMSS.sweptExtreme) : "—"} · buffer=${roundToPair(spec, buffer)}`,
         `SL: ${roundToPair(spec, stopLossE)} (${slBasis} · ${slNote})`,
         `Fib anchors: ${roundToPair(spec, fib.swingStart)} → ${roundToPair(spec, fib.swingEnd)} (range ${roundToPair(spec, fib.range)})`,
         `TP1: ${roundToPair(spec, tp1)} (1.272 ext) · TP2: ${roundToPair(spec, tp2)} (1.618 ext) · TP3: ${roundToPair(spec, tp3)} (2.618 ext) · TP4: ${roundToPair(spec, tp4)} (4.236 ext)`,
         `R:R → TP1 ${riskReward[0]} · TP2 ${riskReward[1]} · TP3 ${riskReward[2]} · TP4 ${riskReward[3]}`,
+        `Score: context=${contextScore}/100 · PA retest=${retest.level.paScore}/100 · final=${score}/100`,
         ...warnings,
       ],
       zone: microZone,
@@ -1419,7 +1683,7 @@ export function buildInstitutionalSignal(
       setupStatus: "ready",
       institutional: {
         alwaysSignal: true,
-        sniperRetestOnly: true,
+        paScoredRetest: true,
         assetClass: spec.cls,
         pipSize: spec.pipSize,
         decimals: spec.decimals,
@@ -1434,6 +1698,13 @@ export function buildInstitutionalSignal(
           source: retest.level.source,
           distance: retest.level.distance,
           fallback: retest.level.fallback,
+          paScore: retest.level.paScore,
+          freshness: retest.level.freshness,
+          impulseStrength: retest.level.impulseStrength,
+          sweepProximity: retest.level.sweepProximity,
+          confluence: retest.level.confluence,
+          discountPremium: retest.level.discountPremium,
+          reasons: retest.level.reasons,
           candidates: retest.considered,
         },
         slBasis,
@@ -1510,10 +1781,13 @@ export function buildInstitutionalSignal(
           sessionGood,
           allChoppy: adaptive.allChoppy,
           fallbackRetest: retest.level.fallback,
+          contextScore,
+          paScore: retest.level.paScore,
+          finalScore: score,
         },
       },
     },
-    reason: `ALWAYS-SIGNAL SNIPER [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} (${retest.level.label}${retest.level.fallback ? " · fallback" : ""}) · SL ${roundToPair(spec, stopLossE)} (${slBasis}, ${chosenTf ?? "—"}) · TP1 ${roundToPair(spec, tp1)} / TP2 ${roundToPair(spec, tp2)} / TP3 ${roundToPair(spec, tp3)} · ${confidence} (${score}/100)`,
+    reason: `PA+SMC SNIPER [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${roundToPair(spec, entryE)} (${retest.level.label} · PA ${retest.level.paScore}/100${retest.level.fallback ? " · fallback" : ""}) · SL ${roundToPair(spec, stopLossE)} (${slBasis}, ${chosenTf ?? "—"}) · TP1 ${roundToPair(spec, tp1)} / TP2 ${roundToPair(spec, tp2)} / TP3 ${roundToPair(spec, tp3)} · ${confidence} (${score}/100)`,
     notes: warnings,
   };
 }
