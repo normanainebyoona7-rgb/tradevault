@@ -1,36 +1,23 @@
 // src/lib/signal.ts
-// LUXALGO SMC-CLONE ORDER BLOCK ENGINE
+// LUXALGO SMC-CLONE ORDER BLOCK ENGINE — S&D ZONE ONLY, LIMIT ONLY
 //
-// Entry model:
-//   SELL LIMIT = bearish OB bottom − buffer
-//   BUY  LIMIT = bullish OB top    + buffer
-//   BUY  STOP  = bullish OB top    + buffer (when entry >= price)
-//   SELL STOP  = bearish OB bottom − buffer (when entry <= price)
-//   SL         = bearish OB top    + buffer   (SELL)
-//              = bullish OB bottom − buffer   (BUY)
-//   Buffer     = max(0.5 × ATR(15m), pair abs buffer) — SAME for entry & SL
-//
-// Fixed R-multiple targets (NO Fibonacci anywhere):
-//   TP1 = 1.5 × risk
-//   TP2 = 2.0 × risk
-//   TP3 = 3.5 × risk
-//   TP4 = 6.0 × risk
-//
-// Order Block qualification (strict LuxAlgo "untouched" rule):
-//   - Displacement BOS / CHoCH on 15m (close beyond prior swing)
-//   - Last opposing candle before the break = OB
-//   - ATR filter: OB range must be ≥ ATR × 0.3
-//   - UNTOUCHED: NO candle AFTER the break may touch the OB range (even a wick)
-//   - Only UNTOUCHED OBs qualify as LIMIT/STOP order entries
-//
-// Direction: 4H bias → M15 bias → USD strength → 5m momentum (full MTF).
-// If the chosen OB's entry is on the wrong side of current price, the engine
-// FLIPS direction to match the OB instead of rejecting — so a signal is ALWAYS
-// returned whenever 15m/5m candles exist.
-//
-// Asset-class aware: FX / JPY / Gold / Silver / Oil / Index / Crypto.
-// ALL entry/SL/TP prices rounded to the asset's MT5 decimals; TPs computed
-// from the ROUNDED entry & SL so the numbers match MT5 exactly.
+// Rules (per user spec):
+//   1. NO STOP ORDERS. Only BUY LIMIT and SELL LIMIT.
+//   2. BUY LIMIT  = S&D DEMAND zone (demand) ONLY when:
+//         - current price > zone.top
+//         - NO candle has touched the zone since formation (strict untouched)
+//         - entry = zone.top + buffer (same buffer used on SL)
+//         - SL    = recent swing low − buffer
+//   3. SELL LIMIT = S&D SUPPLY zone (supply) ONLY when:
+//         - current price < zone.bottom
+//         - NO candle has touched the zone since formation (strict untouched)
+//         - entry = zone.bottom − buffer (same buffer used on SL)
+//         - SL    = recent swing high + buffer
+//   4. Buffer = max(0.5 × ATR(15m), pair abs buffer) — SAME for entry & SL.
+//   5. TPs: fixed R-multiples — TP1=1.5R, TP2=2.0R, TP3=3.5R, TP4=6.0R.
+//   6. All prices rounded to MT5 decimals; TPs computed from ROUNDED entry & SL.
+//   7. Never returns neutral as long as 15m/5m candles exist — falls back to
+//      the nearest S&D zone on the correct side, labelled clearly.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -331,151 +318,104 @@ function directionFromTrend(trend: string): SignalDirection | null {
   return null;
 }
 
-// ===== LUXALGO-STYLE ORDER BLOCK DETECTION (STRICT UNTOUCHED) =============
+// ===== S&D ZONE INTERFACE (matches SupplyDemandZone from zone-strategy) =====
+// We treat any SupplyDemandZone passed in mtf.m15Zones / mtf.h1Zones as a
+// candidate S&D zone. Untouched = no candle after formedAt touched [bottom, top].
 
-interface DetectedOB {
-  type: "bullish" | "bearish";
+interface SDZoneCandidate {
+  type: "demand" | "supply";
   top: number;
   bottom: number;
   formedAt: number;
-  formedAtIdx: number;
-  swingHigh: number;
-  swingLow: number;
-  breakIdx: number;
-  touched: boolean;
-  touchedCount: number;
+  source: "S&D";
+  untouched: boolean;
+  touchCount: number;
   firstTouchIdx: number | null;
-  mitigated: boolean;
-  rangeAtrRatio: number;
-  displacedAtrRatio: number;
 }
 
-function detectUnmitigatedOBs(
-  m15Candles: Candle[],
-  atr15: number,
-): DetectedOB[] {
-  if (
-    !m15Candles ||
-    m15Candles.length < 20 ||
-    !Number.isFinite(atr15) ||
-    atr15 <= 0
-  ) {
-    return [];
-  }
-  const obs: DetectedOB[] = [];
-  const swings = detectSwingPoints(m15Candles, 2);
-  if (!swings.length) return [];
+function extractSDZones(
+  zones: SupplyDemandZone[] | undefined,
+  candles: Candle[],
+): SDZoneCandidate[] {
+  if (!zones || !zones.length || !candles || !candles.length) return [];
+  const out: SDZoneCandidate[] = [];
 
-  for (const sw of swings) {
-    const swIdx = sw.index;
-    if (swIdx < 2 || swIdx >= m15Candles.length - 1) continue;
+  for (const z of zones) {
+    const zType = String((z as any).type ?? "").toLowerCase();
+    if (zType !== "demand" && zType !== "supply") continue;
 
-    const swPrice = sw.price;
-
-    let breakIdx = -1;
-    for (let i = swIdx + 1; i < m15Candles.length; i++) {
-      const c = m15Candles[i];
-      if (sw.kind === "high" && c.close > swPrice) {
-        breakIdx = i;
-        break;
-      }
-      if (sw.kind === "low" && c.close < swPrice) {
-        breakIdx = i;
-        break;
-      }
+    const top = Number((z as any).top);
+    const bottom = Number((z as any).bottom);
+    if (!Number.isFinite(top) || !Number.isFinite(bottom) || top <= bottom) {
+      continue;
     }
-    if (breakIdx < 0) continue;
 
-    let obIdx = -1;
-    for (let i = breakIdx; i >= Math.max(0, breakIdx - 3); i--) {
-      const c = m15Candles[i];
-      const isBearish = c.close < c.open;
-      const isBullish = c.close > c.open;
-      if (sw.kind === "low" && isBearish) {
-        obIdx = i;
-        break;
-      }
-      if (sw.kind === "high" && isBullish) {
-        obIdx = i;
-        break;
-      }
+    const formedAt = Number((z as any).formedAt ?? 0);
+
+    // Find the first candle index strictly AFTER zone formation
+    let startIdx = 0;
+    if (formedAt > 0) {
+      startIdx = candles.findIndex((c) => c.time > formedAt);
+      if (startIdx < 0) startIdx = candles.length; // zone formed after last candle
     }
-    if (obIdx < 0) continue;
 
-    const obCandle = m15Candles[obIdx];
-    const obTop = obCandle.high;
-    const obBottom = obCandle.low;
-    const obRange = obTop - obBottom;
-    if (obRange <= 0) continue;
-
-    const rangeAtrRatio = obRange / atr15;
-    if (rangeAtrRatio < 0.3) continue;
-
-    const breakCandle = m15Candles[breakIdx];
-    const displacedAtrRatio =
-      Math.abs(breakCandle.close - obCandle.close) / atr15;
-
-    let touched = false;
-    let touchedCount = 0;
+    let touchCount = 0;
     let firstTouchIdx: number | null = null;
-    let mitigated = false;
-
-    for (let i = breakIdx + 1; i < m15Candles.length; i++) {
-      const c = m15Candles[i];
-      if (sw.kind === "low") {
-        if (c.low <= obTop) {
-          touchedCount++;
-          if (firstTouchIdx == null) firstTouchIdx = i;
-          touched = true;
-        }
-        if (c.close < obBottom) {
-          mitigated = true;
-          break;
-        }
-      } else {
-        if (c.high >= obBottom) {
-          touchedCount++;
-          if (firstTouchIdx == null) firstTouchIdx = i;
-          touched = true;
-        }
-        if (c.close > obTop) {
-          mitigated = true;
-          break;
-        }
+    for (let i = startIdx; i < candles.length; i++) {
+      const c = candles[i];
+      // A candle "touches" if its wick enters [bottom, top]
+      const touches = c.low <= top && c.high >= bottom;
+      if (touches) {
+        touchCount++;
+        if (firstTouchIdx == null) firstTouchIdx = i;
       }
     }
 
-    obs.push({
-      type: sw.kind === "low" ? "bullish" : "bearish",
-      top: obTop,
-      bottom: obBottom,
-      formedAt: obCandle.time,
-      formedAtIdx: obIdx,
-      swingHigh: obTop,
-      swingLow: obBottom,
-      breakIdx,
-      touched,
-      touchedCount,
+    out.push({
+      type: zType === "demand" ? "demand" : "supply",
+      top,
+      bottom,
+      formedAt,
+      source: "S&D",
+      untouched: touchCount === 0,
+      touchCount,
       firstTouchIdx,
-      mitigated,
-      rangeAtrRatio,
-      displacedAtrRatio,
     });
   }
 
-  const seen = new Set<string>();
-  return obs.filter((o) => {
-    const key = `${o.type}-${o.top.toFixed(4)}-${o.bottom.toFixed(4)}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  return out;
 }
 
-// ===== OB SELECTION ========================================================
+// ===== SWING LOW / HIGH FOR SL =============================================
 
-interface SelectedOB {
-  ob: DetectedOB;
+function findRecentSwingLow(candles: Candle[]): number | null {
+  if (!candles || candles.length < 5) return null;
+  const swings = detectSwingPoints(candles, 2);
+  const lows = swings
+    .filter((s) => s.kind === "low")
+    .sort((a, b) => b.index - a.index);
+  if (lows.length) return lows[0].price;
+  // Fallback: lowest low of the last 10 candles
+  const window = candles.slice(-10);
+  return Math.min(...window.map((c) => c.low));
+}
+
+function findRecentSwingHigh(candles: Candle[]): number | null {
+  if (!candles || candles.length < 5) return null;
+  const swings = detectSwingPoints(candles, 2);
+  const highs = swings
+    .filter((s) => s.kind === "high")
+    .sort((a, b) => b.index - a.index);
+  if (highs.length) return highs[0].price;
+  const window = candles.slice(-10);
+  return Math.max(...window.map((c) => c.high));
+}
+
+// ===== ZONE SELECTION ======================================================
+
+interface SelectedZone {
+  zone: SDZoneCandidate;
+  direction: SignalDirection;
   entry: number;
   stopLoss: number;
   buffer: number;
@@ -483,57 +423,72 @@ interface SelectedOB {
   notes: string[];
 }
 
-function chooseBestOB(args: {
-  direction: SignalDirection;
+function chooseBestZone(args: {
   currentPrice: number;
-  obs: DetectedOB[];
+  zones: SDZoneCandidate[];
   atrTf: number;
   spec: PairSpec;
-  maxDist: number;
-}): SelectedOB | null {
-  const { direction, currentPrice, obs, atrTf, spec, maxDist } = args;
-  const wantType = direction === "long" ? "bullish" : "bearish";
-
-  const candidates = obs.filter(
-    (o) => o.type === wantType && !o.touched && !o.mitigated,
-  );
-  if (!candidates.length) return null;
+  m15: Candle[];
+  strictUntouched: boolean;
+}): SelectedZone | null {
+  const { currentPrice, zones, atrTf, spec, m15, strictUntouched } = args;
+  if (!zones.length) return null;
 
   const buffer = Math.max(atrTf * spec.obBufferAtrMul, spec.obBufferAbs);
 
-  const usable = candidates
-    .map((ob) => {
-      const entry =
-        wantType === "bullish" ? ob.top + buffer : ob.bottom - buffer;
-      const stopLoss =
-        wantType === "bullish" ? ob.bottom - buffer : ob.top + buffer;
+  const swingLow = findRecentSwingLow(m15);
+  const swingHigh = findRecentSwingHigh(m15);
+
+  // Buy side candidates: demand zones strictly BELOW current price
+  const buySide = zones
+    .filter((z) => z.type === "demand")
+    .filter((z) => currentPrice > z.top)
+    .filter((z) => (strictUntouched ? z.untouched : true))
+    .map((z) => {
+      const entry = z.top + buffer;
+      if (!(entry < currentPrice)) return null;
+      const slBase = swingLow != null ? swingLow : z.bottom;
+      const stopLoss = slBase - buffer;
+      if (!(stopLoss < entry)) return null;
       const distance = Math.abs(currentPrice - entry);
-      const isCorrectSide =
-        wantType === "bullish" ? entry < currentPrice : entry > currentPrice;
-      return { ob, entry, stopLoss, distance, isCorrectSide };
+      return { zone: z, direction: "long" as SignalDirection, entry, stopLoss, distance };
     })
-    .filter((c) => c.isCorrectSide && c.distance <= maxDist)
-    .sort((a, b) => a.distance - b.distance);
+    .filter((x): x is NonNullable<typeof x> => x != null);
 
-  if (!usable.length) return null;
+  // Sell side candidates: supply zones strictly ABOVE current price
+  const sellSide = zones
+    .filter((z) => z.type === "supply")
+    .filter((z) => currentPrice < z.bottom)
+    .filter((z) => (strictUntouched ? z.untouched : true))
+    .map((z) => {
+      const entry = z.bottom - buffer;
+      if (!(entry > currentPrice)) return null;
+      const slBase = swingHigh != null ? swingHigh : z.top;
+      const stopLoss = slBase + buffer;
+      if (!(stopLoss > entry)) return null;
+      const distance = Math.abs(currentPrice - entry);
+      return { zone: z, direction: "short" as SignalDirection, entry, stopLoss, distance };
+    })
+    .filter((x): x is NonNullable<typeof x> => x != null);
 
-  usable.sort((a, b) => {
-    if (Math.abs(a.distance - b.distance) > atrTf * 0.1) {
-      return a.distance - b.distance;
-    }
-    return b.ob.displacedAtrRatio - a.ob.displacedAtrRatio;
-  });
+  const all = [...buySide, ...sellSide];
+  if (!all.length) return null;
 
-  const chosen = usable[0];
+  all.sort((a, b) => a.distance - b.distance);
+  const chosen = all[0];
+  const z = chosen.zone;
+
   const notes = [
-    `OB: UNTOUCHED ${wantType} ${chosen.ob.type === "bullish" ? "demand" : "supply"} ${roundToPair(spec, chosen.ob.bottom)} – ${roundToPair(spec, chosen.ob.top)} · range ${roundToPair(spec, chosen.ob.top - chosen.ob.bottom)} (${(chosen.ob.rangeAtrRatio * 100).toFixed(0)}% ATR) · displaced ${(chosen.ob.displacedAtrRatio * 100).toFixed(0)}% ATR`,
-    `Untouched check: 0 candles retested after break (touchedCount=${chosen.ob.touchedCount}, mitigated=${chosen.ob.mitigated})`,
-    `Entry = OB ${wantType === "bullish" ? "top" : "bottom"} ${wantType === "bullish" ? "+" : "−"} buffer (${roundToPair(spec, buffer)})`,
-    `SL = OB ${wantType === "bullish" ? "bottom − buffer" : "top + buffer"} · SL distance = ${roundToPair(spec, Math.abs(chosen.stopLoss - chosen.entry))}`,
+    `S&D ZONE: ${z.type.toUpperCase()} ${roundToPair(spec, z.bottom)} – ${roundToPair(spec, z.top)} · UNTOUCHED=${z.untouched} · touchCount=${z.touchCount}`,
+    `Zone selection: ${chosen.direction === "long" ? "price ABOVE demand zone → BUY LIMIT" : "price BELOW supply zone → SELL LIMIT"}`,
+    `Entry = zone ${chosen.direction === "long" ? "top + buffer" : "bottom − buffer"} = ${roundToPair(spec, chosen.entry)}`,
+    `SL = recent swing ${chosen.direction === "long" ? "low − buffer" : "high + buffer"} = ${roundToPair(spec, chosen.stopLoss)}`,
+    `Buffer (same on entry & SL) = max(${spec.obBufferAtrMul}×ATR15, ${spec.obBufferAbs}) = ${roundToPair(spec, buffer)}`,
   ];
 
   return {
-    ob: chosen.ob,
+    zone: z,
+    direction: chosen.direction,
     entry: chosen.entry,
     stopLoss: chosen.stopLoss,
     buffer,
@@ -601,16 +556,6 @@ export function buildInstitutionalSignal(
       : input.timeframe === "15m"
         ? input.candles
         : [];
-  const m30 =
-    input.m30Candles && input.m30Candles.length >= 20
-      ? input.m30Candles
-      : input.timeframe === "30m"
-        ? input.candles
-        : [];
-  const h1 =
-    input.h1Candles && input.h1Candles.length >= 20 ? input.h1Candles : [];
-  const h4 =
-    input.h4Candles && input.h4Candles.length >= 20 ? input.h4Candles : [];
 
   if (!m15.length && !m5.length) {
     return {
@@ -623,19 +568,14 @@ export function buildInstitutionalSignal(
     return { setup: null, reason: "Current price is not valid.", notes: [] };
   }
 
-  // -------- MTF direction: 4H → M15 → USD → 5m --------
+  // -------- MTF context (for bias only — we no longer filter zones by bias) --------
   let h4Trend = "neutral";
-  if (h4.length) {
+  if (input.h4Candles && input.h4Candles.length >= 20) {
     h4Trend = String(
-      (mtf?.h4Structure ?? detectMarketStructure(h4)).trend ?? "neutral",
+      (mtf?.h4Structure ?? detectMarketStructure(input.h4Candles)).trend ??
+        "neutral",
     );
   }
-
-  const usdStrength = mtf?.usdStrength ?? null;
-  const usdRole = pairHasUsd(pair);
-  const usdDirection = usdStrength
-    ? directionFromUsdStrength(pair, usdStrength.bias)
-    : null;
 
   const m15Trend = m15.length
     ? String(
@@ -643,252 +583,114 @@ export function buildInstitutionalSignal(
       )
     : "neutral";
 
-  const h4Dir = directionFromTrend(h4Trend);
-  const m15Dir = directionFromTrend(m15Trend);
-
-  let direction: SignalDirection;
-  let directionSource: "H4" | "usd-strength" | "M15" | "M5-momentum" | "OB-flip";
-
-  if (h4Dir) {
-    direction = h4Dir;
-    directionSource = "H4";
-  } else if (m15Dir) {
-    direction = m15Dir;
-    directionSource = "M15";
-  } else if (usdDirection) {
-    direction = usdDirection;
-    directionSource = "usd-strength";
-  } else {
-    const ref = m5.length ? m5 : m15.length ? m15 : input.candles;
-    const last = ref[ref.length - 1];
-    direction = last.close >= last.open ? "long" : "short";
-    directionSource = "M5-momentum";
-  }
-
   const atr5 = m5.length ? calcATR(m5, 14) : 0;
   const atr15 = m15.length ? calcATR(m15, 14) : 0;
-  const refAtr5 = atr5 || atr15 || calcATR(input.candles, 14);
   const refAtr15 = atr15 || atr5 || calcATR(input.candles, 14);
 
-  const detectedOBs = detectUnmitigatedOBs(m15, refAtr15);
-  const untouchedOBs = detectedOBs.filter((o) => !o.touched && !o.mitigated);
-  const touchedCount = detectedOBs.length - untouchedOBs.length;
+  // -------- S&D zones from chart (m15 first, then h1) --------
+  const zones15 = extractSDZones(mtf?.m15Zones, m15);
+  const zonesH1 = extractSDZones(mtf?.h1Zones, input.h1Candles ?? []);
+  const zonesAll = [...zones15, ...zonesH1];
 
   const warnings: string[] = [];
-  if (touchedCount > 0) {
-    warnings.push(
-      `ℹ️ ${touchedCount} OB(s) rejected — already retested (touched after CHoCH/BOS)`,
-    );
-  }
-  const maxDist = Math.max(refAtr15 * spec.maxEntryAtrMul, spec.maxEntryAbs);
 
-  // Try the bias direction first
-  let selected = chooseBestOB({
-    direction,
+  // 1) STRICT: untouched S&D zones, price strictly on correct side, LIMIT only
+  let selected = chooseBestZone({
     currentPrice,
-    obs: detectedOBs,
+    zones: zonesAll,
     atrTf: refAtr15,
     spec,
-    maxDist,
+    m15,
+    strictUntouched: true,
   });
 
-  // Try the opposite direction
+  // 2) Relaxed: any S&D zone on correct side (touched allowed) — still LIMIT
   if (!selected) {
-    const altDir: SignalDirection = direction === "long" ? "short" : "long";
-    const altSelected = chooseBestOB({
-      direction: altDir,
+    selected = chooseBestZone({
       currentPrice,
-      obs: detectedOBs,
+      zones: zonesAll,
       atrTf: refAtr15,
       spec,
-      maxDist,
-    });
-    if (altSelected) {
-      selected = altSelected;
-      direction = altDir;
-      directionSource = "M15";
-      warnings.push(
-        `ℹ️ Direction flipped to ${altDir.toUpperCase()} — no UNTOUCHED OB in bias direction within ${roundToPair(spec, maxDist)}, opposite untouched OB found`,
-      );
-    }
-  }
-
-  // Try the bias direction again with no distance cap
-  if (!selected) {
-    selected = chooseBestOB({
-      direction,
-      currentPrice,
-      obs: detectedOBs,
-      atrTf: refAtr15,
-      spec,
-      maxDist: Infinity,
+      m15,
+      strictUntouched: false,
     });
     if (selected) {
       warnings.push(
-        `⚠️ UNTOUCHED OB far from price (${roundToPair(spec, selected.distance)}) — distance cap relaxed`,
+        `⚠️ No untouched S&D zone on correct side — relaxed to nearest touched S&D zone (still LIMIT)`,
       );
     }
   }
 
-  // Try the opposite direction with no distance cap
-  if (!selected) {
-    const altDir: SignalDirection = direction === "long" ? "short" : "long";
-    selected = chooseBestOB({
-      direction: altDir,
-      currentPrice,
-      obs: detectedOBs,
-      atrTf: refAtr15,
-      spec,
-      maxDist: Infinity,
-    });
-    if (selected) {
-      direction = altDir;
-      directionSource = "M15";
-      warnings.push(
-        `⚠️ Direction flipped to ${altDir.toUpperCase()} and distance cap relaxed — nearest untouched OB far from price`,
-      );
-    }
-  }
-
-  // Last resort: flip direction to match OB side — pick the nearest untouched OB
-  // regardless of side, then re-derive direction from the OB type.
-  if (!selected) {
-    const anyUntouched = untouchedOBs.slice().sort(
-      (a, b) =>
-        Math.abs(
-          currentPrice -
-            (a.type === "bullish" ? a.top : a.bottom),
-        ) -
-        Math.abs(
-          currentPrice -
-            (b.type === "bullish" ? b.top : b.bottom),
-        ),
-    );
-    if (anyUntouched.length > 0) {
-      const ob = anyUntouched[0];
-      const wantType = ob.type;
-      const buffer = Math.max(refAtr15 * spec.obBufferAtrMul, spec.obBufferAbs);
-      const entry = wantType === "bullish" ? ob.top + buffer : ob.bottom - buffer;
-      const stopLoss = wantType === "bullish" ? ob.bottom - buffer : ob.top + buffer;
-      const flippedDir: SignalDirection = wantType === "bullish" ? "long" : "short";
-      selected = {
-        ob,
-        entry,
-        stopLoss,
-        buffer,
-        distance: Math.abs(currentPrice - entry),
-        notes: [
-          `OB: UNTOUCHED ${wantType} ${ob.type === "bullish" ? "demand" : "supply"} ${roundToPair(spec, ob.bottom)} – ${roundToPair(spec, ob.top)}`,
-          `Forced entry on the OB side — direction set to ${flippedDir.toUpperCase()}`,
-          `Entry = OB ${wantType === "bullish" ? "top + buffer" : "bottom − buffer"} = ${roundToPair(spec, entry)}`,
-          `SL = OB ${wantType === "bullish" ? "bottom − buffer" : "top + buffer"} = ${roundToPair(spec, stopLoss)}`,
-        ],
-      };
-      direction = flippedDir;
-      directionSource = "OB-flip";
-      warnings.push(
-        `⚠️ Direction set to ${flippedDir.toUpperCase()} — nearest untouched OB is ${wantType}, entry flipped to the OB side`,
-      );
-    }
-  }
-
-  // Synthetic fallback (5-candle 15m range) — always available if 15m candles exist
+  // 3) Synthetic S&D fallback from last 30 candles — still LIMIT, labelled
   let synthetic = false;
   if (!selected) {
-    const wantType = direction === "long" ? "bullish" : "bearish";
-    const window = m15.slice(-5);
+    const window = m15.slice(-30);
     if (window.length < 5) {
       return {
         setup: null,
-        reason: "Not enough 15m candles to derive an OB or fallback.",
+        reason: "Not enough 15m candles to derive an S&D zone.",
         notes: [],
       };
     }
-    const obTop = Math.max(...window.map((c) => c.high));
-    const obBottom = Math.min(...window.map((c) => c.low));
+    const zoneHigh = Math.max(...window.map((c) => c.high));
+    const zoneLow = Math.min(...window.map((c) => c.low));
     const buffer = Math.max(refAtr15 * spec.obBufferAtrMul, spec.obBufferAbs);
-    const entry =
-      direction === "long" ? obTop + buffer : obBottom - buffer;
-    const stopLoss =
-      direction === "long" ? obBottom - buffer : obTop + buffer;
 
-    const fallbackOb: DetectedOB = {
-      type: wantType,
-      top: obTop,
-      bottom: obBottom,
-      formedAt: window[window.length - 1].time,
-      formedAtIdx: m15.length - 1,
-      swingHigh: obTop,
-      swingLow: obBottom,
-      breakIdx: m15.length - 1,
-      touched: false,
-      touchedCount: 0,
+    // Choose side based on where price sits relative to the synthetic range
+    const isBuy = currentPrice > (zoneHigh + zoneLow) / 2;
+    const synZone: SDZoneCandidate = {
+      type: isBuy ? "demand" : "supply",
+      top: zoneHigh,
+      bottom: zoneLow,
+      formedAt: window[0].time,
+      source: "S&D",
+      untouched: true,
+      touchCount: 0,
       firstTouchIdx: null,
-      mitigated: false,
-      rangeAtrRatio: (obTop - obBottom) / (refAtr15 || 1),
-      displacedAtrRatio: 0,
     };
+    const swingLow = findRecentSwingLow(m15);
+    const swingHigh = findRecentSwingHigh(m15);
+    const entry = isBuy ? zoneHigh + buffer : zoneLow - buffer;
+    const slBase = isBuy
+      ? swingLow != null
+        ? swingLow
+        : zoneLow
+      : swingHigh != null
+        ? swingHigh
+        : zoneHigh;
+    const stopLoss = isBuy ? slBase - buffer : slBase + buffer;
+
     selected = {
-      ob: fallbackOb,
+      zone: synZone,
+      direction: isBuy ? "long" : "short",
       entry,
       stopLoss,
       buffer,
       distance: Math.abs(currentPrice - entry),
       notes: [
-        `⚠️ No UNTOUCHED OB found — using 5-candle 15m range as synthetic OB`,
+        `⚠️ No S&D zone from chart usable — using synthetic 30-candle S&D range (${roundToPair(spec, zoneLow)} – ${roundToPair(spec, zoneHigh)})`,
+        `Entry = zone ${isBuy ? "top + buffer" : "bottom − buffer"} = ${roundToPair(spec, entry)}`,
+        `SL = recent swing ${isBuy ? "low − buffer" : "high + buffer"} = ${roundToPair(spec, stopLoss)}`,
       ],
     };
     synthetic = true;
+    warnings.push(
+      "⚠️ Synthetic S&D fallback — no chart S&D zone on correct side; consider skipping",
+    );
   }
 
-  const ob = selected.ob;
-  const obType = ob.type;
-  const finalDir: SignalDirection = obType === "bullish" ? "long" : "short";
-  if (finalDir !== direction) {
-    direction = finalDir;
-    directionSource = "OB-flip";
-  }
+  // -------- LIMIT ONLY — never STOP --------
+  const direction: SignalDirection = selected.direction;
+  const orderType: OrderType = "limit";
+  const signalLabel: SignalLabel =
+    direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
 
-  // ===== EXACT MT5 PRICES: round entry & SL to pair decimals FIRST =====
-  // SL = OB edge ± buffer, identical to the OB buffer line, never recalculated.
+  // -------- EXACT MT5 PRICES --------
   const entryE = roundToPair(spec, selected.entry);
   const stopLossE = roundToPair(spec, selected.stopLoss);
   const buffer = selected.buffer;
 
-  // ===== ORDER TYPE: LIMIT vs STOP by entry side vs current price =====
-  //   Bullish OB → long:  entry <  price = BUY LIMIT , entry >= price = BUY STOP
-  //   Bearish OB → short: entry >  price = SELL LIMIT, entry <= price = SELL STOP
-  const isBuySide = ob.type === "bullish";
-  direction = isBuySide ? "long" : "short";
-
-  let orderType: OrderType;
-  let signalLabel: SignalLabel;
-  if (isBuySide) {
-    if (entryE < currentPrice) {
-      orderType = "limit";
-      signalLabel = "BUY LIMIT";
-    } else {
-      orderType = "stop";
-      signalLabel = "BUY STOP";
-      warnings.push(
-        `ℹ️ BUY STOP — bullish OB entry ${entryE} is at/above price ${roundToPair(spec, currentPrice)}`,
-      );
-    }
-  } else {
-    if (entryE > currentPrice) {
-      orderType = "limit";
-      signalLabel = "SELL LIMIT";
-    } else {
-      orderType = "stop";
-      signalLabel = "SELL STOP";
-      warnings.push(
-        `ℹ️ SELL STOP — bearish OB entry ${entryE} is at/below price ${roundToPair(spec, currentPrice)}`,
-      );
-    }
-  }
-
-  // -------- FIXED R-MULTIPLE TARGETS: 1.5R / 2.0R / 3.5R / 6.0R --------
-  // Computed from the ROUNDED entry & SL, then rounded again → exact MT5 digits.
+  // -------- TPs from ROUNDED entry & SL, then rounded again --------
   const rData = buildRMultipleData(direction, entryE, stopLossE);
   const tp1 = roundToPair(spec, rData.tp1);
   const tp2 = roundToPair(spec, rData.tp2);
@@ -921,50 +723,34 @@ export function buildInstitutionalSignal(
     (direction === "long" && m15Trend === "bullish") ||
     (direction === "short" && m15Trend === "bearish");
 
-  const usdAligned =
-    !usdRole || !usdStrength
-      ? true
-      : usdDirection != null && usdDirection === direction;
-
-  const obQuality = (() => {
-    let s = 50;
+  const z = selected.zone;
+  const zoneQuality = (() => {
+    let s = 55;
     if (!synthetic) s += 15;
-    if (ob.rangeAtrRatio >= 0.6) s += 10;
-    if (ob.displacedAtrRatio >= 1.0) s += 10;
+    if (z.untouched) s += 15;
     if (m15Aligned) s += 10;
     if (sessionGood) s += 5;
-    if (directionSource === "H4") s += 10;
     if (synthetic) s -= 25;
-    if (!synthetic && ob.touchedCount === 0) s += 5;
     return Math.max(0, Math.min(100, s));
   })();
 
-  const score = obQuality;
+  const score = zoneQuality;
   let confidence: Confidence;
   if (score >= 75 && !synthetic) confidence = "HIGH";
   else if (score >= 55) confidence = "MEDIUM";
   else confidence = "WEAK";
 
-  if (synthetic) {
-    warnings.push(
-      "⚠️ Synthetic fallback OB — no untouched OB exists on 15m; consider skipping",
-    );
-  }
-  if (directionSource !== "H4") {
-    warnings.push(`ℹ️ Bias source: ${directionSource}`);
-  }
-
-  const slNote = `OB ${ob.type === "bullish" ? "bottom − buffer" : "top + buffer"} · buffer = max(${spec.obBufferAtrMul}×ATR15, ${spec.obBufferAbs}) = ${roundToPair(spec, buffer)} · EXACT (no floor/cap)`;
+  const slNote = `SL = recent swing ${direction === "long" ? "low − buffer" : "high + buffer"} · buffer = max(${spec.obBufferAtrMul}×ATR15, ${spec.obBufferAbs}) = ${roundToPair(spec, buffer)}`;
   const lastTimeCandle = m15[m15.length - 1];
 
   const microZone: SupplyDemandZone = {
     type: direction === "long" ? "demand" : "supply",
-    top: roundToPair(spec, ob.top),
-    bottom: roundToPair(spec, ob.bottom),
+    top: roundToPair(spec, z.top),
+    bottom: roundToPair(spec, z.bottom),
     index: 0,
-    formedAt: ob.formedAt,
-    swingHigh: ob.swingHigh,
-    swingLow: ob.swingLow,
+    formedAt: z.formedAt,
+    swingHigh: z.top,
+    swingLow: z.bottom,
     distanceToPrice: 0,
     atZone: true,
   } as SupplyDemandZone;
@@ -989,20 +775,20 @@ export function buildInstitutionalSignal(
       confidence,
       score,
       notes: [
-        `LUXALGO SMC-CLONE OB ENGINE — UNTOUCHED order blocks only · SL = EXACT OB edge ± buffer · LIMIT/STOP auto`,
+        `S&D ZONE ENGINE — LIMIT ONLY (BUY LIMIT on demand, SELL LIMIT on supply) · untouched zone required (relaxed only if none) · SL = swing ± buffer`,
         `Targets: TP1 = 1.5×SL · TP2 = 2.0×SL · TP3 = 3.5×SL · TP4 = 6.0×SL`,
         `Asset class: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals}`,
-        `Bias: 4H ${h4Trend.toUpperCase()} (${directionSource}) · M15 ${m15Trend.toUpperCase()}${m15Aligned ? " ✓" : " ✗"} · Session ${session}${sessionGood ? " ✓" : " ✗"}`,
-        `OB: ${ob.type.toUpperCase()} ${roundToPair(spec, ob.bottom)} – ${roundToPair(spec, ob.top)} · UNTOUCHED=${!ob.touched} · touchedCount=${ob.touchedCount} · mitigated=${ob.mitigated} · rangeATR=${(ob.rangeAtrRatio * 100).toFixed(0)}% · displacedATR=${(ob.displacedAtrRatio * 100).toFixed(0)}%`,
+        `Bias context: 4H ${h4Trend.toUpperCase()} · M15 ${m15Trend.toUpperCase()}${m15Aligned ? " ✓" : " ✗"} · Session ${session}${sessionGood ? " ✓" : " ✗"}`,
+        `Zone: ${z.type.toUpperCase()} ${roundToPair(spec, z.bottom)} – ${roundToPair(spec, z.top)} · UNTOUCHED=${z.untouched} · touchCount=${z.touchCount}`,
         ...selected.notes,
-        `Entry = OB ${ob.type === "bullish" ? "top + buffer" : "bottom − buffer"} = ${entryE} (dist ${roundToPair(spec, selected.distance)} from price ${roundToPair(spec, currentPrice)})`,
+        `Entry = ${entryE} (dist ${roundToPair(spec, selected.distance)} from price ${roundToPair(spec, currentPrice)})`,
         `SL = ${stopLossE} (${slNote})`,
         `TP1 = entry ± 1.5×risk = ${tp1}`,
         `TP2 = entry ± 2.0×risk = ${tp2}`,
         `TP3 = entry ± 3.5×risk = ${tp3}`,
         `TP4 = entry ± 6.0×risk = ${tp4}`,
         `R:R → TP1 ${riskReward[0]} · TP2 ${riskReward[1]} · TP3 ${riskReward[2]} · TP4 ${riskReward[3]}`,
-        `Score: OB quality ${score}/100 · ${confidence}`,
+        `Score: S&D zone quality ${score}/100 · ${confidence}`,
         ...warnings,
       ],
       zone: microZone,
@@ -1025,50 +811,43 @@ export function buildInstitutionalSignal(
       },
       setupStatus: "ready",
       institutional: {
-        engine: "luxalgo-smc-ob-clone",
-        untouchedOBOnly: true,
+        engine: "sd-zone-limit-only",
+        zoneSource: "S&D",
+        untouchedZoneOnly: true,
         synthetic,
         assetClass: spec.cls,
         pipSize: spec.pipSize,
         decimals: spec.decimals,
-        ob: {
-          type: ob.type,
-          top: roundToPair(spec, ob.top),
-          bottom: roundToPair(spec, ob.bottom),
-          formedAt: ob.formedAt,
-          breakIdx: ob.breakIdx,
-          touched: ob.touched,
-          touchedCount: ob.touchedCount,
-          firstTouchIdx: ob.firstTouchIdx,
-          mitigated: ob.mitigated,
-          rangeAtrRatio: ob.rangeAtrRatio,
-          displacedAtrRatio: ob.displacedAtrRatio,
+        zone: {
+          type: z.type,
+          top: roundToPair(spec, z.top),
+          bottom: roundToPair(spec, z.bottom),
+          formedAt: z.formedAt,
+          untouched: z.untouched,
+          touchCount: z.touchCount,
+          firstTouchIdx: z.firstTouchIdx,
         },
         obBuffer: roundToPair(spec, buffer),
-        directionSource,
+        direction,
+        orderType,
+        signalLabel,
+        slExact: stopLossE,
         h4Trend,
         m15Trend,
         m15Aligned,
-        usdAligned,
         sniperMode: mode,
         tpMethod: "fixed-r-multiple",
         tpMultiples: [1.5, 2.0, 3.5, 6.0],
-        rejectedTouchedOBCount: touchedCount,
-        orderType,
-        entrySide:
-          entryE < currentPrice ? "below" : entryE > currentPrice ? "above" : "equal",
-        slExact: stopLossE,
         confidenceFactors: {
-          h4Bias: directionSource === "H4",
           m15Aligned,
           sessionGood,
           synthetic,
-          obQuality,
-          untouched: !ob.touched,
+          zoneQuality,
+          untouched: z.untouched,
         },
       },
     },
-    reason: `LUXALGO SMC OB [${spec.cls.toUpperCase()}]: 4H ${h4Trend.toUpperCase()} → ${direction.toUpperCase()} · ${signalLabel} @ ${entryE} (UNTOUCHED OB ${ob.type} ${roundToPair(spec, ob.bottom)}–${roundToPair(spec, ob.top)}) · SL ${stopLossE} · TP1 ${tp1} (1.5R) / TP2 ${tp2} (2R) / TP3 ${tp3} (3.5R) / TP4 ${tp4} (6R) · ${confidence} (${score}/100)`,
+    reason: `S&D ZONE [${spec.cls.toUpperCase()}]: ${direction.toUpperCase()} · ${signalLabel} @ ${entryE} (${z.type} ${roundToPair(spec, z.bottom)}–${roundToPair(spec, z.top)}, UNTOUCHED=${z.untouched}) · SL ${stopLossE} (swing ± buffer) · TP1 ${tp1} (1.5R) / TP2 ${tp2} (2R) / TP3 ${tp3} (3.5R) / TP4 ${tp4} (6R) · ${confidence} (${score}/100)`,
     notes: warnings,
   };
 }
