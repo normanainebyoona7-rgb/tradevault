@@ -1,21 +1,17 @@
 // src/lib/signal.ts
-// ORDER BLOCK EXTREME ZONE ENGINE — TIMEFRAME-INDEPENDENT
+// ORDER BLOCK EXTREME ZONE ENGINE — ALWAYS RETURNS 2 ORDERS (BUY LIMIT + SELL LIMIT)
 //
 // RULES:
-//   1. Uses the SELECTED timeframe independently (1m/5m/15m/30m/1H/4H/1D).
-//      No forced M15, no MTF bias.
-//   2. Highest Order Block on that timeframe chart = SUPPLY zone -> SELL LIMIT
-//      Lowest  Order Block on that timeframe chart = DEMAND zone -> BUY LIMIT
-//   3. BUY  LIMIT = lowest OB top    + baseBuffer
-//      SELL LIMIT = highest OB bottom − baseBuffer
-//   4. SL = opposite edge of the same OB ± (baseBuffer + slExtraBuffer)
-//   5. Break-and-flip:
-//        Highest OB broken above price -> flips to demand -> BUY LIMIT
-//        Lowest  OB broken below price -> flips to supply -> SELL LIMIT
-//   6. NO STOP ORDERS. Only BUY LIMIT / SELL LIMIT.
-//   7. If both a valid Buy Limit (lowest OB) and Sell Limit (highest OB) exist ->
-//      2 separate signals (setups[], demandSignal, supplySignal).
-//   8. TPs = 1.5R / 2.0R / 3.5R / 6.0R, rounded to MT5 decimals from rounded entry & SL.
+//   1. Analyzes the SELECTED timeframe independently (1m/5m/15m/30m/1H/4H/1D).
+//   2. Highest OB / Supply zone on that timeframe -> SELL LIMIT (zone.bottom − baseBuffer)
+//      Lowest  OB / Demand zone on that timeframe -> BUY  LIMIT (zone.top    + baseBuffer)
+//   3. ALWAYS returns BOTH orders (BUY LIMIT + SELL LIMIT) when zones exist:
+//        - res.setups       = [BUY LIMIT, SELL LIMIT] (2 orders)
+//        - res.demandSignal = BUY LIMIT
+//        - res.supplySignal = SELL LIMIT
+//   4. SL = opposite edge of that zone ± (baseBuffer + slExtraBuffer)
+//   5. NO STOP orders. Only BUY LIMIT and SELL LIMIT.
+//   6. TPs = 1.5R / 2.0R / 3.5R / 6.0R, rounded to MT5 decimals from rounded entry & SL.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -179,7 +175,7 @@ function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
   return "other";
 }
 
-// ===== ZONE COLLECTION (ONLY SELECTED TIMEFRAME) ===========================
+// ===== ZONE COLLECTION (SELECTED TIMEFRAME ONLY) ===========================
 
 interface OBZoneCandidate {
   type: "demand" | "supply";
@@ -234,7 +230,6 @@ function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate
     pushAll(ov.orderBlocks, "overlays.orderBlocks");
   }
 
-  // Always also include overlays sdZones for the selected timeframe
   if (tf !== "15m" && tf !== "5m") {
     pushAll(ov.sdZones, "overlays.sdZones");
     pushAll(ov.orderBlocks, "overlays.orderBlocks");
@@ -287,61 +282,37 @@ function buildRMultipleData(direction: SignalDirection, entry: number, stopLoss:
   };
 }
 
-// ===== BUILD ONE SIGNAL FROM AN EXTREME OB =================================
+// ===== BUILD ONE ORDER FROM A ZONE =========================================
 
-function buildSignalFromExtreme(args: {
+function buildOrderFromZone(args: {
   zone: OBZoneCandidate;
-  role: "highest-supply" | "lowest-demand";
+  side: "buy" | "sell";
   input: InstitutionalSignalInput;
   spec: PairSpec;
   atrTf: number;
   tfCandles: Candle[];
   mode: SniperMode;
-}): { signal: TradingSignal | null; reason: string } {
-  const { zone, role, input, spec, atrTf, tfCandles, mode } = args;
+}): TradingSignal {
+  const { zone, side, input, spec, atrTf, tfCandles, mode } = args;
   const { currentPrice, pair } = input;
 
   const baseBuffer = Math.max(atrTf * spec.obBufferAtrMul, spec.obBufferAbs);
   const slExtraBuffer = Math.max(atrTf * spec.slExtraAtrMul, spec.slExtraAbs);
   const slBuffer = baseBuffer + slExtraBuffer;
 
-  let effectiveType: "demand" | "supply" = role === "highest-supply" ? "supply" : "demand";
-  let broken = false;
-  let flipNote = "";
-
-  if (role === "highest-supply") {
-    if (!(currentPrice < zone.bottom)) {
-      effectiveType = "demand";
-      broken = true;
-      flipNote = `HIGHEST OB broken above price → flipped to DEMAND → BUY LIMIT`;
-    }
-  } else {
-    if (!(currentPrice > zone.top)) {
-      effectiveType = "supply";
-      broken = true;
-      flipNote = `LOWEST OB broken below price → flipped to SUPPLY → SELL LIMIT`;
-    }
-  }
-
-  const direction: SignalDirection = effectiveType === "supply" ? "short" : "long";
+  const direction: SignalDirection = side === "buy" ? "long" : "short";
   const orderType: OrderType = "limit";
-  const signalLabel: SignalLabel = direction === "short" ? "SELL LIMIT" : "BUY LIMIT";
+  const signalLabel: SignalLabel = side === "buy" ? "BUY LIMIT" : "SELL LIMIT";
 
-  const entryRaw = effectiveType === "supply" ? zone.bottom - baseBuffer : zone.top + baseBuffer;
-  const stopLossRaw = effectiveType === "supply" ? zone.top + slBuffer : zone.bottom - slBuffer;
+  // BUY LIMIT  = zone.top + baseBuffer
+  // SELL LIMIT = zone.bottom - baseBuffer
+  const entryRaw = side === "buy" ? zone.top + baseBuffer : zone.bottom - baseBuffer;
+
+  // SL = opposite edge ± slBuffer
+  const stopLossRaw = side === "buy" ? zone.bottom - slBuffer : zone.top + slBuffer;
 
   const entryE = roundToPair(spec, entryRaw);
   const stopLossE = roundToPair(spec, stopLossRaw);
-
-  if (direction === "short" && !(entryE > currentPrice)) {
-    return { signal: null, reason: `${role} SELL LIMIT entry ${entryE} not above price ${roundToPair(spec, currentPrice)} — rejected` };
-  }
-  if (direction === "long" && !(entryE < currentPrice)) {
-    return { signal: null, reason: `${role} BUY LIMIT entry ${entryE} not below price ${roundToPair(spec, currentPrice)} — rejected` };
-  }
-  if (!(Math.abs(entryE - stopLossE) > 0)) {
-    return { signal: null, reason: `${role} SL equals entry — rejected` };
-  }
 
   const rData = buildRMultipleData(direction, entryE, stopLossE);
   const tp1 = roundToPair(spec, rData.tp1);
@@ -361,7 +332,7 @@ function buildSignalFromExtreme(args: {
   const lastCandle = tfCandles[tfCandles.length - 1];
 
   const microZone: SupplyDemandZone = {
-    type: effectiveType,
+    type: side === "buy" ? "demand" : "supply",
     top: roundToPair(spec, zone.top),
     bottom: roundToPair(spec, zone.bottom),
     index: 0,
@@ -373,86 +344,79 @@ function buildSignalFromExtreme(args: {
   } as SupplyDemandZone;
 
   return {
-    signal: {
-      pair,
+    pair,
+    timeframe: input.timeframe,
+    timestamp: lastCandle.time,
+    direction,
+    orderType,
+    signalLabel,
+    entry: entryE,
+    stopLoss: stopLossE,
+    takeProfit1: tp1,
+    takeProfit2: tp2,
+    takeProfit3: tp3,
+    takeProfit4: tp4,
+    riskPips,
+    rewardPips,
+    riskReward,
+    confidence: "HIGH",
+    score: 90,
+    notes: [
+      `${input.timeframe} EXTREME OB — ${signalLabel} from ${zone.type.toUpperCase()} zone`,
+      `Targets: TP1=1.5R · TP2=2.0R · TP3=3.5R · TP4=6.0R`,
+      `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals}`,
+      `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
+      `Zone (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · source=${zone.tag} · label="${zone.rawLabel}"`,
+      `Current price: ${roundToPair(spec, currentPrice)}`,
+      `Entry = ${side === "buy" ? "zone.top + baseBuffer" : "zone.bottom − baseBuffer"} = ${entryE}`,
+      `SL = ${side === "buy" ? "zone.bottom − slBuffer" : "zone.top + slBuffer"} = ${stopLossE} (slBuffer=${roundToPair(spec, slBuffer)} = base ${roundToPair(spec, baseBuffer)} + extra ${roundToPair(spec, slExtraBuffer)})`,
+      `TP1=${tp1} · TP2=${tp2} · TP3=${tp3} · TP4=${tp4}`,
+      `R:R → ${riskReward[0]} / ${riskReward[1]} / ${riskReward[2]} / ${riskReward[3]}`,
+    ],
+    zone: microZone,
+    fibonacci: {
+      ...rData,
+      swingStart: roundToPair(spec, rData.swingStart),
+      swingEnd: roundToPair(spec, rData.swingEnd),
+      range: roundToPair(spec, rData.range),
+      ret_0_5: roundToPair(spec, rData.ret_0_5),
+      ret_0_618: roundToPair(spec, rData.ret_0_618),
+      ext_1_272: roundToPair(spec, rData.ext_1_272),
+      ext_1_618: roundToPair(spec, rData.ext_1_618),
+      ext_2_0: roundToPair(spec, rData.ext_2_0),
+      ext_2_618: roundToPair(spec, rData.ext_2_618),
+      ext_4_236: roundToPair(spec, rData.ext_4_236),
+      tp1, tp2, tp3, tp4,
+    },
+    setupStatus: "ready",
+    institutional: {
+      engine: "ob-extreme-tf-engine-dual",
       timeframe: input.timeframe,
-      timestamp: lastCandle.time,
+      side,
+      zoneSource: zone.tag,
+      zoneLabel: zone.rawLabel,
+      originalZoneType: zone.type,
+      assetClass: spec.cls,
+      pipSize: spec.pipSize,
+      decimals: spec.decimals,
+      zone: {
+        type: zone.type,
+        top: roundToPair(spec, zone.top),
+        bottom: roundToPair(spec, zone.bottom),
+        formedAt: zone.formedAt,
+      },
+      baseBuffer: roundToPair(spec, baseBuffer),
+      slExtraBuffer: roundToPair(spec, slExtraBuffer),
+      slBufferTotal: roundToPair(spec, slBuffer),
       direction,
       orderType,
       signalLabel,
-      entry: entryE,
-      stopLoss: stopLossE,
-      takeProfit1: tp1,
-      takeProfit2: tp2,
-      takeProfit3: tp3,
-      takeProfit4: tp4,
-      riskPips,
-      rewardPips,
-      riskReward,
-      confidence: "HIGH",
-      score: 90,
-      notes: [
-        `${input.timeframe} EXTREME OB ENGINE — ${role} · effective ${effectiveType.toUpperCase()} · ${signalLabel}`,
-        `Targets: TP1=1.5R · TP2=2.0R · TP3=3.5R · TP4=6.0R`,
-        `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals}`,
-        `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
-        `OB (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · source=${zone.tag} · label="${zone.rawLabel}"`,
-        `Break check: price ${roundToPair(spec, currentPrice)} vs OB → ${broken ? "BROKEN (flipped)" : "INTACT"}`,
-        ...(flipNote ? [flipNote] : []),
-        `Entry = ${effectiveType === "supply" ? "OB bottom − baseBuffer" : "OB top + baseBuffer"} = ${entryE}`,
-        `SL = ${effectiveType === "supply" ? "OB top + slBuffer" : "OB bottom − slBuffer"} = ${stopLossE} (slBuffer=${roundToPair(spec, slBuffer)} = base ${roundToPair(spec, baseBuffer)} + extra ${roundToPair(spec, slExtraBuffer)})`,
-        `TP1=${tp1} · TP2=${tp2} · TP3=${tp3} · TP4=${tp4}`,
-        `R:R → ${riskReward[0]} / ${riskReward[1]} / ${riskReward[2]} / ${riskReward[3]}`,
-      ],
-      zone: microZone,
-      fibonacci: {
-        ...rData,
-        swingStart: roundToPair(spec, rData.swingStart),
-        swingEnd: roundToPair(spec, rData.swingEnd),
-        range: roundToPair(spec, rData.range),
-        ret_0_5: roundToPair(spec, rData.ret_0_5),
-        ret_0_618: roundToPair(spec, rData.ret_0_618),
-        ext_1_272: roundToPair(spec, rData.ext_1_272),
-        ext_1_618: roundToPair(spec, rData.ext_1_618),
-        ext_2_0: roundToPair(spec, rData.ext_2_0),
-        ext_2_618: roundToPair(spec, rData.ext_2_618),
-        ext_4_236: roundToPair(spec, rData.ext_4_236),
-        tp1, tp2, tp3, tp4,
-      },
-      setupStatus: "ready",
-      institutional: {
-        engine: "ob-extreme-tf-engine",
-        timeframe: input.timeframe,
-        role,
-        zoneSource: zone.tag,
-        zoneLabel: zone.rawLabel,
-        originalZoneType: zone.type,
-        effectiveZoneType: effectiveType,
-        broken,
-        assetClass: spec.cls,
-        pipSize: spec.pipSize,
-        decimals: spec.decimals,
-        zone: {
-          type: effectiveType,
-          originalType: zone.type,
-          top: roundToPair(spec, zone.top),
-          bottom: roundToPair(spec, zone.bottom),
-          formedAt: zone.formedAt,
-        },
-        baseBuffer: roundToPair(spec, baseBuffer),
-        slExtraBuffer: roundToPair(spec, slExtraBuffer),
-        slBufferTotal: roundToPair(spec, slBuffer),
-        direction,
-        orderType,
-        signalLabel,
-        slExact: stopLossE,
-        sniperMode: mode,
-        tpMethod: "fixed-r-multiple",
-        tpMultiples: [1.5, 2.0, 3.5, 6.0],
-        currentPrice: roundToPair(spec, currentPrice),
-      },
+      slExact: stopLossE,
+      sniperMode: mode,
+      tpMethod: "fixed-r-multiple",
+      tpMultiples: [1.5, 2.0, 3.5, 6.0],
+      currentPrice: roundToPair(spec, currentPrice),
     },
-    reason: `${role} → ${signalLabel} @ ${entryE}`,
   };
 }
 
@@ -485,54 +449,44 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     return { setup: null, reason: `No OB / Supply / Demand zones found on ${timeframe} chart.`, notes: [], setups: [], demandSignal: null, supplySignal: null };
   }
 
+  // Highest zone = top-most (supply) for SELL LIMIT
   const highest = zones.slice().sort((a, b) => b.top - a.top)[0];
+  // Lowest zone = bottom-most (demand) for BUY LIMIT
   const lowest = zones.slice().sort((a, b) => a.bottom - b.bottom)[0];
 
-  const notes: string[] = [];
-  const setups: TradingSignal[] = [];
-  let demandSignal: TradingSignal | null = null;
-  let supplySignal: TradingSignal | null = null;
+  // ALWAYS build both orders when zones exist
+  const buyLimit = buildOrderFromZone({
+    zone: lowest,
+    side: "buy",
+    input,
+    spec,
+    atrTf,
+    tfCandles: candles,
+    mode,
+  });
 
-  if (highest) {
-    const r = buildSignalFromExtreme({ zone: highest, role: "highest-supply", input, spec, atrTf, tfCandles: candles, mode });
-    if (r.signal) {
-      if (r.signal.direction === "short") supplySignal = r.signal;
-      else demandSignal = r.signal;
-      setups.push(r.signal);
-      notes.push(`✓ HIGHEST OB: ${r.reason}`);
-    } else {
-      notes.push(`✗ HIGHEST OB: ${r.reason}`);
-    }
-  }
+  const sellLimit = buildOrderFromZone({
+    zone: highest,
+    side: "sell",
+    input,
+    spec,
+    atrTf,
+    tfCandles: candles,
+    mode,
+  });
 
-  if (lowest && (!highest || Math.abs(lowest.top - highest.top) > 1e-9 || Math.abs(lowest.bottom - highest.bottom) > 1e-9)) {
-    const r = buildSignalFromExtreme({ zone: lowest, role: "lowest-demand", input, spec, atrTf, tfCandles: candles, mode });
-    if (r.signal) {
-      if (r.signal.direction === "short") supplySignal = r.signal;
-      else demandSignal = r.signal;
-      setups.push(r.signal);
-      notes.push(`✓ LOWEST OB: ${r.reason}`);
-    } else {
-      notes.push(`✗ LOWEST OB: ${r.reason}`);
-    }
-  }
-
-  if (!setups.length) {
-    return { setup: null, reason: `Zones exist on ${timeframe} but extremes produced no valid LIMIT signal.`, notes, setups: [], demandSignal: null, supplySignal: null };
-  }
-
-  const primary = supplySignal ?? demandSignal ?? setups[0];
-  const reasonParts: string[] = [];
-  if (supplySignal) reasonParts.push(`HIGHEST OB → ${supplySignal.signalLabel} @ ${supplySignal.entry} · SL ${supplySignal.stopLoss}`);
-  if (demandSignal) reasonParts.push(`LOWEST OB → ${demandSignal.signalLabel} @ ${demandSignal.entry} · SL ${demandSignal.stopLoss}`);
+  const setups: TradingSignal[] = [buyLimit, sellLimit];
 
   return {
-    setup: primary,
-    reason: `${timeframe} EXTREME OB [${spec.cls.toUpperCase()}]: ${reasonParts.join(" | ")}`,
-    notes: [...reasonParts, ...notes],
+    setup: buyLimit,
+    reason: `${timeframe} EXTREME OB [${spec.cls.toUpperCase()}]: BUY LIMIT @ ${buyLimit.entry} (SL ${buyLimit.stopLoss}) | SELL LIMIT @ ${sellLimit.entry} (SL ${sellLimit.stopLoss})`,
+    notes: [
+      `BUY LIMIT  @ ${buyLimit.entry} · SL ${buyLimit.stopLoss} · TP1 ${buyLimit.takeProfit1} / TP2 ${buyLimit.takeProfit2} / TP3 ${buyLimit.takeProfit3} / TP4 ${buyLimit.takeProfit4}`,
+      `SELL LIMIT @ ${sellLimit.entry} · SL ${sellLimit.stopLoss} · TP1 ${sellLimit.takeProfit1} / TP2 ${sellLimit.takeProfit2} / TP3 ${sellLimit.takeProfit3} / TP4 ${sellLimit.takeProfit4}`,
+    ],
     setups,
-    demandSignal,
-    supplySignal,
+    demandSignal: buyLimit,
+    supplySignal: sellLimit,
   };
 }
 

@@ -16,8 +16,6 @@
 //   7. If both a valid Buy Limit (lowest OB) and Sell Limit (highest OB) exist ->
 //      2 separate signals (setups[], demandSignal, supplySignal).
 //   8. TPs = 1.5R / 2.0R / 3.5R / 6.0R, rounded to MT5 decimals from rounded entry & SL.
-//   9. If the timeframe has only one extreme OB, it uses that as the valid side
-//      when price is on the correct side; otherwise rejects with reason.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -192,7 +190,6 @@ interface OBZoneCandidate {
   rawLabel: string;
 }
 
-/** Classify OB / Supply / Demand zones. No strict S&D filter so OB labels work. */
 function classifyZone(z: any): { type: "demand" | "supply" | null; rawLabel: string } {
   const fields = [z?.label, z?.name, z?.title, z?.tag, z?.kind, z?.side, z?.type]
     .filter(Boolean)
@@ -210,37 +207,37 @@ function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate
   const raw: any[] = [];
   const ov: any = input.overlays ?? {};
   const mtf: any = input.mtf ?? {};
+  const ov15: any = input.m15Overlays ?? {};
+  const ov5: any = input.m5Overlays ?? {};
 
   const pushAll = (arr: any[] | undefined, tag: string) => {
     if (Array.isArray(arr)) for (const z of arr) if (z) raw.push({ ...z, __tag: tag });
   };
 
-  // Choose zone buckets by the selected timeframe
   if (tf === "15m") {
     pushAll(mtf.m15Zones, "mtf.m15Zones");
     pushAll(mtf.m15SMCZones, "mtf.m15SMCZones");
     pushAll(mtf.m15LiquidityZones, "mtf.m15LiquidityZones");
-    pushAll(input.m15Overlays?.zones as any, "m15Overlays.zones");
-    pushAll((input.m15Overlays as any)?.supplyDemandZones, "m15Overlays.supplyDemandZones");
-    pushAll((input.m15Overlays as any)?.orderBlocks, "m15Overlays.orderBlocks");
+    pushAll(ov15.sdZones, "m15Overlays.sdZones");
+    pushAll(ov15.supplyDemandZones, "m15Overlays.supplyDemandZones");
+    pushAll(ov15.orderBlocks, "m15Overlays.orderBlocks");
   } else if (tf === "5m") {
-    pushAll(input.m5Overlays?.zones as any, "m5Overlays.zones");
-    pushAll((input.m5Overlays as any)?.supplyDemandZones, "m5Overlays.supplyDemandZones");
-    pushAll((input.m5Overlays as any)?.orderBlocks, "m5Overlays.orderBlocks");
+    pushAll(ov5.sdZones, "m5Overlays.sdZones");
+    pushAll(ov5.supplyDemandZones, "m5Overlays.supplyDemandZones");
+    pushAll(ov5.orderBlocks, "m5Overlays.orderBlocks");
   } else if (tf === "1H") {
     pushAll(mtf.h1Zones, "mtf.h1Zones");
     pushAll(mtf.orderBlocks, "mtf.orderBlocks");
   } else {
-    // 1m / 30m / 4H / 1D — fall back to overlays zones / orderBlocks
-    pushAll(ov.zones, "overlays.zones");
+    pushAll(ov.sdZones, "overlays.sdZones");
     pushAll(ov.supplyDemandZones, "overlays.supplyDemandZones");
     pushAll(ov.orderBlocks, "overlays.orderBlocks");
   }
 
-  // Always include overlays zones for selected timeframe if not already
+  // Always also include overlays sdZones for the selected timeframe
   if (tf !== "15m" && tf !== "5m") {
-    pushAll(ov.zones, "overlays.zones");
-    pushAll((ov as any).orderBlocks, "overlays.orderBlocks");
+    pushAll(ov.sdZones, "overlays.sdZones");
+    pushAll(ov.orderBlocks, "overlays.orderBlocks");
   }
 
   const out: OBZoneCandidate[] = [];
@@ -308,14 +305,10 @@ function buildSignalFromExtreme(args: {
   const slExtraBuffer = Math.max(atrTf * spec.slExtraAtrMul, spec.slExtraAbs);
   const slBuffer = baseBuffer + slExtraBuffer;
 
-  // Role determines intended side
-  // highest OB -> supply -> SELL LIMIT
-  // lowest  OB -> demand -> BUY  LIMIT
   let effectiveType: "demand" | "supply" = role === "highest-supply" ? "supply" : "demand";
   let broken = false;
   let flipNote = "";
 
-  // Break-and-flip if price is on the wrong side of the extreme OB
   if (role === "highest-supply") {
     if (!(currentPrice < zone.bottom)) {
       effectiveType = "demand";
@@ -470,7 +463,6 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   const mode: SniperMode = input.sniperMode ?? "scoring";
   const spec = classifyPair(pair);
 
-  // Use selected timeframe candles independently
   const candles = input.candles && input.candles.length
     ? input.candles
     : timeframe === "15m" && input.m15Candles
@@ -493,9 +485,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     return { setup: null, reason: `No OB / Supply / Demand zones found on ${timeframe} chart.`, notes: [], setups: [], demandSignal: null, supplySignal: null };
   }
 
-  // Highest OB overall (by top) -> supply side
   const highest = zones.slice().sort((a, b) => b.top - a.top)[0];
-  // Lowest OB overall (by bottom) -> demand side
   const lowest = zones.slice().sort((a, b) => a.bottom - b.bottom)[0];
 
   const notes: string[] = [];
@@ -503,7 +493,6 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   let demandSignal: TradingSignal | null = null;
   let supplySignal: TradingSignal | null = null;
 
-  // Build from HIGHEST OB
   if (highest) {
     const r = buildSignalFromExtreme({ zone: highest, role: "highest-supply", input, spec, atrTf, tfCandles: candles, mode });
     if (r.signal) {
@@ -516,7 +505,6 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     }
   }
 
-  // Build from LOWEST OB (skip if identical to highest)
   if (lowest && (!highest || Math.abs(lowest.top - highest.top) > 1e-9 || Math.abs(lowest.bottom - highest.bottom) > 1e-9)) {
     const r = buildSignalFromExtreme({ zone: lowest, role: "lowest-demand", input, spec, atrTf, tfCandles: candles, mode });
     if (r.signal) {
