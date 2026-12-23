@@ -1,14 +1,15 @@
 // src/lib/signal.ts
 // SIMPLIFIED OB ENGINE — always returns BUY LIMIT + SELL LIMIT when candles exist
-// SL: 5-candle M5 lookback (last 5 M5 candles), fallback to 5-candle M15 lookback,
-//     then zone edge, + slExtraBuffer. Max 3×ATR(M5) guard.
-// TP: ONE target — TP1 = entry + 1 × risk. TP2=TP3=TP4=TP1.
+// - SL lookback: anchored at the ENTRY candle, counts 15 candles BACK from it.
+//   BUY LIMIT  SL = min(low) of 15 candles before the entry candle − slExtraBuffer
+//   SELL LIMIT SL = max(high) of 15 candles before the entry candle + slExtraBuffer
+//   If entry not reached yet → anchor = current chart end.
+// - TP: ONE target — TP1 = entry + 1 × risk. TP2=TP3=TP4=TP1.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
 import type { VerifiedPrice } from "@/lib/analysis";
 import type { SupplyDemandZone } from "@/lib/zone-strategy";
-import { detectSwingPoints } from "@/lib/market-structure";
 
 export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
@@ -190,6 +191,27 @@ function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
   return "other";
 }
 
+// ===== ENTRY ANCHOR (for SL lookback) =====================================
+
+/**
+ * Find the candle index where the entry price would have been reached.
+ * Scans backwards from the current candle — returns the most recent candle
+ * whose low touched entry (buy) or whose high touched entry (sell).
+ * Returns -1 if entry has not yet been reached (fall back to chart end).
+ */
+function findEntryAnchorIndex(
+  candles: Candle[],
+  entry: number,
+  side: "buy" | "sell",
+): number {
+  if (!candles.length) return -1;
+  for (let i = candles.length - 1; i >= 0; i--) {
+    if (side === "buy" && candles[i].low <= entry) return i;
+    if (side === "sell" && candles[i].high >= entry) return i;
+  }
+  return -1;
+}
+
 // ===== ZONE COLLECTION =====================================================
 
 interface OBZoneCandidate {
@@ -330,79 +352,56 @@ function buildOrderFromZone(args: {
     else return null;
   }
 
-  // ---- SL: 5-candle M5 lookback → fallback 5-candle M15 lookback → zone edge ----
-  const M5_LOOKBACK = 5;
-  const M15_LOOKBACK = 5;
+  // ---- SL: 15-candle lookback ANCHORED AT THE ENTRY CANDLE ----
+  const LOOKBACK = 15;
+  const anchorIdx = findEntryAnchorIndex(tfCandles, entryRaw, side);
+  // If entry not reached yet → anchor = current candle
+  const anchor = anchorIdx >= 0 ? anchorIdx : tfCandles.length - 1;
+  const startIdx = Math.max(0, anchor - LOOKBACK);
+  const lookbackCandles = tfCandles.slice(startIdx, anchor); // excludes anchor candle itself
+
   const maxStopDist = atrTf * spec.maxStopAtrMul;
 
-  const m5Slice = tfCandles.slice(-M5_LOOKBACK - 1);
-  const m15CandlesForSl =
-    input.m15Candles && input.m15Candles.length >= M15_LOOKBACK + 1
-      ? input.m15Candles.slice(-(M15_LOOKBACK + 1))
-      : [];
-
   let stopLossRaw: number;
-  let slBasis: "m5-5lookback" | "m15-5lookback" | "zone-edge";
+  let slBasis: "lookback-low" | "lookback-high" | "zone-edge";
   let slSourceLevel: number | null = null;
+  let slAnchorIdx: number = anchor;
 
   if (side === "buy") {
-    // Try M5 5-candle low
-    const m5Low = m5Slice.length > 0 ? Math.min(...m5Slice.map((c) => c.low)) : NaN;
-    const m5Stop = Number.isFinite(m5Low) ? m5Low - slExtraBuffer : NaN;
-    const m5Valid =
-      Number.isFinite(m5Stop) &&
-      entryRaw - m5Stop >= spec.minStopDistance &&
-      entryRaw - m5Stop <= maxStopDist;
-
-    if (m5Valid) {
-      stopLossRaw = m5Stop;
-      slBasis = "m5-5lookback";
-      slSourceLevel = m5Low;
+    const lowestLow = lookbackCandles.length > 0
+      ? Math.min(...lookbackCandles.map((c) => c.low))
+      : NaN;
+    const lookbackStop = Number.isFinite(lowestLow) ? lowestLow - slExtraBuffer : NaN;
+    const zoneStop = zone.bottom - slExtraBuffer;
+    if (
+      Number.isFinite(lookbackStop) &&
+      entryRaw - lookbackStop > 0 &&
+      entryRaw - lookbackStop <= maxStopDist
+    ) {
+      stopLossRaw = lookbackStop;
+      slBasis = "lookback-low";
+      slSourceLevel = lowestLow;
     } else {
-      // Fallback: M15 5-candle low
-      const m15Low = m15CandlesForSl.length > 0 ? Math.min(...m15CandlesForSl.map((c) => c.low)) : NaN;
-      const m15Stop = Number.isFinite(m15Low) ? m15Low - slExtraBuffer : NaN;
-      const m15Valid =
-        Number.isFinite(m15Stop) &&
-        entryRaw - m15Stop >= spec.minStopDistance &&
-        entryRaw - m15Stop <= maxStopDist;
-      if (m15Valid) {
-        stopLossRaw = m15Stop;
-        slBasis = "m15-5lookback";
-        slSourceLevel = m15Low;
-      } else {
-        stopLossRaw = zone.bottom - slExtraBuffer;
-        slBasis = "zone-edge";
-      }
+      stopLossRaw = zoneStop;
+      slBasis = "zone-edge";
     }
   } else {
-    // SELL — mirror
-    const m5High = m5Slice.length > 0 ? Math.max(...m5Slice.map((c) => c.high)) : NaN;
-    const m5Stop = Number.isFinite(m5High) ? m5High + slExtraBuffer : NaN;
-    const m5Valid =
-      Number.isFinite(m5Stop) &&
-      m5Stop - entryRaw >= spec.minStopDistance &&
-      m5Stop - entryRaw <= maxStopDist;
-
-    if (m5Valid) {
-      stopLossRaw = m5Stop;
-      slBasis = "m5-5lookback";
-      slSourceLevel = m5High;
+    const highestHigh = lookbackCandles.length > 0
+      ? Math.max(...lookbackCandles.map((c) => c.high))
+      : NaN;
+    const lookbackStop = Number.isFinite(highestHigh) ? highestHigh + slExtraBuffer : NaN;
+    const zoneStop = zone.top + slExtraBuffer;
+    if (
+      Number.isFinite(lookbackStop) &&
+      lookbackStop - entryRaw > 0 &&
+      lookbackStop - entryRaw <= maxStopDist
+    ) {
+      stopLossRaw = lookbackStop;
+      slBasis = "lookback-high";
+      slSourceLevel = highestHigh;
     } else {
-      const m15High = m15CandlesForSl.length > 0 ? Math.max(...m15CandlesForSl.map((c) => c.high)) : NaN;
-      const m15Stop = Number.isFinite(m15High) ? m15High + slExtraBuffer : NaN;
-      const m15Valid =
-        Number.isFinite(m15Stop) &&
-        m15Stop - entryRaw >= spec.minStopDistance &&
-        m15Stop - entryRaw <= maxStopDist;
-      if (m15Valid) {
-        stopLossRaw = m15Stop;
-        slBasis = "m15-5lookback";
-        slSourceLevel = m15High;
-      } else {
-        stopLossRaw = zone.top + slExtraBuffer;
-        slBasis = "zone-edge";
-      }
+      stopLossRaw = zoneStop;
+      slBasis = "zone-edge";
     }
   }
 
@@ -469,12 +468,16 @@ function buildOrderFromZone(args: {
     atZone: true,
   } as SupplyDemandZone;
 
+  const anchorNote = anchorIdx >= 0
+    ? `anchor candle #${anchorIdx} (${anchorIdx} back)`
+    : `anchor = chart end (entry not reached yet)`;
+
   const slNote =
-    slBasis === "m5-5lookback"
-      ? `SL = 5-candle M5 low/high (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) + slExtra (${roundToPair(spec, slExtraBuffer)})`
-      : slBasis === "m15-5lookback"
-        ? `SL = 5-candle M15 low/high (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) + slExtra (${roundToPair(spec, slExtraBuffer)}) [M5 5-candle range invalid]`
-        : `SL = zone opposite edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) — no valid lookback in range`;
+    slBasis === "lookback-low"
+      ? `SL = 15-candle low before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) − slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
+      : slBasis === "lookback-high"
+        ? `SL = 15-candle high before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) + slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
+        : `SL = zone opposite edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`;
 
   return {
     pair,
@@ -496,7 +499,7 @@ function buildOrderFromZone(args: {
     score: 90,
     notes: [
       `${input.timeframe} ${signalLabel} from ${zone.type.toUpperCase()} zone`,
-      `TP1 = entry + 1× risk (${tp1})`,
+      `1× risk TP: TP1 = entry + 1× risk (${tp1})`,
       `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals} · minStop=${spec.minStopDistance}`,
       `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
       `Zone (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · source=${zone.tag} · label="${zone.rawLabel}"`,
@@ -510,7 +513,7 @@ function buildOrderFromZone(args: {
     fibonacci: fibData,
     setupStatus: "ready",
     institutional: {
-      engine: "ob-simple-1tp-5lookback-m5-m15",
+      engine: "ob-simple-1tp-15lookback-anchored",
       timeframe: input.timeframe,
       side,
       zoneSource: zone.tag,
@@ -531,6 +534,7 @@ function buildOrderFromZone(args: {
       slExtraBuffer: roundToPair(spec, slExtraBuffer),
       slBasis,
       slSourceLevel: slSourceLevel != null ? roundToPair(spec, slSourceLevel) : null,
+      slAnchorIdx,
       direction,
       orderType,
       signalLabel,
