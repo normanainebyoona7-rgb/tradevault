@@ -1,7 +1,9 @@
 // src/lib/signal.ts
 // ORDER BLOCK EXTREME ZONE ENGINE — ALWAYS RETURNS 2 ORDERS (BUY LIMIT + SELL LIMIT)
-// SL = recent M15 swing low (buy) / recent M15 swing high (sell), with buffer.
-// Falls back to zone opposite edge if no swing in range.
+// - SL = recent swing low (buy) / recent swing high (sell), 3×ATR max-distance guard,
+//       zone-edge fallback.
+// - TPs = 4 nearest liquidity levels (swing highs/lows + un-swept liquidity pools),
+//         deduped, capped at 5×ATR(M15), R-multiple fallback when short on levels.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -126,8 +128,6 @@ interface PairSpec {
   slExtraAtrMul: number;
   slExtraAbs: number;
   minStopDistance: number;
-  /** Maximum stop distance, in ATR(M15) multiples. If a swing-based SL is
-   *  farther than this from entry, fall back to the zone edge. */
   maxStopAtrMul: number;
 }
 
@@ -394,7 +394,7 @@ function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate
   });
 }
 
-// ===== FIXED R-MULTIPLE TARGETS ============================================
+// ===== FIXED R-MULTIPLE FALLBACK (used when <4 liquidity levels exist) ====
 
 function buildRMultipleData(direction: SignalDirection, entry: number, stopLoss: number): FibonacciData {
   const risk = Math.abs(entry - stopLoss) || 1;
@@ -412,6 +412,140 @@ function buildRMultipleData(direction: SignalDirection, entry: number, stopLoss:
     ret_0_618: entry - dirSign * risk * 0.618,
     ext_1_272: tp1, ext_1_618: tp2, ext_2_0: tp3, ext_2_618: tp3, ext_4_236: tp4,
     tp1, tp2, tp3, tp4,
+  };
+}
+
+// ===== LIQUIDITY-BASED TARGETS =============================================
+
+type TpBasis = "swing-low" | "swing-high" | "liquidity-pool" | "r-multiple";
+
+interface LiquidityTargets {
+  tp1: number;
+  tp2: number;
+  tp3: number;
+  tp4: number;
+  tpBasis: [TpBasis, TpBasis, TpBasis, TpBasis];
+}
+
+function buildLiquidityTargets(args: {
+  direction: SignalDirection;
+  entry: number;
+  atr: number;
+  candles: Candle[];
+  liquidityZones: any[];
+  spec: PairSpec;
+}): LiquidityTargets {
+  const { direction, entry, atr, candles, liquidityZones, spec } = args;
+  const isLong = direction === "long";
+
+  // -- Collect candidate liquidity levels --
+  interface Candidate {
+    price: number;
+    basis: TpBasis;
+  }
+  const candidates: Candidate[] = [];
+
+  // 1. Swings on the selected timeframe
+  const swings = detectSwingPoints(candles, 2);
+  for (const s of swings) {
+    if (isLong && s.kind === "high" && s.price > entry) {
+      candidates.push({ price: s.price, basis: "swing-high" });
+    } else if (!isLong && s.kind === "low" && s.price < entry) {
+      candidates.push({ price: s.price, basis: "swing-low" });
+    }
+  }
+
+  // 2. Un-swept liquidity pools (liquidityZones)
+  for (const z of liquidityZones) {
+    const price =
+      typeof z?.price === "number"
+        ? z.price
+        : typeof z?.top === "number" && typeof z?.bottom === "number"
+          ? (z.top + z.bottom) / 2
+          : null;
+    if (price == null || !Number.isFinite(price)) continue;
+    const kindStr = String(z?.side ?? z?.kind ?? z?.type ?? "").toLowerCase();
+    const isBuySide = kindStr.includes("buy") || kindStr.includes("high") || kindStr === "bsl";
+    const isSellSide = kindStr.includes("sell") || kindStr.includes("low") || kindStr === "ssl";
+
+    if (isLong && isBuySide && price > entry) {
+      candidates.push({ price, basis: "liquidity-pool" });
+    } else if (!isLong && isSellSide && price < entry) {
+      candidates.push({ price, basis: "liquidity-pool" });
+    }
+  }
+
+  // -- Filter: minimum distance from entry (0.5×ATR) --
+  const minDist = atr * 0.5;
+  const filtered = candidates.filter((c) =>
+    isLong ? c.price - entry >= minDist : entry - c.price >= minDist,
+  );
+
+  // -- Sort by distance from entry, nearest first --
+  filtered.sort((a, b) =>
+    Math.abs(a.price - entry) - Math.abs(b.price - entry),
+  );
+
+  // -- Dedupe: drop levels within 0.25×ATR of the previous kept level --
+  const dedupeTol = atr * 0.25;
+  const picked: Candidate[] = [];
+  for (const c of filtered) {
+    const last = picked[picked.length - 1];
+    if (last && Math.abs(c.price - last.price) < dedupeTol) continue;
+    picked.push(c);
+  }
+
+  // -- Cap: drop levels beyond 5×ATR from entry --
+  const maxDist = atr * 5;
+  const capped = picked.filter((c) =>
+    isLong ? c.price - entry <= maxDist : entry - c.price <= maxDist,
+  );
+
+  // -- Fill remaining TPs with R-multiples when fewer than 4 levels exist --
+  const rData = buildRMultipleData(direction, entry, entry - (isLong ? 1 : -1) * Math.max(atr * 0.5, spec.minStopDistance * 4));
+  // ^ uses a virtual stop just to compute 1.5R/2R/3.5R/6R fallbacks; not the real SL.
+  //   The real risk distance is not available here, so we approximate with ATR.
+
+  const fallbackR = [
+    entry + (isLong ? 1 : -1) * Math.max(atr * 1.5, minDist * 1.5),
+    entry + (isLong ? 1 : -1) * Math.max(atr * 2.0, minDist * 2.0),
+    entry + (isLong ? 1 : -1) * Math.max(atr * 3.5, minDist * 3.5),
+    entry + (isLong ? 1 : -1) * Math.max(atr * 6.0, minDist * 6.0),
+  ];
+
+  const tps: number[] = [];
+  const bases: TpBasis[] = [];
+  let fallbackIdx = 0;
+
+  for (let i = 0; i < 4; i++) {
+    if (i < capped.length) {
+      tps.push(capped[i].price);
+      bases.push(capped[i].basis);
+    } else {
+      // Pick a fallback R-multiple that is strictly further than the last TP
+      let fallbackPrice = fallbackR[fallbackIdx];
+      // If it would collide with the last picked TP, skip to the next fallback
+      while (
+        tps.length > 0 &&
+        ((isLong && fallbackPrice <= tps[tps.length - 1]) ||
+          (!isLong && fallbackPrice >= tps[tps.length - 1])) &&
+        fallbackIdx < fallbackR.length - 1
+      ) {
+        fallbackIdx++;
+        fallbackPrice = fallbackR[fallbackIdx];
+      }
+      tps.push(fallbackPrice);
+      bases.push("r-multiple");
+      fallbackIdx = Math.min(fallbackIdx + 1, fallbackR.length - 1);
+    }
+  }
+
+  return {
+    tp1: tps[0],
+    tp2: tps[1],
+    tp3: tps[2],
+    tp4: tps[3],
+    tpBasis: [bases[0], bases[1], bases[2], bases[3]],
   };
 }
 
@@ -453,9 +587,6 @@ function buildOrderFromZone(args: {
   }
 
   // ---- SL: recent swing low (buy) / recent swing high (sell) ----
-  // Uses detectSwingPoints on the selected-timeframe candles. If no swing is
-  // found in range, or the swing is more than maxStopAtrMul×ATR away, we fall
-  // back to the zone opposite edge.
   const swings = detectSwingPoints(tfCandles, 2);
   const maxStopDist = atrTf * spec.maxStopAtrMul;
 
@@ -463,7 +594,6 @@ function buildOrderFromZone(args: {
   let slBasis: "swing-low" | "swing-high" | "zone-edge";
 
   if (side === "buy") {
-    // Find the most recent swing LOW that is below the entry
     const swingLow = swings
       .filter((s) => s.kind === "low" && s.price < entryRaw)
       .sort((a, b) => b.index - a.index)[0];
@@ -514,12 +644,28 @@ function buildOrderFromZone(args: {
     stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
   }
 
-  const rData = buildRMultipleData(direction, entryE, stopLossE);
-  let tp1 = roundToPair(spec, rData.tp1);
-  let tp2 = roundToPair(spec, rData.tp2);
-  let tp3 = roundToPair(spec, rData.tp3);
-  let tp4 = roundToPair(spec, rData.tp4);
+  // ---- TP1..TP4: liquidity-based with R-multiple fallback ----
+  const liqZones: any[] = [
+    ...((input.mtf as any)?.m15LiquidityZones ?? []),
+    ...((input.overlays as any)?.liquidityZones ?? []),
+    ...((input.m15Overlays as any)?.liquidityZones ?? []),
+  ];
 
+  const tpTargets = buildLiquidityTargets({
+    direction,
+    entry: entryE,
+    atr: atrTf,
+    candles: tfCandles,
+    liquidityZones: liqZones,
+    spec,
+  });
+
+  let tp1 = roundToPair(spec, tpTargets.tp1);
+  let tp2 = roundToPair(spec, tpTargets.tp2);
+  let tp3 = roundToPair(spec, tpTargets.tp3);
+  let tp4 = roundToPair(spec, tpTargets.tp4);
+
+  // -- Enforce min stop distance for TP1..TP4 (never closer than the broker allows) --
   if (Math.abs(tp1 - entryE) < minStop) {
     tp1 = roundToPair(spec, side === "buy" ? entryE + minStop : entryE - minStop);
   }
@@ -533,12 +679,36 @@ function buildOrderFromZone(args: {
     tp4 = roundToPair(spec, side === "buy" ? entryE + minStop * 3 : entryE - minStop * 3);
   }
 
+  // Build FibonacciData for backward compat (kept in the response)
+  const rData = buildRMultipleData(direction, entryE, stopLossE);
+  const fibData: FibonacciData = {
+    swingStart: roundToPair(spec, rData.swingStart),
+    swingEnd: roundToPair(spec, rData.swingEnd),
+    range: roundToPair(spec, rData.range),
+    direction,
+    ret_0_5: roundToPair(spec, rData.ret_0_5),
+    ret_0_618: roundToPair(spec, rData.ret_0_618),
+    ext_1_272: roundToPair(spec, tp1),
+    ext_1_618: roundToPair(spec, tp2),
+    ext_2_0: roundToPair(spec, tp3),
+    ext_2_618: roundToPair(spec, tp4),
+    ext_4_236: roundToPair(spec, tp4),
+    tp1,
+    tp2,
+    tp3,
+    tp4,
+  };
+
   const risk = Math.abs(entryE - stopLossE);
   const toPips = (p: number) => Math.round(Math.abs(p - entryE) / spec.pipSize);
   const riskPips = Math.max(1, Math.round(risk / spec.pipSize));
-  const rewardPips: [number, number, number, number] = [toPips(tp1), toPips(tp2), toPips(tp3), toPips(tp4)];
+  const rewardPips: [number, number, number, number] = [
+    toPips(tp1), toPips(tp2), toPips(tp3), toPips(tp4),
+  ];
   const rr = (r: number) => `1:${(r / (riskPips || 1)).toFixed(1)}`;
-  const riskReward: [string, string, string, string] = [rr(rewardPips[0]), rr(rewardPips[1]), rr(rewardPips[2]), rr(rewardPips[3])];
+  const riskReward: [string, string, string, string] = [
+    rr(rewardPips[0]), rr(rewardPips[1]), rr(rewardPips[2]), rr(rewardPips[3]),
+  ];
 
   const session = getSession();
   const sessionGood = session === "london" || session === "ny" || session === "overlap";
@@ -563,6 +733,14 @@ function buildOrderFromZone(args: {
         ? `SL above recent swing high + slExtra (${roundToPair(spec, slExtraBuffer)})`
         : `SL at zone opposite edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) — no swing in range`;
 
+  const tpNote = (idx: number, price: number): string => {
+    const basis = tpTargets.tpBasis[idx];
+    if (basis === "swing-low") return `TP${idx + 1}=${price} (swing-low)`;
+    if (basis === "swing-high") return `TP${idx + 1}=${price} (swing-high)`;
+    if (basis === "liquidity-pool") return `TP${idx + 1}=${price} (liquidity-pool)`;
+    return `TP${idx + 1}=${price} (R-multiple fallback)`;
+  };
+
   return {
     pair,
     timeframe: input.timeframe,
@@ -583,34 +761,20 @@ function buildOrderFromZone(args: {
     score: 90,
     notes: [
       `${input.timeframe} EXTREME OB — ${signalLabel} from ${zone.type.toUpperCase()} zone`,
-      `Targets: TP1=1.5R · TP2=2.0R · TP3=3.5R · TP4=6.0R`,
       `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals} · minStop=${spec.minStopDistance} · maxStop=${roundToPair(spec, maxStopDist)}`,
       `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
       `Zone (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · source=${zone.tag} · label="${zone.rawLabel}"`,
       `Current price: ${roundToPair(spec, currentPrice)}`,
       `Entry = ${side === "buy" ? "zone + baseBuffer" : "zone − baseBuffer"} = ${entryE}`,
       `SL = ${stopLossE} · ${slNote} · basis=${slBasis}`,
-      `TP1=${tp1} · TP2=${tp2} · TP3=${tp3} · TP4=${tp4}`,
+      `${tpNote(0, tp1)} · ${tpNote(1, tp2)} · ${tpNote(2, tp3)} · ${tpNote(3, tp4)}`,
       `R:R → ${riskReward[0]} / ${riskReward[1]} / ${riskReward[2]} / ${riskReward[3]}`,
     ],
     zone: microZone,
-    fibonacci: {
-      ...rData,
-      swingStart: roundToPair(spec, rData.swingStart),
-      swingEnd: roundToPair(spec, rData.swingEnd),
-      range: roundToPair(spec, rData.range),
-      ret_0_5: roundToPair(spec, rData.ret_0_5),
-      ret_0_618: roundToPair(spec, rData.ret_0_618),
-      ext_1_272: roundToPair(spec, rData.ext_1_272),
-      ext_1_618: roundToPair(spec, rData.ext_1_618),
-      ext_2_0: roundToPair(spec, rData.ext_2_0),
-      ext_2_618: roundToPair(spec, rData.ext_2_618),
-      ext_4_236: roundToPair(spec, rData.ext_4_236),
-      tp1, tp2, tp3, tp4,
-    },
+    fibonacci: fibData,
     setupStatus: "ready",
     institutional: {
-      engine: "ob-extreme-tf-engine-dual-v3",
+      engine: "ob-extreme-tf-engine-dual-v4",
       timeframe: input.timeframe,
       side,
       zoneSource: zone.tag,
@@ -635,8 +799,8 @@ function buildOrderFromZone(args: {
       signalLabel,
       slExact: stopLossE,
       sniperMode: mode,
-      tpMethod: "fixed-r-multiple",
-      tpMultiples: [1.5, 2.0, 3.5, 6.0],
+      tpMethod: "liquidity-first",
+      tpBasis: tpTargets.tpBasis,
       currentPrice: roundToPair(spec, currentPrice),
     },
   };
