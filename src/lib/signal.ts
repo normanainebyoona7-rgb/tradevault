@@ -1,10 +1,10 @@
 // src/lib/signal.ts
 // SIMPLIFIED OB ENGINE — always returns BUY LIMIT + SELL LIMIT when candles exist
-// - SL lookback: anchored at the ENTRY candle, counts 15 candles BACK from it.
-//   BUY LIMIT  SL = min(low) of 15 candles before the entry candle − slExtraBuffer
-//   SELL LIMIT SL = max(high) of 15 candles before the entry candle + slExtraBuffer
-//   If entry not reached yet → anchor = current chart end.
+// - SL lookback: anchored at the ENTRY candle, 15 candles back
 // - TP: ONE target — TP1 = entry + 1 × risk. TP2=TP3=TP4=TP1.
+// - Equalization: if BOTH orders exist, the SL/TP distance of both is equalized
+//   to the LONGER one (larger stop stays at its structural level; shorter stop
+//   is widened to match).
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -191,14 +191,8 @@ function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
   return "other";
 }
 
-// ===== ENTRY ANCHOR (for SL lookback) =====================================
+// ===== ENTRY ANCHOR ========================================================
 
-/**
- * Find the candle index where the entry price would have been reached.
- * Scans backwards from the current candle — returns the most recent candle
- * whose low touched entry (buy) or whose high touched entry (sell).
- * Returns -1 if entry has not yet been reached (fall back to chart end).
- */
 function findEntryAnchorIndex(
   candles: Candle[],
   entry: number,
@@ -336,7 +330,6 @@ function buildOrderFromZone(args: {
   const orderType: OrderType = "limit";
   const signalLabel: SignalLabel = side === "buy" ? "BUY LIMIT" : "SELL LIMIT";
 
-  // Entry must be on the correct side of current price for a LIMIT
   let entryRaw: number;
   if (side === "buy") {
     const candTop = zone.top + baseBuffer;
@@ -352,20 +345,18 @@ function buildOrderFromZone(args: {
     else return null;
   }
 
-  // ---- SL: 15-candle lookback ANCHORED AT THE ENTRY CANDLE ----
+  // ---- SL anchored at the entry candle, 15 candles back ----
   const LOOKBACK = 15;
   const anchorIdx = findEntryAnchorIndex(tfCandles, entryRaw, side);
-  // If entry not reached yet → anchor = current candle
   const anchor = anchorIdx >= 0 ? anchorIdx : tfCandles.length - 1;
   const startIdx = Math.max(0, anchor - LOOKBACK);
-  const lookbackCandles = tfCandles.slice(startIdx, anchor); // excludes anchor candle itself
+  const lookbackCandles = tfCandles.slice(startIdx, anchor);
 
   const maxStopDist = atrTf * spec.maxStopAtrMul;
 
   let stopLossRaw: number;
   let slBasis: "lookback-low" | "lookback-high" | "zone-edge";
   let slSourceLevel: number | null = null;
-  let slAnchorIdx: number = anchor;
 
   if (side === "buy") {
     const lowestLow = lookbackCandles.length > 0
@@ -419,7 +410,7 @@ function buildOrderFromZone(args: {
     stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
   }
 
-  // ---- TP: ONE target — 1× risk ----
+  // ---- TP: 1× risk ----
   const rData = buildOneToRiskFib(direction, entryE, stopLossE);
   const tp1 = roundToPair(spec, rData.tp1);
   const tp2 = tp1, tp3 = tp1, tp4 = tp1;
@@ -513,7 +504,7 @@ function buildOrderFromZone(args: {
     fibonacci: fibData,
     setupStatus: "ready",
     institutional: {
-      engine: "ob-simple-1tp-15lookback-anchored",
+      engine: "ob-simple-1tp-15lookback-anchored-v2",
       timeframe: input.timeframe,
       side,
       zoneSource: zone.tag,
@@ -534,7 +525,7 @@ function buildOrderFromZone(args: {
       slExtraBuffer: roundToPair(spec, slExtraBuffer),
       slBasis,
       slSourceLevel: slSourceLevel != null ? roundToPair(spec, slSourceLevel) : null,
-      slAnchorIdx,
+      slAnchorIdx: anchorIdx,
       direction,
       orderType,
       signalLabel,
@@ -625,6 +616,69 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
 
   const buy = setups.find((s) => s.direction === "long") ?? null;
   const sell = setups.find((s) => s.direction === "short") ?? null;
+
+  // ---- EQUALIZE SL/TP DISTANCES ----
+  // If both orders exist, the larger SL (bigger risk) is the reference.
+  // The smaller SL is widened to match; its TP becomes entry ± maxRisk.
+  if (buy && sell) {
+    const riskBuy = Math.abs(buy.entry - buy.stopLoss);
+    const riskSell = Math.abs(sell.entry - sell.stopLoss);
+    const maxRisk = Math.max(riskBuy, riskSell);
+
+    const widenBuy = riskBuy < maxRisk - 1e-9;
+    const widenSell = riskSell < maxRisk - 1e-9;
+
+    const dirSignBuy = buy.direction === "long" ? 1 : -1;
+    const dirSignSell = sell.direction === "long" ? 1 : -1;
+
+    if (widenBuy) {
+      const newSL = roundToPair(spec, buy.entry - dirSignBuy * maxRisk);
+      const newTP = roundToPair(spec, buy.entry + dirSignBuy * maxRisk);
+      buy.stopLoss = newSL;
+      buy.takeProfit1 = newTP;
+      buy.takeProfit2 = newTP;
+      buy.takeProfit3 = newTP;
+      buy.takeProfit4 = newTP;
+      buy.riskPips = Math.max(1, Math.round(maxRisk / spec.pipSize));
+      const tpPips = Math.round(maxRisk / spec.pipSize);
+      buy.rewardPips = [tpPips, tpPips, tpPips, tpPips];
+      buy.riskReward = ["1:1.0", "1:1.0", "1:1.0", "1:1.0"];
+      buy.fibonacci.tp1 = newTP;
+      buy.fibonacci.tp2 = newTP;
+      buy.fibonacci.tp3 = newTP;
+      buy.fibonacci.tp4 = newTP;
+      buy.fibonacci.ext_1_272 = newTP;
+      buy.fibonacci.ext_1_618 = newTP;
+      buy.fibonacci.ext_2_0 = newTP;
+      buy.fibonacci.ext_2_618 = newTP;
+      buy.fibonacci.ext_4_236 = newTP;
+      buy.notes.push(`SL widened to match SELL LIMIT risk (${roundToPair(spec, maxRisk)})`);
+    }
+    if (widenSell) {
+      const newSL = roundToPair(spec, sell.entry - dirSignSell * maxRisk);
+      const newTP = roundToPair(spec, sell.entry + dirSignSell * maxRisk);
+      sell.stopLoss = newSL;
+      sell.takeProfit1 = newTP;
+      sell.takeProfit2 = newTP;
+      sell.takeProfit3 = newTP;
+      sell.takeProfit4 = newTP;
+      sell.riskPips = Math.max(1, Math.round(maxRisk / spec.pipSize));
+      const tpPips = Math.round(maxRisk / spec.pipSize);
+      sell.rewardPips = [tpPips, tpPips, tpPips, tpPips];
+      sell.riskReward = ["1:1.0", "1:1.0", "1:1.0", "1:1.0"];
+      sell.fibonacci.tp1 = newTP;
+      sell.fibonacci.tp2 = newTP;
+      sell.fibonacci.tp3 = newTP;
+      sell.fibonacci.tp4 = newTP;
+      sell.fibonacci.ext_1_272 = newTP;
+      sell.fibonacci.ext_1_618 = newTP;
+      sell.fibonacci.ext_2_0 = newTP;
+      sell.fibonacci.ext_2_618 = newTP;
+      sell.fibonacci.ext_4_236 = newTP;
+      sell.notes.push(`SL widened to match BUY LIMIT risk (${roundToPair(spec, maxRisk)})`);
+    }
+  }
+
   const primary = buy ?? sell!;
 
   const parts: string[] = [];
