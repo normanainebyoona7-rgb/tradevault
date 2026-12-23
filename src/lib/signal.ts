@@ -1,17 +1,8 @@
 // src/lib/signal.ts
 // ORDER BLOCK EXTREME ZONE ENGINE — ALWAYS RETURNS 2 ORDERS (BUY LIMIT + SELL LIMIT)
-//
-// RULES:
-//   1. Analyzes the SELECTED timeframe independently (1m/5m/15m/30m/1H/4H/1D).
-//   2. Highest OB / Supply zone on that timeframe -> SELL LIMIT (zone.bottom − baseBuffer)
-//      Lowest  OB / Demand zone on that timeframe -> BUY  LIMIT (zone.top    + baseBuffer)
-//   3. ALWAYS returns BOTH orders (BUY LIMIT + SELL LIMIT) when zones exist:
-//        - res.setups       = [BUY LIMIT, SELL LIMIT] (2 orders)
-//        - res.demandSignal = BUY LIMIT
-//        - res.supplySignal = SELL LIMIT
-//   4. SL = opposite edge of that zone ± (baseBuffer + slExtraBuffer)
-//   5. NO STOP orders. Only BUY LIMIT and SELL LIMIT.
-//   6. TPs = 1.5R / 2.0R / 3.5R / 6.0R, rounded to MT5 decimals from rounded entry & SL.
+// Fixed: correct-side entry, single slExtraBuffer, MT5 decimals per symbol,
+//        stop-level floor, both orders preserved in `setups`.
+// pipSize values aligned with src/lib/pairs.ts (single source of truth).
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -134,18 +125,147 @@ interface PairSpec {
   obBufferAbs: number;
   slExtraAtrMul: number;
   slExtraAbs: number;
+  minStopDistance: number;
 }
 
 function classifyPair(pair: string): PairSpec {
   const p = pair.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  if (p.includes("XAU")) return { cls: "gold", pipSize: 0.1, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 2.5, slExtraAtrMul: 0.75, slExtraAbs: 3.0 };
-  if (p.includes("XAG")) return { cls: "silver", pipSize: 0.01, decimals: 3, obBufferAtrMul: 0.5, obBufferAbs: 0.10, slExtraAtrMul: 0.75, slExtraAbs: 0.15 };
-  if (p.includes("USOIL") || p.includes("UKOIL") || p.includes("WTI") || p.includes("BRENT")) return { cls: "oil", pipSize: 0.01, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 0.10, slExtraAtrMul: 0.75, slExtraAbs: 0.15 };
-  if (p.includes("US30") || p.includes("NAS100") || p.includes("SPX500") || p.includes("GER40") || p.includes("UK100") || p.includes("JP225") || p.includes("US500") || p.includes("USTEC")) return { cls: "index", pipSize: 1, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 20, slExtraAtrMul: 0.75, slExtraAbs: 30 };
-  if (p.includes("BTC") || p.includes("ETH")) return { cls: "crypto", pipSize: 1, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 50, slExtraAtrMul: 0.75, slExtraAbs: 80 };
-  if (p.includes("JPY")) return { cls: "jpy", pipSize: 0.01, decimals: 3, obBufferAtrMul: 0.5, obBufferAbs: 0.015, slExtraAtrMul: 0.75, slExtraAbs: 0.020 };
-  if (p.length === 6 && !/[0-9]/.test(p) && p !== "XAUUSD" && p !== "XAGUSD") return { cls: "fx", pipSize: 0.0001, decimals: 5, obBufferAtrMul: 0.5, obBufferAbs: 0.00015, slExtraAtrMul: 0.75, slExtraAbs: 0.00020 };
-  return { cls: "unknown", pipSize: 0.0001, decimals: 5, obBufferAtrMul: 0.5, obBufferAbs: 0.00015, slExtraAtrMul: 0.75, slExtraAbs: 0.00020 };
+
+  if (p.includes("XAU")) {
+    return {
+      cls: "gold",
+      pipSize: 0.01, // matches pairs.ts
+      decimals: 2,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 2.5,
+      slExtraAtrMul: 0.75,
+      slExtraAbs: 3.0,
+      minStopDistance: 0.5,
+    };
+  }
+  if (p.includes("XAG")) {
+    return {
+      cls: "silver",
+      pipSize: 0.01,
+      decimals: 3,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 0.10,
+      slExtraAtrMul: 0.75,
+      slExtraAbs: 0.15,
+      minStopDistance: 0.05,
+    };
+  }
+  if (
+    p.includes("USOIL") ||
+    p.includes("UKOIL") ||
+    p.includes("WTI") ||
+    p.includes("BRENT") ||
+    p.includes("XTI") ||
+    p.includes("XBR")
+  ) {
+    return {
+      cls: "oil",
+      pipSize: 0.001,
+      decimals: 3,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 0.10,
+      slExtraAtrMul: 0.75,
+      slExtraAbs: 0.15,
+      minStopDistance: 0.05,
+    };
+  }
+  if (p.includes("US30") || p.includes("DOW") || p.includes("DJ")) {
+    return {
+      cls: "index",
+      pipSize: 1,
+      decimals: 1,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 20,
+      slExtraAtrMul: 0.75,
+      slExtraAbs: 30,
+      minStopDistance: 100,
+    };
+  }
+  if (
+    p.includes("NAS100") ||
+    p.includes("USTEC") ||
+    p.includes("SPX500") ||
+    p.includes("US500") ||
+    p.includes("GER40") ||
+    p.includes("DE40") ||
+    p.includes("UK100") ||
+    p.includes("JP225") ||
+    p.includes("NIKKEI")
+  ) {
+    return {
+      cls: "index",
+      pipSize: 1,
+      decimals: 2,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 20,
+      slExtraAtrMul: 0.75,
+      slExtraAbs: 30,
+      minStopDistance: 100,
+    };
+  }
+  if (p.includes("BTC")) {
+    return {
+      cls: "crypto",
+      pipSize: 0.1, // matches pairs.ts
+      decimals: 2,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 50,
+      slExtraAtrMul: 0.75,
+      slExtraAbs: 80,
+      minStopDistance: 100,
+    };
+  }
+  if (p.includes("ETH")) {
+    return {
+      cls: "crypto",
+      pipSize: 0.1, // matches pairs.ts
+      decimals: 2,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 50,
+      slExtraAtrMul: 0.75,
+      slExtraAbs: 80,
+      minStopDistance: 100,
+    };
+  }
+  if (p.includes("JPY")) {
+    return {
+      cls: "jpy",
+      pipSize: 0.01,
+      decimals: 3,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 0.015,
+      slExtraAtrMul: 0.75,
+      slExtraAbs: 0.020,
+      minStopDistance: 0.05,
+    };
+  }
+  if (p.length === 6 && !/[0-9]/.test(p) && p !== "XAUUSD" && p !== "XAGUSD") {
+    return {
+      cls: "fx",
+      pipSize: 0.0001,
+      decimals: 5,
+      obBufferAtrMul: 0.5,
+      obBufferAbs: 0.00015,
+      slExtraAtrMul: 0.75,
+      slExtraAbs: 0.00020,
+      minStopDistance: 0.00010,
+    };
+  }
+  return {
+    cls: "unknown",
+    pipSize: 0.0001,
+    decimals: 5,
+    obBufferAtrMul: 0.5,
+    obBufferAbs: 0.00015,
+    slExtraAtrMul: 0.75,
+    slExtraAbs: 0.00020,
+    minStopDistance: 0.00010,
+  };
 }
 
 function roundToPair(spec: PairSpec, v: number): number {
@@ -175,7 +295,7 @@ function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
   return "other";
 }
 
-// ===== ZONE COLLECTION (SELECTED TIMEFRAME ONLY) ===========================
+// ===== ZONE COLLECTION =====================================================
 
 interface OBZoneCandidate {
   type: "demand" | "supply";
@@ -292,33 +412,68 @@ function buildOrderFromZone(args: {
   atrTf: number;
   tfCandles: Candle[];
   mode: SniperMode;
-}): TradingSignal {
+}): TradingSignal | null {
   const { zone, side, input, spec, atrTf, tfCandles, mode } = args;
   const { currentPrice, pair } = input;
 
   const baseBuffer = Math.max(atrTf * spec.obBufferAtrMul, spec.obBufferAbs);
   const slExtraBuffer = Math.max(atrTf * spec.slExtraAtrMul, spec.slExtraAbs);
-  const slBuffer = baseBuffer + slExtraBuffer;
 
   const direction: SignalDirection = side === "buy" ? "long" : "short";
   const orderType: OrderType = "limit";
   const signalLabel: SignalLabel = side === "buy" ? "BUY LIMIT" : "SELL LIMIT";
 
-  // BUY LIMIT  = zone.top + baseBuffer
-  // SELL LIMIT = zone.bottom - baseBuffer
-  const entryRaw = side === "buy" ? zone.top + baseBuffer : zone.bottom - baseBuffer;
+  // Entry must be on the correct side of current price for a LIMIT
+  let entryRaw: number;
+  if (side === "buy") {
+    const candTop = zone.top + baseBuffer;
+    const candBottom = zone.bottom + baseBuffer;
+    if (candTop < currentPrice) entryRaw = candTop;
+    else if (candBottom < currentPrice) entryRaw = candBottom;
+    else return null;
+  } else {
+    const candBottom = zone.bottom - baseBuffer;
+    const candTop = zone.top - baseBuffer;
+    if (candBottom > currentPrice) entryRaw = candBottom;
+    else if (candTop > currentPrice) entryRaw = candTop;
+    else return null;
+  }
 
-  // SL = opposite edge ± slBuffer
-  const stopLossRaw = side === "buy" ? zone.bottom - slBuffer : zone.top + slBuffer;
+  const stopLossRaw = side === "buy" ? zone.bottom - slExtraBuffer : zone.top + slExtraBuffer;
 
   const entryE = roundToPair(spec, entryRaw);
-  const stopLossE = roundToPair(spec, stopLossRaw);
+  let stopLossE = roundToPair(spec, stopLossRaw);
+
+  const minStop = spec.minStopDistance;
+  if (Math.abs(entryE - stopLossE) < minStop) {
+    stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
+  }
+
+  if (
+    (direction === "long" && stopLossE >= entryE) ||
+    (direction === "short" && stopLossE <= entryE)
+  ) {
+    stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
+  }
 
   const rData = buildRMultipleData(direction, entryE, stopLossE);
-  const tp1 = roundToPair(spec, rData.tp1);
-  const tp2 = roundToPair(spec, rData.tp2);
-  const tp3 = roundToPair(spec, rData.tp3);
-  const tp4 = roundToPair(spec, rData.tp4);
+  let tp1 = roundToPair(spec, rData.tp1);
+  let tp2 = roundToPair(spec, rData.tp2);
+  let tp3 = roundToPair(spec, rData.tp3);
+  let tp4 = roundToPair(spec, rData.tp4);
+
+  if (Math.abs(tp1 - entryE) < minStop) {
+    tp1 = roundToPair(spec, side === "buy" ? entryE + minStop : entryE - minStop);
+  }
+  if (Math.abs(tp2 - entryE) < minStop) {
+    tp2 = roundToPair(spec, side === "buy" ? entryE + minStop * 1.5 : entryE - minStop * 1.5);
+  }
+  if (Math.abs(tp3 - entryE) < minStop) {
+    tp3 = roundToPair(spec, side === "buy" ? entryE + minStop * 2 : entryE - minStop * 2);
+  }
+  if (Math.abs(tp4 - entryE) < minStop) {
+    tp4 = roundToPair(spec, side === "buy" ? entryE + minStop * 3 : entryE - minStop * 3);
+  }
 
   const risk = Math.abs(entryE - stopLossE);
   const toPips = (p: number) => Math.round(Math.abs(p - entryE) / spec.pipSize);
@@ -364,12 +519,12 @@ function buildOrderFromZone(args: {
     notes: [
       `${input.timeframe} EXTREME OB — ${signalLabel} from ${zone.type.toUpperCase()} zone`,
       `Targets: TP1=1.5R · TP2=2.0R · TP3=3.5R · TP4=6.0R`,
-      `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals}`,
+      `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals} · minStop=${spec.minStopDistance}`,
       `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
       `Zone (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · source=${zone.tag} · label="${zone.rawLabel}"`,
       `Current price: ${roundToPair(spec, currentPrice)}`,
-      `Entry = ${side === "buy" ? "zone.top + baseBuffer" : "zone.bottom − baseBuffer"} = ${entryE}`,
-      `SL = ${side === "buy" ? "zone.bottom − slBuffer" : "zone.top + slBuffer"} = ${stopLossE} (slBuffer=${roundToPair(spec, slBuffer)} = base ${roundToPair(spec, baseBuffer)} + extra ${roundToPair(spec, slExtraBuffer)})`,
+      `Entry = ${side === "buy" ? "zone + baseBuffer" : "zone − baseBuffer"} = ${entryE}`,
+      `SL = ${side === "buy" ? "zone.bottom − slExtra" : "zone.top + slExtra"} = ${stopLossE} (slExtra=${roundToPair(spec, slExtraBuffer)}, base=${roundToPair(spec, baseBuffer)})`,
       `TP1=${tp1} · TP2=${tp2} · TP3=${tp3} · TP4=${tp4}`,
       `R:R → ${riskReward[0]} / ${riskReward[1]} / ${riskReward[2]} / ${riskReward[3]}`,
     ],
@@ -390,7 +545,7 @@ function buildOrderFromZone(args: {
     },
     setupStatus: "ready",
     institutional: {
-      engine: "ob-extreme-tf-engine-dual",
+      engine: "ob-extreme-tf-engine-dual-v2",
       timeframe: input.timeframe,
       side,
       zoneSource: zone.tag,
@@ -399,6 +554,7 @@ function buildOrderFromZone(args: {
       assetClass: spec.cls,
       pipSize: spec.pipSize,
       decimals: spec.decimals,
+      minStopDistance: spec.minStopDistance,
       zone: {
         type: zone.type,
         top: roundToPair(spec, zone.top),
@@ -407,7 +563,6 @@ function buildOrderFromZone(args: {
       },
       baseBuffer: roundToPair(spec, baseBuffer),
       slExtraBuffer: roundToPair(spec, slExtraBuffer),
-      slBufferTotal: roundToPair(spec, slBuffer),
       direction,
       orderType,
       signalLabel,
@@ -449,12 +604,9 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     return { setup: null, reason: `No OB / Supply / Demand zones found on ${timeframe} chart.`, notes: [], setups: [], demandSignal: null, supplySignal: null };
   }
 
-  // Highest zone = top-most (supply) for SELL LIMIT
   const highest = zones.slice().sort((a, b) => b.top - a.top)[0];
-  // Lowest zone = bottom-most (demand) for BUY LIMIT
   const lowest = zones.slice().sort((a, b) => a.bottom - b.bottom)[0];
 
-  // ALWAYS build both orders when zones exist
   const buyLimit = buildOrderFromZone({
     zone: lowest,
     side: "buy",
@@ -475,15 +627,39 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     mode,
   });
 
-  const setups: TradingSignal[] = [buyLimit, sellLimit];
+  const setups: TradingSignal[] = [];
+  if (buyLimit) setups.push(buyLimit);
+  if (sellLimit) setups.push(sellLimit);
+
+  if (!setups.length) {
+    return {
+      setup: null,
+      reason: `${timeframe}: zones exist but neither side is valid for a LIMIT order given current price (${roundToPair(spec, currentPrice)}).`,
+      notes: [],
+      setups: [],
+      demandSignal: null,
+      supplySignal: null,
+    };
+  }
+
+  const primary = buyLimit ?? sellLimit!;
+
+  const parts: string[] = [];
+  if (buyLimit) parts.push(`BUY LIMIT @ ${buyLimit.entry} (SL ${buyLimit.stopLoss})`);
+  if (sellLimit) parts.push(`SELL LIMIT @ ${sellLimit.entry} (SL ${sellLimit.stopLoss})`);
+
+  const notes: string[] = [];
+  if (buyLimit) {
+    notes.push(`BUY LIMIT  @ ${buyLimit.entry} · SL ${buyLimit.stopLoss} · TP1 ${buyLimit.takeProfit1} / TP2 ${buyLimit.takeProfit2} / TP3 ${buyLimit.takeProfit3} / TP4 ${buyLimit.takeProfit4}`);
+  }
+  if (sellLimit) {
+    notes.push(`SELL LIMIT @ ${sellLimit.entry} · SL ${sellLimit.stopLoss} · TP1 ${sellLimit.takeProfit1} / TP2 ${sellLimit.takeProfit2} / TP3 ${sellLimit.takeProfit3} / TP4 ${sellLimit.takeProfit4}`);
+  }
 
   return {
-    setup: buyLimit,
-    reason: `${timeframe} EXTREME OB [${spec.cls.toUpperCase()}]: BUY LIMIT @ ${buyLimit.entry} (SL ${buyLimit.stopLoss}) | SELL LIMIT @ ${sellLimit.entry} (SL ${sellLimit.stopLoss})`,
-    notes: [
-      `BUY LIMIT  @ ${buyLimit.entry} · SL ${buyLimit.stopLoss} · TP1 ${buyLimit.takeProfit1} / TP2 ${buyLimit.takeProfit2} / TP3 ${buyLimit.takeProfit3} / TP4 ${buyLimit.takeProfit4}`,
-      `SELL LIMIT @ ${sellLimit.entry} · SL ${sellLimit.stopLoss} · TP1 ${sellLimit.takeProfit1} / TP2 ${sellLimit.takeProfit2} / TP3 ${sellLimit.takeProfit3} / TP4 ${sellLimit.takeProfit4}`,
-    ],
+    setup: primary,
+    reason: `${timeframe} EXTREME OB [${spec.cls.toUpperCase()}]: ${parts.join(" | ")}`,
+    notes,
     setups,
     demandSignal: buyLimit,
     supplySignal: sellLimit,

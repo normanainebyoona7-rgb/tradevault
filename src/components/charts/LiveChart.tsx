@@ -486,25 +486,25 @@ export function LiveChart({
       }
     }
 
-    // ===== SIGNAL OB + POSITION VISUAL =====
+    // ===== SIGNAL OB + POSITION VISUAL — supports MULTIPLE setups =====
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
-      const isSynthetic = !!setup.institutional?.synthetic;
-      const obType = setup.institutional?.ob?.type as string | undefined;
 
+      // ---- Zone box (the OB the order came from) ----
       if (
         setup.zone &&
         Number.isFinite(setup.zone.top) &&
         Number.isFinite(setup.zone.bottom)
       ) {
-        const obFill = isLong
+        const zoneType = (setup.zone as any).type as string | undefined;
+        const isDemand =
+          zoneType === "demand" || (zoneType == null && isLong);
+        const obFill = isDemand
           ? "rgba(16,185,129,0.18)"
           : "rgba(244,63,94,0.18)";
-        const obBorder = isLong ? "#059669" : "#e11d48";
-        const obLabel = isSynthetic
-          ? `OB ${isLong ? "DEMAND" : "SUPPLY"} (synthetic)`
-          : `OB ${obType === "bullish" ? "DEMAND" : "SUPPLY"}`;
+        const obBorder = isDemand ? "#059669" : "#e11d48";
+        const obLabel = isDemand ? "LuxAlgo SMC DEMAND OB" : "LuxAlgo SMC SUPPLY OB";
         drawBox(
           setup.zone.top,
           setup.zone.bottom,
@@ -512,36 +512,11 @@ export function LiveChart({
           right,
           obFill,
           obBorder,
-          { dashed: !isSynthetic, label: obLabel },
+          { dashed: false, label: obLabel },
         );
-
-        const buffer = setup.institutional?.obBuffer;
-        if (typeof buffer === "number" && buffer > 0) {
-          drawHorizontalLine(
-            isLong ? setup.zone.top + buffer : setup.zone.bottom - buffer,
-            "OB buffer (entry edge)",
-            isLong ? "#0ea5e9" : "#f43f5e",
-            true,
-            1,
-            0,
-            right,
-            "right",
-            true,
-          );
-          drawHorizontalLine(
-            isLong ? setup.zone.bottom - buffer : setup.zone.top + buffer,
-            "OB buffer (SL edge)",
-            "#dc2626",
-            true,
-            1,
-            0,
-            right,
-            "right",
-            true,
-          );
-        }
       }
 
+      // ---- Entry / SL / TP lines ----
       const entryP = setup.entryPrice;
       const slP = setup.stopLossPrice;
       const tp1 = setup.takeProfit1Price;
@@ -553,6 +528,7 @@ export function LiveChart({
         const boxLeft = Math.max(0, right * 0.55);
         const boxWidth = Math.max(90, right * 0.42);
 
+        // risk zone (entry -> SL)
         drawPositionBox(
           entryP,
           slP,
@@ -561,6 +537,7 @@ export function LiveChart({
           "rgba(244,63,94,0.18)",
           "#f43f5e",
         );
+        // reward zone (entry -> TP4)
         drawPositionBox(
           entryP,
           tp4,
@@ -570,9 +547,12 @@ export function LiveChart({
           "#0ea5e9",
         );
 
+        // entry line
+        const entryLabel =
+          setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT");
         drawHorizontalLine(
           entryP,
-          setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT"),
+          entryLabel,
           isLong ? "#0ea5e9" : "#f43f5e",
           false,
           2.5,
@@ -1011,35 +991,45 @@ export function LiveChart({
       const data = await res.json();
 
       if (data.status === "signal") {
-        const sig = data.signal;
-        activeSetupRef.current = sig?.entryPrice
-          ? [
-              {
-                pair,
-                direction: sig.direction,
-                entryPrice: sig.entryPrice,
-                stopLossPrice: sig.stopLossPrice,
-                takeProfit1Price: sig.takeProfit1Price,
-                takeProfit2Price: sig.takeProfit2Price,
-                takeProfit3Price: sig.takeProfit3Price,
-                takeProfit4Price: sig.takeProfit4Price,
-                signalLabel: sig.signalLabel,
-                zone: sig.zone,
-                fibonacci: sig.fibonacci,
-                institutional: sig.institutional,
-              },
-            ]
-          : [];
+        // ---- Read ALL returned signals (BUY + SELL limit) ----
+        const returned: any[] =
+          Array.isArray(data.signals) && data.signals.length > 0
+            ? data.signals
+            : data.signal
+              ? [data.signal]
+              : [];
+
+        activeSetupRef.current = returned
+          .filter((sig) => Number.isFinite(sig?.entryPrice))
+          .map((sig) => ({
+            pair,
+            direction: sig.direction,
+            entryPrice: sig.entryPrice,
+            stopLossPrice: sig.stopLossPrice,
+            takeProfit1Price: sig.takeProfit1Price,
+            takeProfit2Price: sig.takeProfit2Price,
+            takeProfit3Price: sig.takeProfit3Price,
+            takeProfit4Price: sig.takeProfit4Price,
+            signalLabel: sig.signalLabel,
+            confidence: sig.confidence,
+            zone: sig.zone,
+            fibonacci: sig.fibonacci,
+            institutional: sig.institutional,
+          }));
+
         setAnalysis(data);
         drawBoxesRef.current();
         fitChartToView(VISIBLE_BARS);
 
-        if (voiceEnabled && voiceSupported) {
-          const dir = sig?.direction === "short" ? "short" : "long";
-          speakVoice(
-            `${sig?.signalLabel ?? dir} at ${formatPrice(pair, sig?.entryPrice ?? 0)}. Stop loss ${formatPrice(pair, sig?.stopLossPrice ?? 0)}. TP1 ${formatPrice(pair, sig?.takeProfit1Price ?? 0)}, TP2 ${formatPrice(pair, sig?.takeProfit2Price ?? 0)}, TP3 ${formatPrice(pair, sig?.takeProfit3Price ?? 0)}, TP4 ${formatPrice(pair, sig?.takeProfit4Price ?? 0)}.`,
-            { rate: 1.05 },
-          );
+        if (voiceEnabled && voiceSupported && returned.length > 0) {
+          const parts: string[] = [];
+          for (const sig of returned) {
+            const dir = sig.direction === "short" ? "short" : "long";
+            parts.push(
+              `${sig.signalLabel ?? dir} at ${formatPrice(pair, sig.entryPrice ?? 0)}, stop loss ${formatPrice(pair, sig.stopLossPrice ?? 0)}, TP1 ${formatPrice(pair, sig.takeProfit1Price ?? 0)}.`,
+            );
+          }
+          speakVoice(parts.join(" "), { rate: 1.05 });
         }
       } else {
         setAnalyzeError(data.message || "No setup found.");
@@ -1081,7 +1071,11 @@ export function LiveChart({
           : "Stale";
 
   const s = analysis?.signal;
-  const isLong = s?.direction === "long";
+  const signals: any[] = Array.isArray(analysis?.signals) && analysis!.signals!.length > 0
+    ? analysis!.signals!
+    : s
+      ? [s]
+      : [];
 
   const wrapperClass = isFullscreen
     ? "fixed inset-0 z-[100] flex flex-col overflow-hidden bg-card rounded-none border-0"
@@ -1271,7 +1265,7 @@ export function LiveChart({
         </div>
       )}
 
-      {analysis && s && !isFullscreen && (
+      {analysis && signals.length > 0 && !isFullscreen && (
         <div className="max-h-[500px] overflow-y-auto border-t border-border bg-background px-4 py-4">
           <div className="mb-3 flex items-start justify-between gap-2">
             <div>
@@ -1279,7 +1273,9 @@ export function LiveChart({
                 {analysis.pair} · {analysis.timeframe} · LuxAlgo SMC OB
               </h3>
               <p className="text-xs text-muted-foreground">
-                {s.signalLabel || analysis.message || "No setup"}
+                {signals.length > 1
+                  ? `${signals.length} active orders (BUY + SELL limit)`
+                  : analysis.message || "No setup"}
               </p>
             </div>
             <button
@@ -1294,80 +1290,101 @@ export function LiveChart({
             </button>
           </div>
 
-          <div
-            className={`rounded-xl border p-3 ${
-              isLong
-                ? "border-emerald-500/40 bg-emerald-500/5"
-                : "border-rose-500/40 bg-rose-500/5"
-            }`}
-          >
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <span
-                className={`text-sm font-extrabold ${
-                  isLong
-                    ? "text-emerald-600 dark:text-emerald-400"
-                    : "text-rose-600 dark:text-rose-400"
-                }`}
-              >
-                {isLong ? "▲ LONG" : "▼ SHORT"} · {s.signalLabel}
-              </span>
-              <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-bold uppercase">
-                {s.confidence || "MEDIUM"}
-              </span>
-            </div>
+          <div className="space-y-3">
+            {signals.map((sig: any, idx: number) => {
+              const isLong = sig.direction === "long";
+              const conf = String(sig.confidence || "MEDIUM").toUpperCase();
+              const confClass =
+                conf === "HIGH"
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  : conf === "WEAK"
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                    : "border-border bg-muted text-muted-foreground";
+              const confPrefix = conf === "WEAK" ? "⚠️ " : "";
 
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-              <div className="rounded-lg border border-border bg-background px-3 py-2">
-                <div className="text-[10px] font-semibold uppercase text-muted-foreground">Entry</div>
-                <div className="text-sm font-bold tabular-nums">
-                  {formatPrice(analysis.pair, s.entryPrice)}
-                </div>
-              </div>
-              <div className="rounded-lg border border-border bg-background px-3 py-2">
-                <div className="text-[10px] font-semibold uppercase text-muted-foreground">Stop Loss</div>
-                <div className="text-sm font-bold tabular-nums text-rose-600">
-                  {formatPrice(analysis.pair, s.stopLossPrice)}
-                </div>
-              </div>
-              <div className="rounded-lg border border-border bg-background px-3 py-2">
-                <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP1 · 1.5R</div>
-                <div className="text-sm font-bold tabular-nums text-emerald-600">
-                  {formatPrice(analysis.pair, s.takeProfit1Price)}
-                </div>
-              </div>
-              <div className="rounded-lg border border-border bg-background px-3 py-2">
-                <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP2 · 2.0R</div>
-                <div className="text-sm font-bold tabular-nums text-emerald-600">
-                  {s.takeProfit2Price != null ? formatPrice(analysis.pair, s.takeProfit2Price) : "—"}
-                </div>
-              </div>
-              <div className="rounded-lg border border-border bg-background px-3 py-2">
-                <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP3 · 3.5R</div>
-                <div className="text-sm font-bold tabular-nums text-cyan-600">
-                  {s.takeProfit3Price != null ? formatPrice(analysis.pair, s.takeProfit3Price) : "—"}
-                </div>
-              </div>
-              <div className="rounded-lg border border-border bg-background px-3 py-2">
-                <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP4 · 6.0R</div>
-                <div className="text-sm font-bold tabular-nums text-purple-600">
-                  {s.takeProfit4Price != null ? formatPrice(analysis.pair, s.takeProfit4Price) : "—"}
-                </div>
-              </div>
-              <div className="rounded-lg border border-border bg-background px-3 py-2">
-                <div className="text-[10px] font-semibold uppercase text-muted-foreground">Risk</div>
-                <div className="text-sm font-bold tabular-nums">{s.riskPips} pips</div>
-              </div>
-            </div>
+              return (
+                <div
+                  key={`${sig.setupId ?? sig.direction ?? "sig"}-${idx}`}
+                  className={`rounded-xl border p-3 ${
+                    isLong
+                      ? "border-emerald-500/40 bg-emerald-500/5"
+                      : "border-rose-500/40 bg-rose-500/5"
+                  }`}
+                >
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span
+                      className={`text-sm font-extrabold ${
+                        isLong
+                          ? "text-emerald-600 dark:text-emerald-400"
+                          : "text-rose-600 dark:text-rose-400"
+                      }`}
+                    >
+                      {isLong ? "▲ LONG" : "▼ SHORT"} · {sig.signalLabel}
+                    </span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${confClass}`}
+                      title={`Signal confidence: ${conf}`}
+                    >
+                      {confPrefix}
+                      {conf}
+                    </span>
+                  </div>
 
-            {s.notes && s.notes.length > 0 && (
-              <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
-                {s.notes.map((note: string, i: number) => (
-                  <li key={i} className="truncate" title={note}>
-                    · {note}
-                  </li>
-                ))}
-              </ul>
-            )}
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    <div className="rounded-lg border border-border bg-background px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">Entry</div>
+                      <div className="text-sm font-bold tabular-nums">
+                        {formatPrice(analysis.pair, sig.entryPrice)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">Stop Loss</div>
+                      <div className="text-sm font-bold tabular-nums text-rose-600">
+                        {formatPrice(analysis.pair, sig.stopLossPrice)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP1 · 1.5R</div>
+                      <div className="text-sm font-bold tabular-nums text-emerald-600">
+                        {sig.takeProfit1Price != null ? formatPrice(analysis.pair, sig.takeProfit1Price) : "—"}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP2 · 2.0R</div>
+                      <div className="text-sm font-bold tabular-nums text-emerald-600">
+                        {sig.takeProfit2Price != null ? formatPrice(analysis.pair, sig.takeProfit2Price) : "—"}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP3 · 3.5R</div>
+                      <div className="text-sm font-bold tabular-nums text-cyan-600">
+                        {sig.takeProfit3Price != null ? formatPrice(analysis.pair, sig.takeProfit3Price) : "—"}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP4 · 6.0R</div>
+                      <div className="text-sm font-bold tabular-nums text-purple-600">
+                        {sig.takeProfit4Price != null ? formatPrice(analysis.pair, sig.takeProfit4Price) : "—"}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">Risk</div>
+                      <div className="text-sm font-bold tabular-nums">{sig.riskPips} pips</div>
+                    </div>
+                  </div>
+
+                  {sig.notes && sig.notes.length > 0 && (
+                    <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
+                      {sig.notes.map((note: string, i: number) => (
+                        <li key={i} className="truncate" title={note}>
+                          · {note}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

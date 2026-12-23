@@ -1,6 +1,10 @@
 // src/lib/pairs.ts
 // Single source of truth for every tradable instrument in the app.
 // Pip sizes aligned with Exness MT5 units.
+//
+// IMPORTANT: signal.ts's classifyPair() must return the SAME pipSize / decimals
+// values for each symbol as these functions. Otherwise the displayed price and
+// the number sent to MT5 disagree.
 
 export interface PairGroup {
   label: string;
@@ -107,6 +111,12 @@ export function pipValuePerLot(pair: string): number {
   return 10;
 }
 
+// Number of decimals MT5 displays for each symbol.
+//   FX   = 5 (4 pip digits + 1 fractional pip)
+//   JPY  = 3 (2 pip digits + 1 fractional pip)
+//   XAU  = 2
+//   XAG  = 3
+//   BTC / ETH = 2
 export function priceDecimals(pair: string): number {
   if (pair.includes("XAU")) return 2;
   if (pair.includes("XAG")) return 3;
@@ -116,7 +126,11 @@ export function priceDecimals(pair: string): number {
   return 5;
 }
 
+// Format a price to the exact number of decimals MT5 shows for that symbol.
+// Any extra fractional digits are rounded, not truncated — so the displayed
+// value matches the value MT5 will receive.
 export function formatPrice(pair: string, value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "—";
-  return value.toFixed(priceDecimals(pair));
+  const decimals = priceDecimals(pair);
+  return value.toFixed(decimals);
 }
