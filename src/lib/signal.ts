@@ -3,12 +3,13 @@
 //
 // RULES:
 //   1. Analyzes the SELECTED timeframe independently (1m/5m/15m/30m/1H/4H/1D).
-//   2. Highest OB / Supply zone on that timeframe -> SELL LIMIT (zone.bottom − baseBuffer)
-//      Lowest  OB / Demand zone on that timeframe -> BUY  LIMIT (zone.top    + baseBuffer)
-//   3. ALWAYS returns BOTH orders (BUY LIMIT + SELL LIMIT) when zones exist:
+//   2. Highest zone on that timeframe -> SELL LIMIT (zone.bottom − baseBuffer)
+//      Lowest  zone on that timeframe -> BUY  LIMIT (zone.top    + baseBuffer)
+//   3. ALWAYS returns BOTH orders when zones exist:
 //        - res.setups       = [BUY LIMIT, SELL LIMIT] (2 orders)
 //        - res.demandSignal = BUY LIMIT
 //        - res.supplySignal = SELL LIMIT
+//        - res.setup        = BUY LIMIT (primary for single-card UI)
 //   4. SL = opposite edge of that zone ± (baseBuffer + slExtraBuffer)
 //   5. NO STOP orders. Only BUY LIMIT and SELL LIMIT.
 //   6. TPs = 1.5R / 2.0R / 3.5R / 6.0R, rounded to MT5 decimals from rounded entry & SL.
@@ -193,6 +194,7 @@ function classifyZone(z: any): { type: "demand" | "supply" | null; rawLabel: str
   const rawLabel = fields.join(" | ");
   const L = rawLabel.toLowerCase();
 
+  // Match both S&D labels and OB labels (OB Bull/Bear, bull/bear, buy/sell)
   if (L.includes("supply") || L.includes("bear") || L.includes("sell")) return { type: "supply", rawLabel };
   if (L.includes("demand") || L.includes("bull") || L.includes("buy")) return { type: "demand", rawLabel };
   return { type: null, rawLabel };
@@ -217,10 +219,12 @@ function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate
     pushAll(ov15.sdZones, "m15Overlays.sdZones");
     pushAll(ov15.supplyDemandZones, "m15Overlays.supplyDemandZones");
     pushAll(ov15.orderBlocks, "m15Overlays.orderBlocks");
+    pushAll(ov15.zones, "m15Overlays.zones");
   } else if (tf === "5m") {
     pushAll(ov5.sdZones, "m5Overlays.sdZones");
     pushAll(ov5.supplyDemandZones, "m5Overlays.supplyDemandZones");
     pushAll(ov5.orderBlocks, "m5Overlays.orderBlocks");
+    pushAll(ov5.zones, "m5Overlays.zones");
   } else if (tf === "1H") {
     pushAll(mtf.h1Zones, "mtf.h1Zones");
     pushAll(mtf.orderBlocks, "mtf.orderBlocks");
@@ -228,11 +232,13 @@ function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate
     pushAll(ov.sdZones, "overlays.sdZones");
     pushAll(ov.supplyDemandZones, "overlays.supplyDemandZones");
     pushAll(ov.orderBlocks, "overlays.orderBlocks");
+    pushAll(ov.zones, "overlays.zones");
   }
 
   if (tf !== "15m" && tf !== "5m") {
     pushAll(ov.sdZones, "overlays.sdZones");
     pushAll(ov.orderBlocks, "overlays.orderBlocks");
+    pushAll(ov.zones, "overlays.zones");
   }
 
   const out: OBZoneCandidate[] = [];
@@ -304,11 +310,7 @@ function buildOrderFromZone(args: {
   const orderType: OrderType = "limit";
   const signalLabel: SignalLabel = side === "buy" ? "BUY LIMIT" : "SELL LIMIT";
 
-  // BUY LIMIT  = zone.top + baseBuffer
-  // SELL LIMIT = zone.bottom - baseBuffer
   const entryRaw = side === "buy" ? zone.top + baseBuffer : zone.bottom - baseBuffer;
-
-  // SL = opposite edge ± slBuffer
   const stopLossRaw = side === "buy" ? zone.bottom - slBuffer : zone.top + slBuffer;
 
   const entryE = roundToPair(spec, entryRaw);
@@ -449,9 +451,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     return { setup: null, reason: `No OB / Supply / Demand zones found on ${timeframe} chart.`, notes: [], setups: [], demandSignal: null, supplySignal: null };
   }
 
-  // Highest zone = top-most (supply) for SELL LIMIT
   const highest = zones.slice().sort((a, b) => b.top - a.top)[0];
-  // Lowest zone = bottom-most (demand) for BUY LIMIT
   const lowest = zones.slice().sort((a, b) => a.bottom - b.bottom)[0];
 
   // ALWAYS build both orders when zones exist
