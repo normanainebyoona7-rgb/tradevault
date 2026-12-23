@@ -1,12 +1,8 @@
 // src/lib/signal.ts
 // SIMPLIFIED OB ENGINE — always returns BUY LIMIT + SELL LIMIT when candles exist
-// - Entry: zone.top + baseBuffer (buy demand) / zone.bottom - baseBuffer (sell supply)
-// - SL: 15-candle lookback swing low/high + slExtraBuffer, 3×ATR max-distance guard,
-//       zone-edge fallback
-// - TP: ONE target only — TP1 = entry + 1 × risk. TP2=TP3=TP4=TP1.
-// - BUY LIMIT only in demand zones; SELL LIMIT only in supply zones.
-// - Correct-side entries (BUY LIMIT < price, SELL LIMIT > price).
-// - HTF trend from H1 (mtf.h1Structure) attached to institutional for reference.
+// SL: 5-candle M5 lookback (last 5 M5 candles), fallback to 5-candle M15 lookback,
+//     then zone edge, + slExtraBuffer. Max 3×ATR(M5) guard.
+// TP: ONE target — TP1 = entry + 1 × risk. TP2=TP3=TP4=TP1.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -138,83 +134,33 @@ function classifyPair(pair: string): PairSpec {
   const p = pair.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
   if (p.includes("XAU")) {
-    return {
-      cls: "gold", pipSize: 0.01, decimals: 2,
-      obBufferAtrMul: 0.5, obBufferAbs: 2.5,
-      slExtraAtrMul: 0.75, slExtraAbs: 3.0,
-      minStopDistance: 0.5, maxStopAtrMul: 3.0,
-    };
+    return { cls: "gold", pipSize: 0.01, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 2.5, slExtraAtrMul: 0.75, slExtraAbs: 3.0, minStopDistance: 0.5, maxStopAtrMul: 3.0 };
   }
   if (p.includes("XAG")) {
-    return {
-      cls: "silver", pipSize: 0.01, decimals: 3,
-      obBufferAtrMul: 0.5, obBufferAbs: 0.10,
-      slExtraAtrMul: 0.75, slExtraAbs: 0.15,
-      minStopDistance: 0.05, maxStopAtrMul: 3.0,
-    };
+    return { cls: "silver", pipSize: 0.01, decimals: 3, obBufferAtrMul: 0.5, obBufferAbs: 0.10, slExtraAtrMul: 0.75, slExtraAbs: 0.15, minStopDistance: 0.05, maxStopAtrMul: 3.0 };
   }
   if (p.includes("USOIL") || p.includes("UKOIL") || p.includes("WTI") || p.includes("BRENT") || p.includes("XTI") || p.includes("XBR")) {
-    return {
-      cls: "oil", pipSize: 0.001, decimals: 3,
-      obBufferAtrMul: 0.5, obBufferAbs: 0.10,
-      slExtraAtrMul: 0.75, slExtraAbs: 0.15,
-      minStopDistance: 0.05, maxStopAtrMul: 3.0,
-    };
+    return { cls: "oil", pipSize: 0.001, decimals: 3, obBufferAtrMul: 0.5, obBufferAbs: 0.10, slExtraAtrMul: 0.75, slExtraAbs: 0.15, minStopDistance: 0.05, maxStopAtrMul: 3.0 };
   }
   if (p.includes("US30") || p.includes("DOW") || p.includes("DJ")) {
-    return {
-      cls: "index", pipSize: 1, decimals: 1,
-      obBufferAtrMul: 0.5, obBufferAbs: 20,
-      slExtraAtrMul: 0.75, slExtraAbs: 30,
-      minStopDistance: 100, maxStopAtrMul: 3.0,
-    };
+    return { cls: "index", pipSize: 1, decimals: 1, obBufferAtrMul: 0.5, obBufferAbs: 20, slExtraAtrMul: 0.75, slExtraAbs: 30, minStopDistance: 100, maxStopAtrMul: 3.0 };
   }
   if (p.includes("NAS100") || p.includes("USTEC") || p.includes("SPX500") || p.includes("US500") || p.includes("GER40") || p.includes("DE40") || p.includes("UK100") || p.includes("JP225") || p.includes("NIKKEI")) {
-    return {
-      cls: "index", pipSize: 1, decimals: 2,
-      obBufferAtrMul: 0.5, obBufferAbs: 20,
-      slExtraAtrMul: 0.75, slExtraAbs: 30,
-      minStopDistance: 100, maxStopAtrMul: 3.0,
-    };
+    return { cls: "index", pipSize: 1, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 20, slExtraAtrMul: 0.75, slExtraAbs: 30, minStopDistance: 100, maxStopAtrMul: 3.0 };
   }
   if (p.includes("BTC")) {
-    return {
-      cls: "crypto", pipSize: 0.1, decimals: 2,
-      obBufferAtrMul: 0.5, obBufferAbs: 50,
-      slExtraAtrMul: 0.75, slExtraAbs: 80,
-      minStopDistance: 100, maxStopAtrMul: 3.0,
-    };
+    return { cls: "crypto", pipSize: 0.1, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 50, slExtraAtrMul: 0.75, slExtraAbs: 80, minStopDistance: 100, maxStopAtrMul: 3.0 };
   }
   if (p.includes("ETH")) {
-    return {
-      cls: "crypto", pipSize: 0.1, decimals: 2,
-      obBufferAtrMul: 0.5, obBufferAbs: 50,
-      slExtraAtrMul: 0.75, slExtraAbs: 80,
-      minStopDistance: 100, maxStopAtrMul: 3.0,
-    };
+    return { cls: "crypto", pipSize: 0.1, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 50, slExtraAtrMul: 0.75, slExtraAbs: 80, minStopDistance: 100, maxStopAtrMul: 3.0 };
   }
   if (p.includes("JPY")) {
-    return {
-      cls: "jpy", pipSize: 0.01, decimals: 3,
-      obBufferAtrMul: 0.5, obBufferAbs: 0.015,
-      slExtraAtrMul: 0.75, slExtraAbs: 0.020,
-      minStopDistance: 0.05, maxStopAtrMul: 3.0,
-    };
+    return { cls: "jpy", pipSize: 0.01, decimals: 3, obBufferAtrMul: 0.5, obBufferAbs: 0.015, slExtraAtrMul: 0.75, slExtraAbs: 0.020, minStopDistance: 0.05, maxStopAtrMul: 3.0 };
   }
   if (p.length === 6 && !/[0-9]/.test(p) && p !== "XAUUSD" && p !== "XAGUSD") {
-    return {
-      cls: "fx", pipSize: 0.0001, decimals: 5,
-      obBufferAtrMul: 0.5, obBufferAbs: 0.00015,
-      slExtraAtrMul: 0.75, slExtraAbs: 0.00020,
-      minStopDistance: 0.00010, maxStopAtrMul: 3.0,
-    };
+    return { cls: "fx", pipSize: 0.0001, decimals: 5, obBufferAtrMul: 0.5, obBufferAbs: 0.00015, slExtraAtrMul: 0.75, slExtraAbs: 0.00020, minStopDistance: 0.00010, maxStopAtrMul: 3.0 };
   }
-  return {
-    cls: "unknown", pipSize: 0.0001, decimals: 5,
-    obBufferAtrMul: 0.5, obBufferAbs: 0.00015,
-    slExtraAtrMul: 0.75, slExtraAbs: 0.00020,
-    minStopDistance: 0.00010, maxStopAtrMul: 3.0,
-  };
+  return { cls: "unknown", pipSize: 0.0001, decimals: 5, obBufferAtrMul: 0.5, obBufferAbs: 0.00015, slExtraAtrMul: 0.75, slExtraAbs: 0.00020, minStopDistance: 0.00010, maxStopAtrMul: 3.0 };
 }
 
 function roundToPair(spec: PairSpec, v: number): number {
@@ -341,11 +287,7 @@ function buildOneToRiskFib(direction: SignalDirection, entry: number, stopLoss: 
     swingStart, swingEnd, range, direction,
     ret_0_5: entry - dirSign * risk * 0.5,
     ret_0_618: entry - dirSign * risk * 0.618,
-    ext_1_272: tp1,
-    ext_1_618: tp1,
-    ext_2_0: tp1,
-    ext_2_618: tp1,
-    ext_4_236: tp1,
+    ext_1_272: tp1, ext_1_618: tp1, ext_2_0: tp1, ext_2_618: tp1, ext_4_236: tp1,
     tp1, tp2: tp1, tp3: tp1, tp4: tp1,
   };
 }
@@ -388,47 +330,79 @@ function buildOrderFromZone(args: {
     else return null;
   }
 
-  // ---- SL: 15-candle lookback swing low/high + buffer ----
-  const LOOKBACK = 15;
-  const recentCandles = tfCandles.slice(-LOOKBACK - 1);
+  // ---- SL: 5-candle M5 lookback → fallback 5-candle M15 lookback → zone edge ----
+  const M5_LOOKBACK = 5;
+  const M15_LOOKBACK = 5;
   const maxStopDist = atrTf * spec.maxStopAtrMul;
 
+  const m5Slice = tfCandles.slice(-M5_LOOKBACK - 1);
+  const m15CandlesForSl =
+    input.m15Candles && input.m15Candles.length >= M15_LOOKBACK + 1
+      ? input.m15Candles.slice(-(M15_LOOKBACK + 1))
+      : [];
+
   let stopLossRaw: number;
-  let slBasis: "lookback-low" | "lookback-high" | "zone-edge";
+  let slBasis: "m5-5lookback" | "m15-5lookback" | "zone-edge";
+  let slSourceLevel: number | null = null;
 
   if (side === "buy") {
-    const lowestLow = recentCandles.length > 0
-      ? Math.min(...recentCandles.map((c) => c.low))
-      : NaN;
-    const lookbackStop = Number.isFinite(lowestLow) ? lowestLow - slExtraBuffer : NaN;
-    const zoneStop = zone.bottom - slExtraBuffer;
-    if (
-      Number.isFinite(lookbackStop) &&
-      entryRaw - lookbackStop > 0 &&
-      entryRaw - lookbackStop <= maxStopDist
-    ) {
-      stopLossRaw = lookbackStop;
-      slBasis = "lookback-low";
+    // Try M5 5-candle low
+    const m5Low = m5Slice.length > 0 ? Math.min(...m5Slice.map((c) => c.low)) : NaN;
+    const m5Stop = Number.isFinite(m5Low) ? m5Low - slExtraBuffer : NaN;
+    const m5Valid =
+      Number.isFinite(m5Stop) &&
+      entryRaw - m5Stop >= spec.minStopDistance &&
+      entryRaw - m5Stop <= maxStopDist;
+
+    if (m5Valid) {
+      stopLossRaw = m5Stop;
+      slBasis = "m5-5lookback";
+      slSourceLevel = m5Low;
     } else {
-      stopLossRaw = zoneStop;
-      slBasis = "zone-edge";
+      // Fallback: M15 5-candle low
+      const m15Low = m15CandlesForSl.length > 0 ? Math.min(...m15CandlesForSl.map((c) => c.low)) : NaN;
+      const m15Stop = Number.isFinite(m15Low) ? m15Low - slExtraBuffer : NaN;
+      const m15Valid =
+        Number.isFinite(m15Stop) &&
+        entryRaw - m15Stop >= spec.minStopDistance &&
+        entryRaw - m15Stop <= maxStopDist;
+      if (m15Valid) {
+        stopLossRaw = m15Stop;
+        slBasis = "m15-5lookback";
+        slSourceLevel = m15Low;
+      } else {
+        stopLossRaw = zone.bottom - slExtraBuffer;
+        slBasis = "zone-edge";
+      }
     }
   } else {
-    const highestHigh = recentCandles.length > 0
-      ? Math.max(...recentCandles.map((c) => c.high))
-      : NaN;
-    const lookbackStop = Number.isFinite(highestHigh) ? highestHigh + slExtraBuffer : NaN;
-    const zoneStop = zone.top + slExtraBuffer;
-    if (
-      Number.isFinite(lookbackStop) &&
-      lookbackStop - entryRaw > 0 &&
-      lookbackStop - entryRaw <= maxStopDist
-    ) {
-      stopLossRaw = lookbackStop;
-      slBasis = "lookback-high";
+    // SELL — mirror
+    const m5High = m5Slice.length > 0 ? Math.max(...m5Slice.map((c) => c.high)) : NaN;
+    const m5Stop = Number.isFinite(m5High) ? m5High + slExtraBuffer : NaN;
+    const m5Valid =
+      Number.isFinite(m5Stop) &&
+      m5Stop - entryRaw >= spec.minStopDistance &&
+      m5Stop - entryRaw <= maxStopDist;
+
+    if (m5Valid) {
+      stopLossRaw = m5Stop;
+      slBasis = "m5-5lookback";
+      slSourceLevel = m5High;
     } else {
-      stopLossRaw = zoneStop;
-      slBasis = "zone-edge";
+      const m15High = m15CandlesForSl.length > 0 ? Math.max(...m15CandlesForSl.map((c) => c.high)) : NaN;
+      const m15Stop = Number.isFinite(m15High) ? m15High + slExtraBuffer : NaN;
+      const m15Valid =
+        Number.isFinite(m15Stop) &&
+        m15Stop - entryRaw >= spec.minStopDistance &&
+        m15Stop - entryRaw <= maxStopDist;
+      if (m15Valid) {
+        stopLossRaw = m15Stop;
+        slBasis = "m15-5lookback";
+        slSourceLevel = m15High;
+      } else {
+        stopLossRaw = zone.top + slExtraBuffer;
+        slBasis = "zone-edge";
+      }
     }
   }
 
@@ -439,7 +413,6 @@ function buildOrderFromZone(args: {
   if (Math.abs(entryE - stopLossE) < minStop) {
     stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
   }
-
   if (
     (direction === "long" && stopLossE >= entryE) ||
     (direction === "short" && stopLossE <= entryE)
@@ -447,12 +420,10 @@ function buildOrderFromZone(args: {
     stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
   }
 
-  // ---- TP: ONE target only, 1× risk ----
+  // ---- TP: ONE target — 1× risk ----
   const rData = buildOneToRiskFib(direction, entryE, stopLossE);
   const tp1 = roundToPair(spec, rData.tp1);
-  const tp2 = tp1;
-  const tp3 = tp1;
-  const tp4 = tp1;
+  const tp2 = tp1, tp3 = tp1, tp4 = tp1;
 
   const fibData: FibonacciData = {
     swingStart: roundToPair(spec, rData.swingStart),
@@ -461,11 +432,7 @@ function buildOrderFromZone(args: {
     direction,
     ret_0_5: roundToPair(spec, rData.ret_0_5),
     ret_0_618: roundToPair(spec, rData.ret_0_618),
-    ext_1_272: tp1,
-    ext_1_618: tp1,
-    ext_2_0: tp1,
-    ext_2_618: tp1,
-    ext_4_236: tp1,
+    ext_1_272: tp1, ext_1_618: tp1, ext_2_0: tp1, ext_2_618: tp1, ext_4_236: tp1,
     tp1, tp2, tp3, tp4,
   };
 
@@ -503,11 +470,11 @@ function buildOrderFromZone(args: {
   } as SupplyDemandZone;
 
   const slNote =
-    slBasis === "lookback-low"
-      ? `SL = 15-candle low − slExtra (${roundToPair(spec, slExtraBuffer)})`
-      : slBasis === "lookback-high"
-        ? `SL = 15-candle high + slExtra (${roundToPair(spec, slExtraBuffer)})`
-        : `SL = zone opposite edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) — lookback out of range`;
+    slBasis === "m5-5lookback"
+      ? `SL = 5-candle M5 low/high (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) + slExtra (${roundToPair(spec, slExtraBuffer)})`
+      : slBasis === "m15-5lookback"
+        ? `SL = 5-candle M15 low/high (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) + slExtra (${roundToPair(spec, slExtraBuffer)}) [M5 5-candle range invalid]`
+        : `SL = zone opposite edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) — no valid lookback in range`;
 
   return {
     pair,
@@ -529,7 +496,7 @@ function buildOrderFromZone(args: {
     score: 90,
     notes: [
       `${input.timeframe} ${signalLabel} from ${zone.type.toUpperCase()} zone`,
-      `1× risk TP: TP1 = entry + 1× risk (${tp1})`,
+      `TP1 = entry + 1× risk (${tp1})`,
       `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals} · minStop=${spec.minStopDistance}`,
       `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
       `Zone (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · source=${zone.tag} · label="${zone.rawLabel}"`,
@@ -543,7 +510,7 @@ function buildOrderFromZone(args: {
     fibonacci: fibData,
     setupStatus: "ready",
     institutional: {
-      engine: "ob-simple-1tp-15lookback",
+      engine: "ob-simple-1tp-5lookback-m5-m15",
       timeframe: input.timeframe,
       side,
       zoneSource: zone.tag,
@@ -563,6 +530,7 @@ function buildOrderFromZone(args: {
       baseBuffer: roundToPair(spec, baseBuffer),
       slExtraBuffer: roundToPair(spec, slExtraBuffer),
       slBasis,
+      slSourceLevel: slSourceLevel != null ? roundToPair(spec, slSourceLevel) : null,
       direction,
       orderType,
       signalLabel,
@@ -604,16 +572,13 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   const zones = collectTimeframeZones(input);
   const h1Trend = String((input.mtf?.h1Structure as any)?.trend ?? "neutral").toLowerCase();
 
-  // -- BUY side: demand zones only --
   const demandZones = zones.filter((z) => z.type === "demand");
   const supplyZones = zones.filter((z) => z.type === "supply");
 
-  // Pick closest demand zone below price for BUY LIMIT
   const buyZone = demandZones
     .filter((z) => z.top < currentPrice || z.bottom < currentPrice)
     .sort((a, b) => Math.abs(currentPrice - b.top) - Math.abs(currentPrice - a.top))[0];
 
-  // Pick closest supply zone above price for SELL LIMIT
   const sellZone = supplyZones
     .filter((z) => z.bottom > currentPrice || z.top > currentPrice)
     .sort((a, b) => Math.abs(a.bottom - currentPrice) - Math.abs(b.bottom - currentPrice))[0];
@@ -630,9 +595,6 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   if (buyLimit) setups.push(buyLimit);
   if (sellLimit) setups.push(sellLimit);
 
-  // If neither side produced a valid order, we still try the last-resort:
-  // pick the extreme zones by top/bottom regardless of side check. This is
-  // the "always return a signal" fallback.
   if (!setups.length) {
     const highest = zones.slice().sort((a, b) => b.top - a.top)[0];
     const lowest = zones.slice().sort((a, b) => a.bottom - b.bottom)[0];
