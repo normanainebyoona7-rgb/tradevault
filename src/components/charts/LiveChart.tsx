@@ -28,7 +28,8 @@ import { computeOverlays, type Overlays } from "@/lib/overlays";
 import type { Candle } from "@/lib/data/candles";
 import { useSpeechSynthesis } from "@/hooks/useSpeechSynthesis";
 
-const TIMEFRAMES = ["5m", "15m", "1H", "4H", "1D"];
+// Only M5 and H1 (per user)
+const TIMEFRAMES = ["5m", "1H"];
 
 const TF_SECONDS: Record<string, number> = {
   "1m": 60,
@@ -46,30 +47,9 @@ const RIGHT_PAD_BARS = 6;
 
 export type ViewerRole = "admin" | "vvip" | "vip" | "free";
 
-interface ChartSetup {
-  pair: string;
-  direction: "long" | "short";
-  zone?: { top: number; bottom: number; formedAt: number; type?: string };
-  entryPrice: number;
-  stopLossPrice: number;
-  takeProfit1Price: number;
-  takeProfit2Price?: number | null;
-  takeProfit3Price?: number | null;
-  takeProfit4Price?: number | null;
-  fibonacci?: any;
-  institutional?: any;
-  notes?: string[];
-  orderType?: string;
-  signalLabel?: string;
-  confidence?: string;
-  confidenceScore?: number;
-  simulatedOnly?: boolean;
-}
-
 interface AnalysisResult {
   status?: string;
   message?: string;
-  analysis?: string;
   signal?: any;
   signals?: any[];
   mtf?: any;
@@ -133,7 +113,7 @@ export function LiveChart({
   const candlesRef = useRef<Candle[]>([]);
   const candlesReadyRef = useRef(false);
   const overlaysRef = useRef<Overlays | null>(null);
-  const activeSetupRef = useRef<ChartSetup[]>([]);
+  const activeSetupRef = useRef<any[]>([]);
 
   const onDataLoadedRef = useRef(onDataLoaded);
   onDataLoadedRef.current = onDataLoaded;
@@ -145,7 +125,7 @@ export function LiveChart({
   onTimeframeChangeRef.current = onTimeframeChange;
 
   const [selectedPair, setSelectedPair] = useState(initialPair || "EUR/USD");
-  const [timeframe, setTimeframe] = useState(initialTimeframe || "15m");
+  const [timeframe, setTimeframe] = useState(initialTimeframe || "5m");
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -171,19 +151,24 @@ export function LiveChart({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
 
-  const [layers, setLayers] = useState({
+  // Fixed visual layers — always on (per user requirement):
+  //   Sessions shaded
+  //   Volume Profile (POC / VAH / VAL)
+  //   S&D / OB zones
+  // Everything else (FVG, Sweeps, SMC, Pivots, etc.) is OFF by default.
+  const layers = {
     zones: true,
+    volumeProfile: true,
+    sessions: true,
     fvg: false,
-    orderBlocks: true,
+    orderBlocks: false,
     sweeps: false,
     smcZones: false,
     liquidityPools: false,
     structure: false,
-    volumeProfile: false,
     premiumDiscount: false,
     pivots: false,
-    sessions: false,
-  });
+  };
   const layersRef = useRef(layers);
   layersRef.current = layers;
 
@@ -403,36 +388,68 @@ export function LiveChart({
       }
     };
 
-    const drawPositionBox = (
-      priceA: number | null | undefined,
-      priceB: number | null | undefined,
-      left: number,
-      width: number,
-      fill: string,
-      border: string,
-    ) => {
-      if (priceA == null || priceB == null) return;
-      if (!Number.isFinite(priceA) || !Number.isFinite(priceB)) return;
-      const yARaw = series.priceToCoordinate(priceA);
-      const yBRaw = series.priceToCoordinate(priceB);
-      if (yARaw == null || yBRaw == null) return;
-      const yA = yARaw as unknown as number;
-      const yB = yBRaw as unknown as number;
+    // ===== VOLUME PROFILE (ALWAYS ON) =====
+    if (ov?.volumeProfile) {
+      const vp: any = ov.volumeProfile;
+      const bins: any[] = Array.isArray(vp.bins) ? vp.bins : [];
+      const maxVol = bins.reduce((m, b) => Math.max(m, b.volume), 0);
+      if (maxVol > 0) {
+        const histWidth = Math.min(140, Math.max(60, right * 0.14));
+        const prices = bins.map((b) => b.price);
+        const yTopRaw = series.priceToCoordinate(Math.max(...prices));
+        const yBotRaw = series.priceToCoordinate(Math.min(...prices));
+        const yTop = yTopRaw != null ? (yTopRaw as unknown as number) : null;
+        const yBot = yBotRaw != null ? (yBotRaw as unknown as number) : null;
 
-      const box = document.createElement("div");
-      box.style.position = "absolute";
-      box.style.left = `${left}px`;
-      box.style.top = `${Math.min(yA, yB)}px`;
-      box.style.width = `${width}px`;
-      box.style.height = `${Math.max(2, Math.abs(yB - yA))}px`;
-      box.style.background = fill;
-      box.style.border = `1.5px solid ${border}`;
-      box.style.borderRadius = "2px";
-      box.style.pointerEvents = "none";
-      host.appendChild(box);
-    };
+        if (yTop != null && yBot != null) {
+          const span = Math.max(1, Math.abs(yBot - yTop));
+          const binH = span / bins.length;
+          for (const b of bins) {
+            const yRaw = series.priceToCoordinate(b.price);
+            if (yRaw == null) continue;
+            const y = yRaw as unknown as number;
+            const w = Math.max(1, (b.volume / maxVol) * histWidth);
+            const bar = document.createElement("div");
+            bar.style.position = "absolute";
+            bar.style.right = "4px";
+            bar.style.top = `${y - binH * 0.45}px`;
+            bar.style.width = `${w}px`;
+            bar.style.height = `${Math.max(1, binH * 0.9)}px`;
+            bar.style.background =
+              b.buyVolume >= b.sellVolume
+                ? "rgba(16,185,129,0.35)"
+                : "rgba(244,63,94,0.35)";
+            bar.style.pointerEvents = "none";
+            host.appendChild(bar);
+          }
+        }
+        drawHorizontalLine(vp.poc, "POC", "#eab308", false, 2);
+        drawHorizontalLine(vp.vah, "VAH", "#eab308", true, 1);
+        drawHorizontalLine(vp.val, "VAL", "#eab308", true, 1);
+      }
+    }
 
-    if (L.zones && ov?.sdZones?.length) {
+    // ===== SESSIONS (ALWAYS ON) =====
+    if (ov?.sessions && (ov as any).sessions.length) {
+      for (const s of (ov as any).sessions) {
+        drawBox(
+          s.high,
+          s.low,
+          0,
+          right,
+          s.name === "london"
+            ? "rgba(59,130,246,0.06)"
+            : s.name === "ny"
+              ? "rgba(251,146,60,0.06)"
+              : "rgba(148,163,184,0.05)",
+          "rgba(148,163,184,0.35)",
+          { dashed: true, label: `Session ${String(s.name).toUpperCase()}` },
+        );
+      }
+    }
+
+    // ===== S&D / ORDER BLOCK ZONES (ALWAYS ON) =====
+    if (ov?.sdZones?.length) {
       for (const z of ov.sdZones) {
         drawBox(
           z.top,
@@ -448,50 +465,11 @@ export function LiveChart({
       }
     }
 
-    if (L.fvg && ov?.fvgs?.length) {
-      for (const f of ov.fvgs as any[]) {
-        const top = Math.max(f.top ?? f.high ?? 0, f.bottom ?? f.low ?? 0);
-        const bottom = Math.min(f.top ?? f.high ?? 0, f.bottom ?? f.low ?? 0);
-        if (!Number.isFinite(top) || !Number.isFinite(bottom) || top === bottom)
-          continue;
-        const bull = (f.direction ?? f.type ?? "bullish") === "bullish";
-        drawBox(
-          top,
-          bottom,
-          0,
-          right,
-          bull ? "rgba(34,197,94,0.10)" : "rgba(239,68,68,0.10)",
-          bull ? "#16a34a" : "#dc2626",
-          { dashed: false, label: `FVG ${bull ? "Bull" : "Bear"}` },
-        );
-      }
-    }
-
-    if (L.orderBlocks && ov?.orderBlocks?.length) {
-      for (const o of ov.orderBlocks as any[]) {
-        const top = Math.max(o.top ?? o.high ?? 0, o.bottom ?? o.low ?? 0);
-        const bottom = Math.min(o.top ?? o.high ?? 0, o.bottom ?? o.low ?? 0);
-        if (!Number.isFinite(top) || !Number.isFinite(bottom) || top === bottom)
-          continue;
-        const bull = (o.direction ?? o.type ?? "bullish") === "bullish";
-        drawBox(
-          top,
-          bottom,
-          0,
-          right,
-          bull ? "rgba(59,130,246,0.10)" : "rgba(249,115,22,0.10)",
-          bull ? "#2563eb" : "#ea580c",
-          { dashed: false, label: `OB ${bull ? "Bull" : "Bear"}` },
-        );
-      }
-    }
-
-    // ===== SIGNAL OB + POSITION VISUAL — supports MULTIPLE setups =====
+    // ===== SIGNAL OB + ENTRY / SL / TP1 (per active signal) =====
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
 
-      // ---- Zone box (the OB the order came from) ----
       if (
         setup.zone &&
         Number.isFinite(setup.zone.top) &&
@@ -504,7 +482,9 @@ export function LiveChart({
           ? "rgba(16,185,129,0.18)"
           : "rgba(244,63,94,0.18)";
         const obBorder = isDemand ? "#059669" : "#e11d48";
-        const obLabel = isDemand ? "LuxAlgo SMC DEMAND OB" : "LuxAlgo SMC SUPPLY OB";
+        const obLabel = isDemand
+          ? "INSTITUTIONAL DEMAND OB"
+          : "INSTITUTIONAL SUPPLY OB";
         drawBox(
           setup.zone.top,
           setup.zone.bottom,
@@ -516,38 +496,37 @@ export function LiveChart({
         );
       }
 
-      // ---- Entry / SL / TP lines ----
       const entryP = setup.entryPrice;
       const slP = setup.stopLossPrice;
       const tp1 = setup.takeProfit1Price;
-      const tp2 = setup.takeProfit2Price;
-      const tp3 = setup.takeProfit3Price;
-      const tp4 = setup.takeProfit4Price ?? tp3 ?? tp2 ?? tp1;
 
       if (Number.isFinite(entryP) && Number.isFinite(slP)) {
         const boxLeft = Math.max(0, right * 0.55);
         const boxWidth = Math.max(90, right * 0.42);
 
         // risk zone (entry -> SL)
-        drawPositionBox(
-          entryP,
-          slP,
+        drawBox(
+          Math.max(entryP, slP),
+          Math.min(entryP, slP),
           boxLeft,
           boxWidth,
           "rgba(244,63,94,0.18)",
           "#f43f5e",
+          {},
         );
-        // reward zone (entry -> TP4)
-        drawPositionBox(
-          entryP,
-          tp4,
-          boxLeft,
-          boxWidth,
-          "rgba(56,189,248,0.14)",
-          "#0ea5e9",
-        );
+        // reward zone (entry -> TP1)
+        if (Number.isFinite(tp1)) {
+          drawBox(
+            Math.max(entryP, tp1),
+            Math.min(entryP, tp1),
+            boxLeft,
+            boxWidth,
+            "rgba(56,189,248,0.14)",
+            "#0ea5e9",
+            {},
+          );
+        }
 
-        // entry line
         const entryLabel =
           setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT");
         drawHorizontalLine(
@@ -561,16 +540,9 @@ export function LiveChart({
           "left",
           true,
         );
-
-        if (tp1 != null)
-          drawHorizontalLine(tp1, "TP1 (1.5R)", "#0d9488", true, 1.5, boxLeft, boxWidth, "left", true);
-        if (tp2 != null)
-          drawHorizontalLine(tp2, "TP2 (2.0R)", "#10b981", true, 1.5, boxLeft, boxWidth, "left", true);
-        if (tp3 != null)
-          drawHorizontalLine(tp3, "TP3 (3.5R)", "#22c55e", true, 1.5, boxLeft, boxWidth, "left", true);
-        if (tp4 != null)
-          drawHorizontalLine(tp4, "TP4 (6.0R)", "#16a34a", true, 1, boxLeft, boxWidth, "left", true);
-
+        if (Number.isFinite(tp1)) {
+          drawHorizontalLine(tp1, "TP1 (1R)", "#10b981", true, 1.5, boxLeft, boxWidth, "left", true);
+        }
         drawHorizontalLine(slP, "SL", "#dc2626", true, 1.5, boxLeft, boxWidth, "left", true);
       }
     }
@@ -692,10 +664,6 @@ export function LiveChart({
     }, 60);
     return () => clearTimeout(id);
   }, [isFullscreen, fitChartToView]);
-
-  useEffect(() => {
-    drawBoxesRef.current();
-  }, [layers]);
 
   useEffect(() => {
     let cancelled = false;
@@ -991,7 +959,6 @@ export function LiveChart({
       const data = await res.json();
 
       if (data.status === "signal") {
-        // ---- Read ALL returned signals (BUY + SELL limit) ----
         const returned: any[] =
           Array.isArray(data.signals) && data.signals.length > 0
             ? data.signals
@@ -1007,13 +974,9 @@ export function LiveChart({
             entryPrice: sig.entryPrice,
             stopLossPrice: sig.stopLossPrice,
             takeProfit1Price: sig.takeProfit1Price,
-            takeProfit2Price: sig.takeProfit2Price,
-            takeProfit3Price: sig.takeProfit3Price,
-            takeProfit4Price: sig.takeProfit4Price,
             signalLabel: sig.signalLabel,
             confidence: sig.confidence,
             zone: sig.zone,
-            fibonacci: sig.fibonacci,
             institutional: sig.institutional,
           }));
 
@@ -1024,9 +987,8 @@ export function LiveChart({
         if (voiceEnabled && voiceSupported && returned.length > 0) {
           const parts: string[] = [];
           for (const sig of returned) {
-            const dir = sig.direction === "short" ? "short" : "long";
             parts.push(
-              `${sig.signalLabel ?? dir} at ${formatPrice(pair, sig.entryPrice ?? 0)}, stop loss ${formatPrice(pair, sig.stopLossPrice ?? 0)}, TP1 ${formatPrice(pair, sig.takeProfit1Price ?? 0)}.`,
+              `${sig.signalLabel ?? sig.direction} at ${formatPrice(pair, sig.entryPrice ?? 0)}, stop loss ${formatPrice(pair, sig.stopLossPrice ?? 0)}, TP ${formatPrice(pair, sig.takeProfit1Price ?? 0)}.`,
             );
           }
           speakVoice(parts.join(" "), { rate: 1.05 });
@@ -1070,12 +1032,12 @@ export function LiveChart({
           ? "Connecting"
           : "Stale";
 
-  const s = analysis?.signal;
-  const signals: any[] = Array.isArray(analysis?.signals) && analysis!.signals!.length > 0
-    ? analysis!.signals!
-    : s
-      ? [s]
-      : [];
+  const signals: any[] =
+    Array.isArray(analysis?.signals) && analysis!.signals!.length > 0
+      ? analysis!.signals!
+      : analysis?.signal
+        ? [analysis.signal]
+        : [];
 
   const wrapperClass = isFullscreen
     ? "fixed inset-0 z-[100] flex flex-col overflow-hidden bg-card rounded-none border-0"
@@ -1220,36 +1182,9 @@ export function LiveChart({
           {analyzing ? "Analyzing OB…" : "Analyze OB Setup"}
         </button>
 
-        <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background px-2 py-1.5 text-[11px] font-semibold text-foreground">
-          {(
-            [
-              ["zones", "Zones"],
-              ["fvg", "FVG"],
-              ["orderBlocks", "OB"],
-              ["sweeps", "Sweeps"],
-              ["smcZones", "SMC"],
-              ["liquidityPools", "Pools"],
-              ["structure", "BOS/CHoCH"],
-              ["volumeProfile", "VP"],
-              ["premiumDiscount", "P/D"],
-              ["pivots", "Pivots"],
-              ["sessions", "Sessions"],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setLayers((prev) => ({ ...prev, [key]: !prev[key] }))}
-              className={`rounded px-1.5 py-0.5 transition ${
-                layers[key]
-                  ? "bg-primary text-primary-foreground"
-                  : "bg-muted text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <span className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2 py-1.5 text-[11px] font-semibold text-muted-foreground">
+          Entry: M5 · Trend: H1
+        </span>
 
         {lastUpdate && (
           <span className="ml-auto inline-flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -1270,12 +1205,12 @@ export function LiveChart({
           <div className="mb-3 flex items-start justify-between gap-2">
             <div>
               <h3 className="text-sm font-bold text-foreground">
-                {analysis.pair} · {analysis.timeframe} · LuxAlgo SMC OB
+                {analysis.pair} · {analysis.timeframe} · Institutional OB
               </h3>
               <p className="text-xs text-muted-foreground">
                 {signals.length > 1
-                  ? `${signals.length} active orders (BUY + SELL limit)`
-                  : analysis.message || "No setup"}
+                  ? `${signals.length} orders · BUY LIMIT + SELL LIMIT`
+                  : analysis.message || "Signal"}
               </p>
             </div>
             <button
@@ -1300,7 +1235,9 @@ export function LiveChart({
                   : conf === "WEAK"
                     ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
                     : "border-border bg-muted text-muted-foreground";
-              const confPrefix = conf === "WEAK" ? "⚠️ " : "";
+              const htfAligned = sig.institutional?.htfAligned;
+              const htfCounter = sig.institutional?.htfCounterTrend;
+              const h1Trend = String(sig.institutional?.h1Trend || "neutral").toUpperCase();
 
               return (
                 <div
@@ -1311,7 +1248,7 @@ export function LiveChart({
                       : "border-rose-500/40 bg-rose-500/5"
                   }`}
                 >
-                  <div className="mb-2 flex items-center justify-between gap-2">
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <span
                       className={`text-sm font-extrabold ${
                         isLong
@@ -1319,18 +1256,27 @@ export function LiveChart({
                           : "text-rose-600 dark:text-rose-400"
                       }`}
                     >
-                      {isLong ? "▲ LONG" : "▼ SHORT"} · {sig.signalLabel}
+                      {isLong ? "▲" : "▼"} {sig.signalLabel}
                     </span>
                     <span
                       className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${confClass}`}
-                      title={`Signal confidence: ${conf}`}
                     >
-                      {confPrefix}
                       {conf}
+                    </span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${
+                        htfAligned
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : htfCounter
+                            ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                            : "border-border bg-muted text-muted-foreground"
+                      }`}
+                    >
+                      H1: {h1Trend} {htfAligned ? "✓" : htfCounter ? "⚠" : ""}
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  <div className="grid grid-cols-3 gap-2">
                     <div className="rounded-lg border border-border bg-background px-3 py-2">
                       <div className="text-[10px] font-semibold uppercase text-muted-foreground">Entry</div>
                       <div className="text-sm font-bold tabular-nums">
@@ -1344,32 +1290,10 @@ export function LiveChart({
                       </div>
                     </div>
                     <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP1 · 1.5R</div>
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP1 (1R)</div>
                       <div className="text-sm font-bold tabular-nums text-emerald-600">
-                        {sig.takeProfit1Price != null ? formatPrice(analysis.pair, sig.takeProfit1Price) : "—"}
+                        {formatPrice(analysis.pair, sig.takeProfit1Price)}
                       </div>
-                    </div>
-                    <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP2 · 2.0R</div>
-                      <div className="text-sm font-bold tabular-nums text-emerald-600">
-                        {sig.takeProfit2Price != null ? formatPrice(analysis.pair, sig.takeProfit2Price) : "—"}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP3 · 3.5R</div>
-                      <div className="text-sm font-bold tabular-nums text-cyan-600">
-                        {sig.takeProfit3Price != null ? formatPrice(analysis.pair, sig.takeProfit3Price) : "—"}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP4 · 6.0R</div>
-                      <div className="text-sm font-bold tabular-nums text-purple-600">
-                        {sig.takeProfit4Price != null ? formatPrice(analysis.pair, sig.takeProfit4Price) : "—"}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">Risk</div>
-                      <div className="text-sm font-bold tabular-nums">{sig.riskPips} pips</div>
                     </div>
                   </div>
 

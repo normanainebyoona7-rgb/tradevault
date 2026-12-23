@@ -1,8 +1,12 @@
 // src/lib/signal.ts
-// ORDER BLOCK EXTREME ZONE ENGINE — ALWAYS RETURNS 2 ORDERS (BUY LIMIT + SELL LIMIT)
-// - SL = recent swing low (buy) / recent swing high (sell), 3×ATR max-distance guard,
-//       zone-edge fallback.
-// - TPs = fixed R-multiples: TP1=1.5R · TP2=2.0R · TP3=3.5R · TP4=6.0R.
+// SIMPLIFIED OB ENGINE — always returns BUY LIMIT + SELL LIMIT when candles exist
+// - Entry: zone.top + baseBuffer (buy demand) / zone.bottom - baseBuffer (sell supply)
+// - SL: 15-candle lookback swing low/high + slExtraBuffer, 3×ATR max-distance guard,
+//       zone-edge fallback
+// - TP: ONE target only — TP1 = entry + 1 × risk. TP2=TP3=TP4=TP1.
+// - BUY LIMIT only in demand zones; SELL LIMIT only in supply zones.
+// - Correct-side entries (BUY LIMIT < price, SELL LIMIT > price).
+// - HTF trend from H1 (mtf.h1Structure) attached to institutional for reference.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -12,8 +16,8 @@ import { detectSwingPoints } from "@/lib/market-structure";
 
 export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
-export type SignalLabel = "BUY LIMIT" | "SELL LIMIT" | "BUY STOP" | "SELL STOP";
-export type OrderType = "limit" | "stop";
+export type SignalLabel = "BUY LIMIT" | "SELL LIMIT";
+export type OrderType = "limit";
 export type SniperMode = "scoring" | "strict";
 export type Confidence = "HIGH" | "MEDIUM" | "WEAK";
 
@@ -135,148 +139,81 @@ function classifyPair(pair: string): PairSpec {
 
   if (p.includes("XAU")) {
     return {
-      cls: "gold",
-      pipSize: 0.01,
-      decimals: 2,
-      obBufferAtrMul: 0.5,
-      obBufferAbs: 2.5,
-      slExtraAtrMul: 0.75,
-      slExtraAbs: 3.0,
-      minStopDistance: 0.5,
-      maxStopAtrMul: 3.0,
+      cls: "gold", pipSize: 0.01, decimals: 2,
+      obBufferAtrMul: 0.5, obBufferAbs: 2.5,
+      slExtraAtrMul: 0.75, slExtraAbs: 3.0,
+      minStopDistance: 0.5, maxStopAtrMul: 3.0,
     };
   }
   if (p.includes("XAG")) {
     return {
-      cls: "silver",
-      pipSize: 0.01,
-      decimals: 3,
-      obBufferAtrMul: 0.5,
-      obBufferAbs: 0.10,
-      slExtraAtrMul: 0.75,
-      slExtraAbs: 0.15,
-      minStopDistance: 0.05,
-      maxStopAtrMul: 3.0,
+      cls: "silver", pipSize: 0.01, decimals: 3,
+      obBufferAtrMul: 0.5, obBufferAbs: 0.10,
+      slExtraAtrMul: 0.75, slExtraAbs: 0.15,
+      minStopDistance: 0.05, maxStopAtrMul: 3.0,
     };
   }
-  if (
-    p.includes("USOIL") ||
-    p.includes("UKOIL") ||
-    p.includes("WTI") ||
-    p.includes("BRENT") ||
-    p.includes("XTI") ||
-    p.includes("XBR")
-  ) {
+  if (p.includes("USOIL") || p.includes("UKOIL") || p.includes("WTI") || p.includes("BRENT") || p.includes("XTI") || p.includes("XBR")) {
     return {
-      cls: "oil",
-      pipSize: 0.001,
-      decimals: 3,
-      obBufferAtrMul: 0.5,
-      obBufferAbs: 0.10,
-      slExtraAtrMul: 0.75,
-      slExtraAbs: 0.15,
-      minStopDistance: 0.05,
-      maxStopAtrMul: 3.0,
+      cls: "oil", pipSize: 0.001, decimals: 3,
+      obBufferAtrMul: 0.5, obBufferAbs: 0.10,
+      slExtraAtrMul: 0.75, slExtraAbs: 0.15,
+      minStopDistance: 0.05, maxStopAtrMul: 3.0,
     };
   }
   if (p.includes("US30") || p.includes("DOW") || p.includes("DJ")) {
     return {
-      cls: "index",
-      pipSize: 1,
-      decimals: 1,
-      obBufferAtrMul: 0.5,
-      obBufferAbs: 20,
-      slExtraAtrMul: 0.75,
-      slExtraAbs: 30,
-      minStopDistance: 100,
-      maxStopAtrMul: 3.0,
+      cls: "index", pipSize: 1, decimals: 1,
+      obBufferAtrMul: 0.5, obBufferAbs: 20,
+      slExtraAtrMul: 0.75, slExtraAbs: 30,
+      minStopDistance: 100, maxStopAtrMul: 3.0,
     };
   }
-  if (
-    p.includes("NAS100") ||
-    p.includes("USTEC") ||
-    p.includes("SPX500") ||
-    p.includes("US500") ||
-    p.includes("GER40") ||
-    p.includes("DE40") ||
-    p.includes("UK100") ||
-    p.includes("JP225") ||
-    p.includes("NIKKEI")
-  ) {
+  if (p.includes("NAS100") || p.includes("USTEC") || p.includes("SPX500") || p.includes("US500") || p.includes("GER40") || p.includes("DE40") || p.includes("UK100") || p.includes("JP225") || p.includes("NIKKEI")) {
     return {
-      cls: "index",
-      pipSize: 1,
-      decimals: 2,
-      obBufferAtrMul: 0.5,
-      obBufferAbs: 20,
-      slExtraAtrMul: 0.75,
-      slExtraAbs: 30,
-      minStopDistance: 100,
-      maxStopAtrMul: 3.0,
+      cls: "index", pipSize: 1, decimals: 2,
+      obBufferAtrMul: 0.5, obBufferAbs: 20,
+      slExtraAtrMul: 0.75, slExtraAbs: 30,
+      minStopDistance: 100, maxStopAtrMul: 3.0,
     };
   }
   if (p.includes("BTC")) {
     return {
-      cls: "crypto",
-      pipSize: 0.1,
-      decimals: 2,
-      obBufferAtrMul: 0.5,
-      obBufferAbs: 50,
-      slExtraAtrMul: 0.75,
-      slExtraAbs: 80,
-      minStopDistance: 100,
-      maxStopAtrMul: 3.0,
+      cls: "crypto", pipSize: 0.1, decimals: 2,
+      obBufferAtrMul: 0.5, obBufferAbs: 50,
+      slExtraAtrMul: 0.75, slExtraAbs: 80,
+      minStopDistance: 100, maxStopAtrMul: 3.0,
     };
   }
   if (p.includes("ETH")) {
     return {
-      cls: "crypto",
-      pipSize: 0.1,
-      decimals: 2,
-      obBufferAtrMul: 0.5,
-      obBufferAbs: 50,
-      slExtraAtrMul: 0.75,
-      slExtraAbs: 80,
-      minStopDistance: 100,
-      maxStopAtrMul: 3.0,
+      cls: "crypto", pipSize: 0.1, decimals: 2,
+      obBufferAtrMul: 0.5, obBufferAbs: 50,
+      slExtraAtrMul: 0.75, slExtraAbs: 80,
+      minStopDistance: 100, maxStopAtrMul: 3.0,
     };
   }
   if (p.includes("JPY")) {
     return {
-      cls: "jpy",
-      pipSize: 0.01,
-      decimals: 3,
-      obBufferAtrMul: 0.5,
-      obBufferAbs: 0.015,
-      slExtraAtrMul: 0.75,
-      slExtraAbs: 0.020,
-      minStopDistance: 0.05,
-      maxStopAtrMul: 3.0,
+      cls: "jpy", pipSize: 0.01, decimals: 3,
+      obBufferAtrMul: 0.5, obBufferAbs: 0.015,
+      slExtraAtrMul: 0.75, slExtraAbs: 0.020,
+      minStopDistance: 0.05, maxStopAtrMul: 3.0,
     };
   }
   if (p.length === 6 && !/[0-9]/.test(p) && p !== "XAUUSD" && p !== "XAGUSD") {
     return {
-      cls: "fx",
-      pipSize: 0.0001,
-      decimals: 5,
-      obBufferAtrMul: 0.5,
-      obBufferAbs: 0.00015,
-      slExtraAtrMul: 0.75,
-      slExtraAbs: 0.00020,
-      minStopDistance: 0.00010,
-      maxStopAtrMul: 3.0,
+      cls: "fx", pipSize: 0.0001, decimals: 5,
+      obBufferAtrMul: 0.5, obBufferAbs: 0.00015,
+      slExtraAtrMul: 0.75, slExtraAbs: 0.00020,
+      minStopDistance: 0.00010, maxStopAtrMul: 3.0,
     };
   }
   return {
-    cls: "unknown",
-    pipSize: 0.0001,
-    decimals: 5,
-    obBufferAtrMul: 0.5,
-    obBufferAbs: 0.00015,
-    slExtraAtrMul: 0.75,
-    slExtraAbs: 0.00020,
-    minStopDistance: 0.00010,
-    maxStopAtrMul: 3.0,
+    cls: "unknown", pipSize: 0.0001, decimals: 5,
+    obBufferAtrMul: 0.5, obBufferAbs: 0.00015,
+    slExtraAtrMul: 0.75, slExtraAbs: 0.00020,
+    minStopDistance: 0.00010, maxStopAtrMul: 3.0,
   };
 }
 
@@ -342,28 +279,26 @@ function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate
     if (Array.isArray(arr)) for (const z of arr) if (z) raw.push({ ...z, __tag: tag });
   };
 
-  if (tf === "15m") {
-    pushAll(mtf.m15Zones, "mtf.m15Zones");
-    pushAll(mtf.m15SMCZones, "mtf.m15SMCZones");
-    pushAll(mtf.m15LiquidityZones, "mtf.m15LiquidityZones");
-    pushAll(ov15.sdZones, "m15Overlays.sdZones");
-    pushAll(ov15.supplyDemandZones, "m15Overlays.supplyDemandZones");
-    pushAll(ov15.orderBlocks, "m15Overlays.orderBlocks");
-  } else if (tf === "5m") {
+  if (tf === "5m") {
     pushAll(ov5.sdZones, "m5Overlays.sdZones");
     pushAll(ov5.supplyDemandZones, "m5Overlays.supplyDemandZones");
     pushAll(ov5.orderBlocks, "m5Overlays.orderBlocks");
+    pushAll(ov.sdZones, "overlays.sdZones");
+    pushAll(ov.orderBlocks, "overlays.orderBlocks");
+  } else if (tf === "15m") {
+    pushAll(mtf.m15Zones, "mtf.m15Zones");
+    pushAll(mtf.m15SMCZones, "mtf.m15SMCZones");
+    pushAll(ov15.sdZones, "m15Overlays.sdZones");
+    pushAll(ov15.supplyDemandZones, "m15Overlays.supplyDemandZones");
+    pushAll(ov15.orderBlocks, "m15Overlays.orderBlocks");
   } else if (tf === "1H") {
     pushAll(mtf.h1Zones, "mtf.h1Zones");
     pushAll(mtf.orderBlocks, "mtf.orderBlocks");
+    pushAll(ov.sdZones, "overlays.sdZones");
+    pushAll(ov.orderBlocks, "overlays.orderBlocks");
   } else {
     pushAll(ov.sdZones, "overlays.sdZones");
     pushAll(ov.supplyDemandZones, "overlays.supplyDemandZones");
-    pushAll(ov.orderBlocks, "overlays.orderBlocks");
-  }
-
-  if (tf !== "15m" && tf !== "5m") {
-    pushAll(ov.sdZones, "overlays.sdZones");
     pushAll(ov.orderBlocks, "overlays.orderBlocks");
   }
 
@@ -393,15 +328,12 @@ function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate
   });
 }
 
-// ===== FIXED R-MULTIPLE TARGETS ============================================
+// ===== 1× RISK TP ==========================================================
 
-function buildRMultipleData(direction: SignalDirection, entry: number, stopLoss: number): FibonacciData {
+function buildOneToRiskFib(direction: SignalDirection, entry: number, stopLoss: number): FibonacciData {
   const risk = Math.abs(entry - stopLoss) || 1;
   const dirSign = direction === "long" ? 1 : -1;
-  const tp1 = entry + dirSign * risk * 1.5;
-  const tp2 = entry + dirSign * risk * 2.0;
-  const tp3 = entry + dirSign * risk * 3.5;
-  const tp4 = entry + dirSign * risk * 6.0;
+  const tp1 = entry + dirSign * risk * 1.0;
   const swingStart = direction === "long" ? entry - risk * 2 : entry + risk * 2;
   const swingEnd = entry;
   const range = Math.abs(swingEnd - swingStart) || risk * 2;
@@ -409,8 +341,12 @@ function buildRMultipleData(direction: SignalDirection, entry: number, stopLoss:
     swingStart, swingEnd, range, direction,
     ret_0_5: entry - dirSign * risk * 0.5,
     ret_0_618: entry - dirSign * risk * 0.618,
-    ext_1_272: tp1, ext_1_618: tp2, ext_2_0: tp3, ext_2_618: tp3, ext_4_236: tp4,
-    tp1, tp2, tp3, tp4,
+    ext_1_272: tp1,
+    ext_1_618: tp1,
+    ext_2_0: tp1,
+    ext_2_618: tp1,
+    ext_4_236: tp1,
+    tp1, tp2: tp1, tp3: tp1, tp4: tp1,
   };
 }
 
@@ -424,8 +360,9 @@ function buildOrderFromZone(args: {
   atrTf: number;
   tfCandles: Candle[];
   mode: SniperMode;
+  h1Trend: string;
 }): TradingSignal | null {
-  const { zone, side, input, spec, atrTf, tfCandles, mode } = args;
+  const { zone, side, input, spec, atrTf, tfCandles, mode, h1Trend } = args;
   const { currentPrice, pair } = input;
 
   const baseBuffer = Math.max(atrTf * spec.obBufferAtrMul, spec.obBufferAbs);
@@ -451,43 +388,44 @@ function buildOrderFromZone(args: {
     else return null;
   }
 
-  // ---- SL: recent swing low (buy) / recent swing high (sell) ----
-  const swings = detectSwingPoints(tfCandles, 2);
+  // ---- SL: 15-candle lookback swing low/high + buffer ----
+  const LOOKBACK = 15;
+  const recentCandles = tfCandles.slice(-LOOKBACK - 1);
   const maxStopDist = atrTf * spec.maxStopAtrMul;
 
   let stopLossRaw: number;
-  let slBasis: "swing-low" | "swing-high" | "zone-edge";
+  let slBasis: "lookback-low" | "lookback-high" | "zone-edge";
 
   if (side === "buy") {
-    const swingLow = swings
-      .filter((s) => s.kind === "low" && s.price < entryRaw)
-      .sort((a, b) => b.index - a.index)[0];
-    const swingStop = swingLow ? swingLow.price - slExtraBuffer : NaN;
+    const lowestLow = recentCandles.length > 0
+      ? Math.min(...recentCandles.map((c) => c.low))
+      : NaN;
+    const lookbackStop = Number.isFinite(lowestLow) ? lowestLow - slExtraBuffer : NaN;
     const zoneStop = zone.bottom - slExtraBuffer;
     if (
-      Number.isFinite(swingStop) &&
-      entryRaw - swingStop > 0 &&
-      entryRaw - swingStop <= maxStopDist
+      Number.isFinite(lookbackStop) &&
+      entryRaw - lookbackStop > 0 &&
+      entryRaw - lookbackStop <= maxStopDist
     ) {
-      stopLossRaw = swingStop;
-      slBasis = "swing-low";
+      stopLossRaw = lookbackStop;
+      slBasis = "lookback-low";
     } else {
       stopLossRaw = zoneStop;
       slBasis = "zone-edge";
     }
   } else {
-    const swingHigh = swings
-      .filter((s) => s.kind === "high" && s.price > entryRaw)
-      .sort((a, b) => b.index - a.index)[0];
-    const swingStop = swingHigh ? swingHigh.price + slExtraBuffer : NaN;
+    const highestHigh = recentCandles.length > 0
+      ? Math.max(...recentCandles.map((c) => c.high))
+      : NaN;
+    const lookbackStop = Number.isFinite(highestHigh) ? highestHigh + slExtraBuffer : NaN;
     const zoneStop = zone.top + slExtraBuffer;
     if (
-      Number.isFinite(swingStop) &&
-      swingStop - entryRaw > 0 &&
-      swingStop - entryRaw <= maxStopDist
+      Number.isFinite(lookbackStop) &&
+      lookbackStop - entryRaw > 0 &&
+      lookbackStop - entryRaw <= maxStopDist
     ) {
-      stopLossRaw = swingStop;
-      slBasis = "swing-high";
+      stopLossRaw = lookbackStop;
+      slBasis = "lookback-high";
     } else {
       stopLossRaw = zoneStop;
       slBasis = "zone-edge";
@@ -509,25 +447,12 @@ function buildOrderFromZone(args: {
     stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
   }
 
-  // ---- TP1..TP4: FIXED R-multiples (1.5R / 2.0R / 3.5R / 6.0R) ----
-  const rData = buildRMultipleData(direction, entryE, stopLossE);
-  let tp1 = roundToPair(spec, rData.tp1);
-  let tp2 = roundToPair(spec, rData.tp2);
-  let tp3 = roundToPair(spec, rData.tp3);
-  let tp4 = roundToPair(spec, rData.tp4);
-
-  if (Math.abs(tp1 - entryE) < minStop) {
-    tp1 = roundToPair(spec, side === "buy" ? entryE + minStop : entryE - minStop);
-  }
-  if (Math.abs(tp2 - entryE) < minStop) {
-    tp2 = roundToPair(spec, side === "buy" ? entryE + minStop * 1.5 : entryE - minStop * 1.5);
-  }
-  if (Math.abs(tp3 - entryE) < minStop) {
-    tp3 = roundToPair(spec, side === "buy" ? entryE + minStop * 2 : entryE - minStop * 2);
-  }
-  if (Math.abs(tp4 - entryE) < minStop) {
-    tp4 = roundToPair(spec, side === "buy" ? entryE + minStop * 3 : entryE - minStop * 3);
-  }
+  // ---- TP: ONE target only, 1× risk ----
+  const rData = buildOneToRiskFib(direction, entryE, stopLossE);
+  const tp1 = roundToPair(spec, rData.tp1);
+  const tp2 = tp1;
+  const tp3 = tp1;
+  const tp4 = tp1;
 
   const fibData: FibonacciData = {
     swingStart: roundToPair(spec, rData.swingStart),
@@ -536,31 +461,34 @@ function buildOrderFromZone(args: {
     direction,
     ret_0_5: roundToPair(spec, rData.ret_0_5),
     ret_0_618: roundToPair(spec, rData.ret_0_618),
-    ext_1_272: roundToPair(spec, rData.ext_1_272),
-    ext_1_618: roundToPair(spec, rData.ext_1_618),
-    ext_2_0: roundToPair(spec, rData.ext_2_0),
-    ext_2_618: roundToPair(spec, rData.ext_2_618),
-    ext_4_236: roundToPair(spec, rData.ext_4_236),
-    tp1,
-    tp2,
-    tp3,
-    tp4,
+    ext_1_272: tp1,
+    ext_1_618: tp1,
+    ext_2_0: tp1,
+    ext_2_618: tp1,
+    ext_4_236: tp1,
+    tp1, tp2, tp3, tp4,
   };
 
   const risk = Math.abs(entryE - stopLossE);
   const toPips = (p: number) => Math.round(Math.abs(p - entryE) / spec.pipSize);
   const riskPips = Math.max(1, Math.round(risk / spec.pipSize));
-  const rewardPips: [number, number, number, number] = [
-    toPips(tp1), toPips(tp2), toPips(tp3), toPips(tp4),
-  ];
-  const rr = (r: number) => `1:${(r / (riskPips || 1)).toFixed(1)}`;
-  const riskReward: [string, string, string, string] = [
-    rr(rewardPips[0]), rr(rewardPips[1]), rr(rewardPips[2]), rr(rewardPips[3]),
-  ];
+  const tpPips = toPips(tp1);
+  const rewardPips: [number, number, number, number] = [tpPips, tpPips, tpPips, tpPips];
+  const rr = `1:${(tpPips / (riskPips || 1)).toFixed(1)}`;
+  const riskReward: [string, string, string, string] = [rr, rr, rr, rr];
 
   const session = getSession();
   const sessionGood = session === "london" || session === "ny" || session === "overlap";
   const lastCandle = tfCandles[tfCandles.length - 1];
+
+  const htfAligned =
+    (direction === "long" && h1Trend === "bullish") ||
+    (direction === "short" && h1Trend === "bearish");
+  const htfCounterTrend =
+    (direction === "long" && h1Trend === "bearish") ||
+    (direction === "short" && h1Trend === "bullish");
+
+  const confidence: Confidence = htfCounterTrend ? "MEDIUM" : "HIGH";
 
   const microZone: SupplyDemandZone = {
     type: side === "buy" ? "demand" : "supply",
@@ -575,11 +503,11 @@ function buildOrderFromZone(args: {
   } as SupplyDemandZone;
 
   const slNote =
-    slBasis === "swing-low"
-      ? `SL below recent swing low + slExtra (${roundToPair(spec, slExtraBuffer)})`
-      : slBasis === "swing-high"
-        ? `SL above recent swing high + slExtra (${roundToPair(spec, slExtraBuffer)})`
-        : `SL at zone opposite edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) — no swing in range`;
+    slBasis === "lookback-low"
+      ? `SL = 15-candle low − slExtra (${roundToPair(spec, slExtraBuffer)})`
+      : slBasis === "lookback-high"
+        ? `SL = 15-candle high + slExtra (${roundToPair(spec, slExtraBuffer)})`
+        : `SL = zone opposite edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) — lookback out of range`;
 
   return {
     pair,
@@ -597,25 +525,25 @@ function buildOrderFromZone(args: {
     riskPips,
     rewardPips,
     riskReward,
-    confidence: "HIGH",
+    confidence,
     score: 90,
     notes: [
-      `${input.timeframe} EXTREME OB — ${signalLabel} from ${zone.type.toUpperCase()} zone`,
-      `Targets: TP1=1.5R · TP2=2.0R · TP3=3.5R · TP4=6.0R`,
-      `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals} · minStop=${spec.minStopDistance} · maxStop=${roundToPair(spec, maxStopDist)}`,
+      `${input.timeframe} ${signalLabel} from ${zone.type.toUpperCase()} zone`,
+      `1× risk TP: TP1 = entry + 1× risk (${tp1})`,
+      `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals} · minStop=${spec.minStopDistance}`,
       `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
       `Zone (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · source=${zone.tag} · label="${zone.rawLabel}"`,
       `Current price: ${roundToPair(spec, currentPrice)}`,
       `Entry = ${side === "buy" ? "zone + baseBuffer" : "zone − baseBuffer"} = ${entryE}`,
       `SL = ${stopLossE} · ${slNote} · basis=${slBasis}`,
-      `TP1=${tp1} · TP2=${tp2} · TP3=${tp3} · TP4=${tp4}`,
-      `R:R → ${riskReward[0]} / ${riskReward[1]} / ${riskReward[2]} / ${riskReward[3]}`,
+      `TP1 = ${tp1} · R:R = ${rr}`,
+      `H1 trend: ${h1Trend.toUpperCase()}${htfAligned ? " ✓ aligned" : htfCounterTrend ? " ⚠ counter-trend" : ""}`,
     ],
     zone: microZone,
     fibonacci: fibData,
     setupStatus: "ready",
     institutional: {
-      engine: "ob-extreme-tf-engine-dual-v5",
+      engine: "ob-simple-1tp-15lookback",
       timeframe: input.timeframe,
       side,
       zoneSource: zone.tag,
@@ -640,9 +568,12 @@ function buildOrderFromZone(args: {
       signalLabel,
       slExact: stopLossE,
       sniperMode: mode,
-      tpMethod: "fixed-r-multiple",
-      tpMultiples: [1.5, 2.0, 3.5, 6.0],
+      tpMethod: "one-r",
+      tpMultiples: [1.0, 1.0, 1.0, 1.0],
       currentPrice: roundToPair(spec, currentPrice),
+      h1Trend,
+      htfAligned,
+      htfCounterTrend,
     },
   };
 }
@@ -671,42 +602,54 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
 
   const atrTf = calcATR(candles, 14);
   const zones = collectTimeframeZones(input);
+  const h1Trend = String((input.mtf?.h1Structure as any)?.trend ?? "neutral").toLowerCase();
 
-  if (!zones.length) {
-    return { setup: null, reason: `No OB / Supply / Demand zones found on ${timeframe} chart.`, notes: [], setups: [], demandSignal: null, supplySignal: null };
-  }
+  // -- BUY side: demand zones only --
+  const demandZones = zones.filter((z) => z.type === "demand");
+  const supplyZones = zones.filter((z) => z.type === "supply");
 
-  const highest = zones.slice().sort((a, b) => b.top - a.top)[0];
-  const lowest = zones.slice().sort((a, b) => a.bottom - b.bottom)[0];
+  // Pick closest demand zone below price for BUY LIMIT
+  const buyZone = demandZones
+    .filter((z) => z.top < currentPrice || z.bottom < currentPrice)
+    .sort((a, b) => Math.abs(currentPrice - b.top) - Math.abs(currentPrice - a.top))[0];
 
-  const buyLimit = buildOrderFromZone({
-    zone: lowest,
-    side: "buy",
-    input,
-    spec,
-    atrTf,
-    tfCandles: candles,
-    mode,
-  });
+  // Pick closest supply zone above price for SELL LIMIT
+  const sellZone = supplyZones
+    .filter((z) => z.bottom > currentPrice || z.top > currentPrice)
+    .sort((a, b) => Math.abs(a.bottom - currentPrice) - Math.abs(b.bottom - currentPrice))[0];
 
-  const sellLimit = buildOrderFromZone({
-    zone: highest,
-    side: "sell",
-    input,
-    spec,
-    atrTf,
-    tfCandles: candles,
-    mode,
-  });
+  const buyLimit = buyZone
+    ? buildOrderFromZone({ zone: buyZone, side: "buy", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
+    : null;
+
+  const sellLimit = sellZone
+    ? buildOrderFromZone({ zone: sellZone, side: "sell", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
+    : null;
 
   const setups: TradingSignal[] = [];
   if (buyLimit) setups.push(buyLimit);
   if (sellLimit) setups.push(sellLimit);
 
+  // If neither side produced a valid order, we still try the last-resort:
+  // pick the extreme zones by top/bottom regardless of side check. This is
+  // the "always return a signal" fallback.
+  if (!setups.length) {
+    const highest = zones.slice().sort((a, b) => b.top - a.top)[0];
+    const lowest = zones.slice().sort((a, b) => a.bottom - b.bottom)[0];
+    const fallbackBuy = lowest && lowest.type === "demand"
+      ? buildOrderFromZone({ zone: lowest, side: "buy", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
+      : null;
+    const fallbackSell = highest && highest.type === "supply"
+      ? buildOrderFromZone({ zone: highest, side: "sell", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
+      : null;
+    if (fallbackBuy) setups.push(fallbackBuy);
+    if (fallbackSell) setups.push(fallbackSell);
+  }
+
   if (!setups.length) {
     return {
       setup: null,
-      reason: `${timeframe}: zones exist but neither side is valid for a LIMIT order given current price (${roundToPair(spec, currentPrice)}).`,
+      reason: `${timeframe}: no demand zone below price or supply zone above price for a LIMIT order (price ${roundToPair(spec, currentPrice)}).`,
       notes: [],
       setups: [],
       demandSignal: null,
@@ -714,27 +657,25 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     };
   }
 
-  const primary = buyLimit ?? sellLimit!;
+  const buy = setups.find((s) => s.direction === "long") ?? null;
+  const sell = setups.find((s) => s.direction === "short") ?? null;
+  const primary = buy ?? sell!;
 
   const parts: string[] = [];
-  if (buyLimit) parts.push(`BUY LIMIT @ ${buyLimit.entry} (SL ${buyLimit.stopLoss})`);
-  if (sellLimit) parts.push(`SELL LIMIT @ ${sellLimit.entry} (SL ${sellLimit.stopLoss})`);
+  if (buy) parts.push(`BUY LIMIT @ ${buy.entry} (SL ${buy.stopLoss}, TP ${buy.takeProfit1})`);
+  if (sell) parts.push(`SELL LIMIT @ ${sell.entry} (SL ${sell.stopLoss}, TP ${sell.takeProfit1})`);
 
   const notes: string[] = [];
-  if (buyLimit) {
-    notes.push(`BUY LIMIT  @ ${buyLimit.entry} · SL ${buyLimit.stopLoss} · TP1 ${buyLimit.takeProfit1} / TP2 ${buyLimit.takeProfit2} / TP3 ${buyLimit.takeProfit3} / TP4 ${buyLimit.takeProfit4}`);
-  }
-  if (sellLimit) {
-    notes.push(`SELL LIMIT @ ${sellLimit.entry} · SL ${sellLimit.stopLoss} · TP1 ${sellLimit.takeProfit1} / TP2 ${sellLimit.takeProfit2} / TP3 ${sellLimit.takeProfit3} / TP4 ${sellLimit.takeProfit4}`);
-  }
+  if (buy) notes.push(`BUY LIMIT @ ${buy.entry} · SL ${buy.stopLoss} · TP1 ${buy.takeProfit1} (1× risk)`);
+  if (sell) notes.push(`SELL LIMIT @ ${sell.entry} · SL ${sell.stopLoss} · TP1 ${sell.takeProfit1} (1× risk)`);
 
   return {
     setup: primary,
-    reason: `${timeframe} EXTREME OB [${spec.cls.toUpperCase()}]: ${parts.join(" | ")}`,
+    reason: `${timeframe} OB [H1 ${h1Trend.toUpperCase()}]: ${parts.join(" | ")}`,
     notes,
     setups,
-    demandSignal: buyLimit,
-    supplySignal: sellLimit,
+    demandSignal: buy,
+    supplySignal: sell,
   };
 }
 
