@@ -68,11 +68,15 @@ interface ChartSetup {
 
 interface AnalysisResult {
   status?: string;
+  chartTimeframe?: string;
   message?: string;
   analysis?: string;
   signal?: any;
   signals?: any[];
   mtf?: any;
+  smc?: any;
+  entryTimeframe?: string;
+  simulatedOnly?: boolean;
   pair: string;
   timeframe: string;
 }
@@ -93,6 +97,83 @@ function palette() {
     grid: dark ? "#143028" : "#eef2f1",
     border: dark ? "#143028" : "#e5e7eb",
   };
+}
+
+type FixedSessionProfile = {
+  name: string;
+  bins: { low: number; high: number; volume: number }[];
+  poc: number;
+  vah: number;
+  val: number;
+  totalVolume: number;
+};
+
+// Fixed EAT windows (UTC+3): Asia 02-10, London 10-18, New York 16-24.
+// These are configurable chart windows; they intentionally do not claim to
+// follow London/New York daylight-saving changes automatically.
+function buildFixedSessionProfiles(candles: Candle[]): FixedSessionProfile[] {
+  const lastSessionCandle = candles[candles.length - 1];
+  if (!lastSessionCandle) return [];
+  const latestEAT = new Date(Number(lastSessionCandle.time) * 1000 + 3 * 60 * 60 * 1000);
+  const dayKey = `${latestEAT.getUTCFullYear()}-${String(latestEAT.getUTCMonth() + 1).padStart(2, "0")}-${String(latestEAT.getUTCDate()).padStart(2, "0")}`;
+  const windows = [
+    { name: "ASIA", start: 2, end: 10 },
+    { name: "LONDON", start: 10, end: 18 },
+    { name: "NEW YORK", start: 16, end: 24 },
+  ];
+  const dayCandles = candles.filter((c) => {
+    const d = new Date(Number(c.time) * 1000 + 3 * 60 * 60 * 1000);
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+    return key === dayKey && Number(c.volume ?? 0) > 0;
+  });
+
+  return windows.map((window) => {
+    const sessionCandles = dayCandles.filter((c) => {
+      const hour = new Date(Number(c.time) * 1000 + 3 * 60 * 60 * 1000).getUTCHours();
+      return hour >= window.start && hour < window.end;
+    });
+    if (!sessionCandles.length) return null;
+    const low = Math.min(...sessionCandles.map((c) => c.low));
+    const high = Math.max(...sessionCandles.map((c) => c.high));
+    const range = Math.max(high - low, Math.abs(high) * 1e-8, 1e-8);
+    const binCount = 28;
+    const step = range / binCount;
+    const bins = Array.from({ length: binCount }, (_, i) => ({
+      low: low + i * step,
+      high: low + (i + 1) * step,
+      volume: 0,
+    }));
+    for (const candle of sessionCandles) {
+      const typical = (candle.high + candle.low + candle.close) / 3;
+      const index = Math.max(0, Math.min(binCount - 1, Math.floor((typical - low) / step)));
+      bins[index].volume += Number(candle.volume ?? 0);
+    }
+    const totalVolume = bins.reduce((sum, bin) => sum + bin.volume, 0);
+    if (totalVolume <= 0) return null;
+    const pocIndex = bins.reduce((best, bin, i) => bin.volume > bins[best].volume ? i : best, 0);
+    let left = pocIndex;
+    let right = pocIndex;
+    let accumulated = bins[pocIndex].volume;
+    while (accumulated < totalVolume * 0.7 && (left > 0 || right < bins.length - 1)) {
+      const leftVolume = left > 0 ? bins[left - 1].volume : -1;
+      const rightVolume = right < bins.length - 1 ? bins[right + 1].volume : -1;
+      if (rightVolume >= leftVolume && right < bins.length - 1) {
+        right++;
+        accumulated += bins[right].volume;
+      } else if (left > 0) {
+        left--;
+        accumulated += bins[left].volume;
+      } else break;
+    }
+    return {
+      name: window.name,
+      bins,
+      poc: (bins[pocIndex].low + bins[pocIndex].high) / 2,
+      vah: bins[right].high,
+      val: bins[left].low,
+      totalVolume,
+    };
+  }).filter((profile): profile is FixedSessionProfile => profile !== null);
 }
 
 export function LiveChart({
@@ -131,6 +212,7 @@ export function LiveChart({
   >([]);
 
   const candlesRef = useRef<Candle[]>([]);
+  const sessionCandlesRef = useRef<Candle[]>([]);
   const candlesReadyRef = useRef(false);
   const overlaysRef = useRef<Overlays | null>(null);
   const activeSetupRef = useRef<ChartSetup[]>([]);
@@ -179,7 +261,7 @@ export function LiveChart({
     smcZones: false,
     liquidityPools: false,
     structure: false,
-    volumeProfile: false,
+    volumeProfile: true,
     premiumDiscount: false,
     pivots: false,
     sessions: false,
@@ -432,6 +514,60 @@ export function LiveChart({
       host.appendChild(box);
     };
 
+    if (L.volumeProfile) {
+      const profileSource = sessionCandlesRef.current.length ? sessionCandlesRef.current : candles;
+      const profiles = buildFixedSessionProfiles(profileSource);
+      profiles.forEach((profile, profileIndex) => {
+        const maxVolume = Math.max(...profile.bins.map((bin) => bin.volume), 1);
+        const slotRight = Math.max(8, right - 8 - profileIndex * 58);
+        for (const bin of profile.bins) {
+          if (bin.volume <= 0) continue;
+          const yTop = series.priceToCoordinate(bin.high);
+          const yBottom = series.priceToCoordinate(bin.low);
+          if (yTop == null || yBottom == null) continue;
+          const bar = document.createElement("div");
+          bar.style.position = "absolute";
+          bar.style.right = `${Math.max(8, right - slotRight)}px`;
+          bar.style.top = `${Math.min(yTop as number, yBottom as number)}px`;
+          bar.style.width = `${Math.max(2, (bin.volume / maxVolume) * 46)}px`;
+          bar.style.height = `${Math.max(1, Math.abs((yBottom as number) - (yTop as number)))}px`;
+          bar.style.background = profile.name === "ASIA" ? "rgba(59,130,246,.32)" : profile.name === "LONDON" ? "rgba(16,185,129,.32)" : "rgba(249,115,22,.32)";
+          bar.style.pointerEvents = "none";
+          host.appendChild(bar);
+        }
+        const color = profile.name === "ASIA" ? "#3b82f6" : profile.name === "LONDON" ? "#10b981" : "#f97316";
+        drawHorizontalLine(profile.poc, `${profile.name} POC`, color, false, 1.8, 0, right, "right", true);
+        drawHorizontalLine(profile.vah, `${profile.name} VAH`, color, true, 1, 0, right, "right", false);
+        drawHorizontalLine(profile.val, `${profile.name} VAL`, color, true, 1, 0, right, "right", false);
+      });
+    }
+
+    // SMC-style overlays from the API's selected-chart-timeframe detector.
+    if (L.smcZones && Array.isArray(analysis?.smc?.orderBlocks)) {
+      for (const block of analysis.smc.orderBlocks) {
+        const top = Number(block.top ?? block.high ?? block.upper);
+        const bottom = Number(block.bottom ?? block.low ?? block.lower);
+        if (!Number.isFinite(top) || !Number.isFinite(bottom) || top <= bottom) continue;
+        const bullish = String(block.direction ?? block.type ?? block.bias ?? "").toLowerCase().includes("bull");
+        drawBox(top, bottom, 0, right, bullish ? "rgba(16,185,129,.12)" : "rgba(244,63,94,.12)", bullish ? "#059669" : "#e11d48", { label: `SMC ${bullish ? "Bullish" : "Bearish"} OB` });
+      }
+    }
+    if (L.structure && Array.isArray(analysis?.smc?.breaks)) {
+      for (const item of analysis.smc.breaks) {
+        const price = Number(item.level ?? item.price ?? item.breakPrice ?? item.y);
+        if (!Number.isFinite(price)) continue;
+        const label = String(item.label ?? item.type ?? item.event ?? "BOS/CHoCH");
+        const color = /choch/i.test(label) ? "#a855f7" : "#0ea5e9";
+        drawHorizontalLine(price, label.toUpperCase(), color, true, 1.2, 0, right, "right", true);
+      }
+    }
+    if (L.sweeps && Array.isArray(analysis?.mtf?.liquiditySweeps)) {
+      for (const sweep of analysis.mtf.liquiditySweeps) {
+        const price = Number(sweep.price ?? sweep.level ?? sweep.sweptLevel);
+        if (Number.isFinite(price)) drawHorizontalLine(price, "LIQUIDITY SWEEP", "#d946ef", true, 1.2, 0, right, "right", true);
+      }
+    }
+
     if (L.zones && ov?.sdZones?.length) {
       for (const z of ov.sdZones) {
         drawBox(
@@ -486,7 +622,7 @@ export function LiveChart({
       }
     }
 
-    // ===== SIGNAL OB + POSITION VISUAL — supports MULTIPLE setups =====
+    // ===== SINGLE SIMULATED APA LIMIT PROPOSAL =====
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
@@ -504,7 +640,7 @@ export function LiveChart({
           ? "rgba(16,185,129,0.18)"
           : "rgba(244,63,94,0.18)";
         const obBorder = isDemand ? "#059669" : "#e11d48";
-        const obLabel = isDemand ? "LuxAlgo SMC DEMAND OB" : "LuxAlgo SMC SUPPLY OB";
+        const obLabel = isDemand ? "APA DEMAND ZONE" : "APA SUPPLY ZONE";
         drawBox(
           setup.zone.top,
           setup.zone.bottom,
@@ -718,6 +854,7 @@ export function LiveChart({
         candlesReadyRef.current = false;
         clearChartVisuals();
         candlesRef.current = [];
+        sessionCandlesRef.current = [];
         overlaysRef.current = null;
         series.setData([]);
         setCandleCount(0);
@@ -745,6 +882,26 @@ export function LiveChart({
           }
           return;
         }
+
+        let profileCandles: Candle[] = candles;
+        if (timeframe !== "5m") {
+          try {
+            const profileRes = await fetch(
+              `/api/test-candles?pair=${encodeURIComponent(selectedPair)}&tf=5m&overlays=0`,
+              { cache: "no-store" },
+            );
+            if (profileRes.ok) {
+              const profileJson = await profileRes.json();
+              if (Array.isArray(profileJson.candles) && profileJson.candles.length) {
+                profileCandles = profileJson.candles as Candle[];
+              }
+            }
+          } catch {
+            // Fall back to the displayed candles; session segmentation is less precise on higher TFs.
+          }
+        }
+        if (cancelled) return;
+        sessionCandlesRef.current = profileCandles;
 
         const ov: Overlays =
           json.overlays ?? computeOverlays(selectedPair, candles);
@@ -991,48 +1148,57 @@ export function LiveChart({
       const data = await res.json();
 
       if (data.status === "signal") {
-        // ---- Read ALL returned signals (BUY + SELL limit) ----
-        const returned: any[] =
-          Array.isArray(data.signals) && data.signals.length > 0
-            ? data.signals
-            : data.signal
-              ? [data.signal]
-              : [];
-
-        activeSetupRef.current = returned
-          .filter((sig) => Number.isFinite(sig?.entryPrice))
-          .map((sig) => ({
-            pair,
-            direction: sig.direction,
-            entryPrice: sig.entryPrice,
-            stopLossPrice: sig.stopLossPrice,
-            takeProfit1Price: sig.takeProfit1Price,
-            takeProfit2Price: sig.takeProfit2Price,
-            takeProfit3Price: sig.takeProfit3Price,
-            takeProfit4Price: sig.takeProfit4Price,
-            signalLabel: sig.signalLabel,
-            confidence: sig.confidence,
-            zone: sig.zone,
-            fibonacci: sig.fibonacci,
-            institutional: sig.institutional,
-          }));
+        // The API contract is one selected, simulation-only M5 candidate.
+        const candidate = data.signal;
+        const validDirection = candidate?.direction === "long" || candidate?.direction === "short";
+        const expectedLabel = candidate?.direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
+        const validCandidate = Boolean(
+          candidate && validDirection && candidate.orderType === "limit" &&
+          candidate.signalLabel === expectedLabel && candidate.simulatedOnly === true &&
+          Number.isFinite(candidate.entryPrice) && Number.isFinite(candidate.stopLossPrice) &&
+          Number.isFinite(candidate.takeProfit1Price)
+        );
+        if (!validCandidate) {
+          activeSetupRef.current = [];
+          setAnalysis(null);
+          setAnalyzeError(data.message || "No valid single M5 limit candidate was returned.");
+          return;
+        }
+        activeSetupRef.current = [{
+          pair,
+          direction: candidate.direction,
+          entryPrice: candidate.entryPrice,
+          stopLossPrice: candidate.stopLossPrice,
+          takeProfit1Price: candidate.takeProfit1Price,
+          takeProfit2Price: candidate.takeProfit2Price,
+          takeProfit3Price: candidate.takeProfit3Price,
+          takeProfit4Price: candidate.takeProfit4Price,
+          signalLabel: candidate.signalLabel,
+          confidence: candidate.confidence,
+          confidenceScore: candidate.confidenceScore,
+          zone: candidate.zone,
+          fibonacci: candidate.fibonacci,
+          institutional: candidate.institutional,
+          simulatedOnly: true,
+        }];
 
         setAnalysis(data);
         drawBoxesRef.current();
         fitChartToView(VISIBLE_BARS);
 
-        if (voiceEnabled && voiceSupported && returned.length > 0) {
-          const parts: string[] = [];
-          for (const sig of returned) {
-            const dir = sig.direction === "short" ? "short" : "long";
-            parts.push(
-              `${sig.signalLabel ?? dir} at ${formatPrice(pair, sig.entryPrice ?? 0)}, stop loss ${formatPrice(pair, sig.stopLossPrice ?? 0)}, TP1 ${formatPrice(pair, sig.takeProfit1Price ?? 0)}.`,
-            );
-          }
-          speakVoice(parts.join(" "), { rate: 1.05 });
+        if (voiceEnabled && voiceSupported) {
+          const dir = candidate.direction === "short" ? "short" : "long";
+          speakVoice(
+            `${candidate.signalLabel} simulated M5 candidate at ${formatPrice(pair, candidate.entryPrice)}, stop loss ${formatPrice(pair, candidate.stopLossPrice)}, TP1 ${formatPrice(pair, candidate.takeProfit1Price)}.`,
+            { rate: 1.05 },
+          );
         }
       } else {
-        setAnalyzeError(data.message || "No setup found.");
+        // Keep returned SMC data available for chart layers even when no candidate qualifies.
+        activeSetupRef.current = [];
+        setAnalysis(data);
+        setAnalyzeError(data.message || "No valid M5 limit candidate.");
+        drawBoxesRef.current();
       }
     } catch (e: any) {
       if (sequence !== analysisSequenceRef.current) return;
@@ -1071,11 +1237,7 @@ export function LiveChart({
           : "Stale";
 
   const s = analysis?.signal;
-  const signals: any[] = Array.isArray(analysis?.signals) && analysis!.signals!.length > 0
-    ? analysis!.signals!
-    : s
-      ? [s]
-      : [];
+  const signals: any[] = s ? [s] : [];
 
   const wrapperClass = isFullscreen
     ? "fixed inset-0 z-[100] flex flex-col overflow-hidden bg-card rounded-none border-0"
@@ -1217,7 +1379,7 @@ export function LiveChart({
           className="inline-flex items-center gap-2 rounded-lg bg-brand-gradient px-4 py-2 text-sm font-semibold text-white shadow-glow transition hover:opacity-95 disabled:opacity-60"
         >
           {analyzing ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />}
-          {analyzing ? "Analyzing OB…" : "Analyze OB Setup"}
+          {analyzing ? "Analyzing M5…" : "Analyze APA (M5)"}
         </button>
 
         <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background px-2 py-1.5 text-[11px] font-semibold text-foreground">
@@ -1230,7 +1392,7 @@ export function LiveChart({
               ["smcZones", "SMC"],
               ["liquidityPools", "Pools"],
               ["structure", "BOS/CHoCH"],
-              ["volumeProfile", "VP"],
+              ["volumeProfile", "Fixed VP"],
               ["premiumDiscount", "P/D"],
               ["pivots", "Pivots"],
               ["sessions", "Sessions"],
@@ -1270,12 +1432,10 @@ export function LiveChart({
           <div className="mb-3 flex items-start justify-between gap-2">
             <div>
               <h3 className="text-sm font-bold text-foreground">
-                {analysis.pair} · {analysis.timeframe} · LuxAlgo SMC OB
+                {analysis.pair} • Chart {analysis.chartTimeframe || analysis.timeframe} • Entry M5 • SMC-style
               </h3>
               <p className="text-xs text-muted-foreground">
-                {signals.length > 1
-                  ? `${signals.length} active orders (BUY + SELL limit)`
-                  : analysis.message || "No setup"}
+                {analysis.message || "One simulation-only limit candidate"}
               </p>
             </div>
             <button
@@ -1319,7 +1479,7 @@ export function LiveChart({
                           : "text-rose-600 dark:text-rose-400"
                       }`}
                     >
-                      {isLong ? "▲ LONG" : "▼ SHORT"} · {sig.signalLabel}
+                      {isLong ? "▲ LONG" : "▼ SHORT"} • {sig.signalLabel} • M5 SIMULATION
                     </span>
                     <span
                       className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${confClass}`}
@@ -1344,25 +1504,25 @@ export function LiveChart({
                       </div>
                     </div>
                     <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP1 · 1.5R</div>
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP1 • 1.5R</div>
                       <div className="text-sm font-bold tabular-nums text-emerald-600">
                         {sig.takeProfit1Price != null ? formatPrice(analysis.pair, sig.takeProfit1Price) : "—"}
                       </div>
                     </div>
                     <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP2 · 2.0R</div>
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP2 • 2.0R</div>
                       <div className="text-sm font-bold tabular-nums text-emerald-600">
                         {sig.takeProfit2Price != null ? formatPrice(analysis.pair, sig.takeProfit2Price) : "—"}
                       </div>
                     </div>
                     <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP3 · 3.5R</div>
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP3 • 3.5R</div>
                       <div className="text-sm font-bold tabular-nums text-cyan-600">
                         {sig.takeProfit3Price != null ? formatPrice(analysis.pair, sig.takeProfit3Price) : "—"}
                       </div>
                     </div>
                     <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP4 · 6.0R</div>
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP4 • 6.0R</div>
                       <div className="text-sm font-bold tabular-nums text-purple-600">
                         {sig.takeProfit4Price != null ? formatPrice(analysis.pair, sig.takeProfit4Price) : "—"}
                       </div>
@@ -1377,7 +1537,7 @@ export function LiveChart({
                     <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
                       {sig.notes.map((note: string, i: number) => (
                         <li key={i} className="truncate" title={note}>
-                          · {note}
+                          • {note}
                         </li>
                       ))}
                     </ul>
