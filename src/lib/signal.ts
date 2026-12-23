@@ -1,13 +1,13 @@
 // src/lib/signal.ts
 // ORDER BLOCK EXTREME ZONE ENGINE — ALWAYS RETURNS 2 ORDERS (BUY LIMIT + SELL LIMIT)
-// Fixed: correct-side entry, single slExtraBuffer, MT5 decimals per symbol,
-//        stop-level floor, both orders preserved in `setups`.
-// pipSize values aligned with src/lib/pairs.ts (single source of truth).
+// SL = recent M15 swing low (buy) / recent M15 swing high (sell), with buffer.
+// Falls back to zone opposite edge if no swing in range.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
 import type { VerifiedPrice } from "@/lib/analysis";
 import type { SupplyDemandZone } from "@/lib/zone-strategy";
+import { detectSwingPoints } from "@/lib/market-structure";
 
 export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
@@ -126,6 +126,9 @@ interface PairSpec {
   slExtraAtrMul: number;
   slExtraAbs: number;
   minStopDistance: number;
+  /** Maximum stop distance, in ATR(M15) multiples. If a swing-based SL is
+   *  farther than this from entry, fall back to the zone edge. */
+  maxStopAtrMul: number;
 }
 
 function classifyPair(pair: string): PairSpec {
@@ -134,13 +137,14 @@ function classifyPair(pair: string): PairSpec {
   if (p.includes("XAU")) {
     return {
       cls: "gold",
-      pipSize: 0.01, // matches pairs.ts
+      pipSize: 0.01,
       decimals: 2,
       obBufferAtrMul: 0.5,
       obBufferAbs: 2.5,
       slExtraAtrMul: 0.75,
       slExtraAbs: 3.0,
       minStopDistance: 0.5,
+      maxStopAtrMul: 3.0,
     };
   }
   if (p.includes("XAG")) {
@@ -153,6 +157,7 @@ function classifyPair(pair: string): PairSpec {
       slExtraAtrMul: 0.75,
       slExtraAbs: 0.15,
       minStopDistance: 0.05,
+      maxStopAtrMul: 3.0,
     };
   }
   if (
@@ -172,6 +177,7 @@ function classifyPair(pair: string): PairSpec {
       slExtraAtrMul: 0.75,
       slExtraAbs: 0.15,
       minStopDistance: 0.05,
+      maxStopAtrMul: 3.0,
     };
   }
   if (p.includes("US30") || p.includes("DOW") || p.includes("DJ")) {
@@ -184,6 +190,7 @@ function classifyPair(pair: string): PairSpec {
       slExtraAtrMul: 0.75,
       slExtraAbs: 30,
       minStopDistance: 100,
+      maxStopAtrMul: 3.0,
     };
   }
   if (
@@ -206,30 +213,33 @@ function classifyPair(pair: string): PairSpec {
       slExtraAtrMul: 0.75,
       slExtraAbs: 30,
       minStopDistance: 100,
+      maxStopAtrMul: 3.0,
     };
   }
   if (p.includes("BTC")) {
     return {
       cls: "crypto",
-      pipSize: 0.1, // matches pairs.ts
+      pipSize: 0.1,
       decimals: 2,
       obBufferAtrMul: 0.5,
       obBufferAbs: 50,
       slExtraAtrMul: 0.75,
       slExtraAbs: 80,
       minStopDistance: 100,
+      maxStopAtrMul: 3.0,
     };
   }
   if (p.includes("ETH")) {
     return {
       cls: "crypto",
-      pipSize: 0.1, // matches pairs.ts
+      pipSize: 0.1,
       decimals: 2,
       obBufferAtrMul: 0.5,
       obBufferAbs: 50,
       slExtraAtrMul: 0.75,
       slExtraAbs: 80,
       minStopDistance: 100,
+      maxStopAtrMul: 3.0,
     };
   }
   if (p.includes("JPY")) {
@@ -242,6 +252,7 @@ function classifyPair(pair: string): PairSpec {
       slExtraAtrMul: 0.75,
       slExtraAbs: 0.020,
       minStopDistance: 0.05,
+      maxStopAtrMul: 3.0,
     };
   }
   if (p.length === 6 && !/[0-9]/.test(p) && p !== "XAUUSD" && p !== "XAGUSD") {
@@ -254,6 +265,7 @@ function classifyPair(pair: string): PairSpec {
       slExtraAtrMul: 0.75,
       slExtraAbs: 0.00020,
       minStopDistance: 0.00010,
+      maxStopAtrMul: 3.0,
     };
   }
   return {
@@ -265,6 +277,7 @@ function classifyPair(pair: string): PairSpec {
     slExtraAtrMul: 0.75,
     slExtraAbs: 0.00020,
     minStopDistance: 0.00010,
+    maxStopAtrMul: 3.0,
   };
 }
 
@@ -439,7 +452,52 @@ function buildOrderFromZone(args: {
     else return null;
   }
 
-  const stopLossRaw = side === "buy" ? zone.bottom - slExtraBuffer : zone.top + slExtraBuffer;
+  // ---- SL: recent swing low (buy) / recent swing high (sell) ----
+  // Uses detectSwingPoints on the selected-timeframe candles. If no swing is
+  // found in range, or the swing is more than maxStopAtrMul×ATR away, we fall
+  // back to the zone opposite edge.
+  const swings = detectSwingPoints(tfCandles, 2);
+  const maxStopDist = atrTf * spec.maxStopAtrMul;
+
+  let stopLossRaw: number;
+  let slBasis: "swing-low" | "swing-high" | "zone-edge";
+
+  if (side === "buy") {
+    // Find the most recent swing LOW that is below the entry
+    const swingLow = swings
+      .filter((s) => s.kind === "low" && s.price < entryRaw)
+      .sort((a, b) => b.index - a.index)[0];
+    const swingStop = swingLow ? swingLow.price - slExtraBuffer : NaN;
+    const zoneStop = zone.bottom - slExtraBuffer;
+    if (
+      Number.isFinite(swingStop) &&
+      entryRaw - swingStop > 0 &&
+      entryRaw - swingStop <= maxStopDist
+    ) {
+      stopLossRaw = swingStop;
+      slBasis = "swing-low";
+    } else {
+      stopLossRaw = zoneStop;
+      slBasis = "zone-edge";
+    }
+  } else {
+    const swingHigh = swings
+      .filter((s) => s.kind === "high" && s.price > entryRaw)
+      .sort((a, b) => b.index - a.index)[0];
+    const swingStop = swingHigh ? swingHigh.price + slExtraBuffer : NaN;
+    const zoneStop = zone.top + slExtraBuffer;
+    if (
+      Number.isFinite(swingStop) &&
+      swingStop - entryRaw > 0 &&
+      swingStop - entryRaw <= maxStopDist
+    ) {
+      stopLossRaw = swingStop;
+      slBasis = "swing-high";
+    } else {
+      stopLossRaw = zoneStop;
+      slBasis = "zone-edge";
+    }
+  }
 
   const entryE = roundToPair(spec, entryRaw);
   let stopLossE = roundToPair(spec, stopLossRaw);
@@ -498,6 +556,13 @@ function buildOrderFromZone(args: {
     atZone: true,
   } as SupplyDemandZone;
 
+  const slNote =
+    slBasis === "swing-low"
+      ? `SL below recent swing low + slExtra (${roundToPair(spec, slExtraBuffer)})`
+      : slBasis === "swing-high"
+        ? `SL above recent swing high + slExtra (${roundToPair(spec, slExtraBuffer)})`
+        : `SL at zone opposite edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) — no swing in range`;
+
   return {
     pair,
     timeframe: input.timeframe,
@@ -519,12 +584,12 @@ function buildOrderFromZone(args: {
     notes: [
       `${input.timeframe} EXTREME OB — ${signalLabel} from ${zone.type.toUpperCase()} zone`,
       `Targets: TP1=1.5R · TP2=2.0R · TP3=3.5R · TP4=6.0R`,
-      `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals} · minStop=${spec.minStopDistance}`,
+      `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals} · minStop=${spec.minStopDistance} · maxStop=${roundToPair(spec, maxStopDist)}`,
       `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
       `Zone (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · source=${zone.tag} · label="${zone.rawLabel}"`,
       `Current price: ${roundToPair(spec, currentPrice)}`,
       `Entry = ${side === "buy" ? "zone + baseBuffer" : "zone − baseBuffer"} = ${entryE}`,
-      `SL = ${side === "buy" ? "zone.bottom − slExtra" : "zone.top + slExtra"} = ${stopLossE} (slExtra=${roundToPair(spec, slExtraBuffer)}, base=${roundToPair(spec, baseBuffer)})`,
+      `SL = ${stopLossE} · ${slNote} · basis=${slBasis}`,
       `TP1=${tp1} · TP2=${tp2} · TP3=${tp3} · TP4=${tp4}`,
       `R:R → ${riskReward[0]} / ${riskReward[1]} / ${riskReward[2]} / ${riskReward[3]}`,
     ],
@@ -545,7 +610,7 @@ function buildOrderFromZone(args: {
     },
     setupStatus: "ready",
     institutional: {
-      engine: "ob-extreme-tf-engine-dual-v2",
+      engine: "ob-extreme-tf-engine-dual-v3",
       timeframe: input.timeframe,
       side,
       zoneSource: zone.tag,
@@ -555,6 +620,7 @@ function buildOrderFromZone(args: {
       pipSize: spec.pipSize,
       decimals: spec.decimals,
       minStopDistance: spec.minStopDistance,
+      maxStopDistance: roundToPair(spec, maxStopDist),
       zone: {
         type: zone.type,
         top: roundToPair(spec, zone.top),
@@ -563,6 +629,7 @@ function buildOrderFromZone(args: {
       },
       baseBuffer: roundToPair(spec, baseBuffer),
       slExtraBuffer: roundToPair(spec, slExtraBuffer),
+      slBasis,
       direction,
       orderType,
       signalLabel,
