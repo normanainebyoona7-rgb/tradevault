@@ -151,11 +151,6 @@ export function LiveChart({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
 
-  // Fixed visual layers — always on (per user requirement):
-  //   Sessions shaded
-  //   Volume Profile (POC / VAH / VAL)
-  //   S&D / OB zones
-  // Everything else (FVG, Sweeps, SMC, Pivots, etc.) is OFF by default.
   const layers = {
     zones: true,
     volumeProfile: true,
@@ -465,7 +460,7 @@ export function LiveChart({
       }
     }
 
-    // ===== SIGNAL OB + ENTRY / SL / TP1 (per active signal) =====
+    // ===== SIGNAL OB + ENTRY / SL / TP1 / TP2 / TP3 (per active signal) =====
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
@@ -499,6 +494,8 @@ export function LiveChart({
       const entryP = setup.entryPrice;
       const slP = setup.stopLossPrice;
       const tp1 = setup.takeProfit1Price;
+      const tp2 = setup.takeProfit2Price;
+      const tp3 = setup.takeProfit3Price;
 
       if (Number.isFinite(entryP) && Number.isFinite(slP)) {
         const boxLeft = Math.max(0, right * 0.55);
@@ -541,7 +538,13 @@ export function LiveChart({
           true,
         );
         if (Number.isFinite(tp1)) {
-          drawHorizontalLine(tp1, "TP1 (1R)", "#10b981", true, 1.5, boxLeft, boxWidth, "left", true);
+          drawHorizontalLine(tp1, "TP1 (1.5R)", "#10b981", true, 1.5, boxLeft, boxWidth, "left", true);
+        }
+        if (Number.isFinite(tp2)) {
+          drawHorizontalLine(tp2, "TP2 (3R)", "#34d399", true, 1.2, boxLeft, boxWidth, "left", true);
+        }
+        if (Number.isFinite(tp3)) {
+          drawHorizontalLine(tp3, "TP3 (6R)", "#6ee7b7", true, 1.0, boxLeft, boxWidth, "left", true);
         }
         drawHorizontalLine(slP, "SL", "#dc2626", true, 1.5, boxLeft, boxWidth, "left", true);
       }
@@ -974,6 +977,9 @@ export function LiveChart({
             entryPrice: sig.entryPrice,
             stopLossPrice: sig.stopLossPrice,
             takeProfit1Price: sig.takeProfit1Price,
+            takeProfit2Price: sig.takeProfit2Price,
+            takeProfit3Price: sig.takeProfit3Price,
+            takeProfit4Price: sig.takeProfit4Price,
             signalLabel: sig.signalLabel,
             confidence: sig.confidence,
             zone: sig.zone,
@@ -988,7 +994,7 @@ export function LiveChart({
           const parts: string[] = [];
           for (const sig of returned) {
             parts.push(
-              `${sig.signalLabel ?? sig.direction} at ${formatPrice(pair, sig.entryPrice ?? 0)}, stop loss ${formatPrice(pair, sig.stopLossPrice ?? 0)}, TP ${formatPrice(pair, sig.takeProfit1Price ?? 0)}.`,
+              `${sig.signalLabel ?? sig.direction} at ${formatPrice(pair, sig.entryPrice ?? 0)}, stop loss ${formatPrice(pair, sig.stopLossPrice ?? 0)}, TP1 ${formatPrice(pair, sig.takeProfit1Price ?? 0)}, TP2 ${formatPrice(pair, sig.takeProfit2Price ?? 0)}, TP3 ${formatPrice(pair, sig.takeProfit3Price ?? 0)}.`,
             );
           }
           speakVoice(parts.join(" "), { rate: 1.05 });
@@ -1238,6 +1244,7 @@ export function LiveChart({
               const htfAligned = sig.institutional?.htfAligned;
               const htfCounter = sig.institutional?.htfCounterTrend;
               const h1Trend = String(sig.institutional?.h1Trend || "neutral").toUpperCase();
+              const mtfAlign = sig.institutional?.mtfAlignment as string | undefined;
 
               return (
                 <div
@@ -1274,6 +1281,11 @@ export function LiveChart({
                     >
                       H1: {h1Trend} {htfAligned ? "✓" : htfCounter ? "⚠" : ""}
                     </span>
+                    {mtfAlign && (
+                      <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-bold uppercase text-muted-foreground">
+                        MTF: {mtfAlign}
+                      </span>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-3 gap-2">
@@ -1290,9 +1302,33 @@ export function LiveChart({
                       </div>
                     </div>
                     <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP1 (1R)</div>
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP1 (1.5R)</div>
                       <div className="text-sm font-bold tabular-nums text-emerald-600">
                         {formatPrice(analysis.pair, sig.takeProfit1Price)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP2 (3R)</div>
+                      <div className="text-sm font-bold tabular-nums text-emerald-500">
+                        {sig.takeProfit2Price != null
+                          ? formatPrice(analysis.pair, sig.takeProfit2Price)
+                          : "—"}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP3 (6R)</div>
+                      <div className="text-sm font-bold tabular-nums text-emerald-400">
+                        {sig.takeProfit3Price != null
+                          ? formatPrice(analysis.pair, sig.takeProfit3Price)
+                          : "—"}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">R:R</div>
+                      <div className="text-sm font-bold tabular-nums text-foreground">
+                        {Array.isArray(sig.riskReward) && sig.riskReward.length > 0
+                          ? `${sig.riskReward[0]} / ${sig.riskReward[1]} / ${sig.riskReward[2]}`
+                          : "—"}
                       </div>
                     </div>
                   </div>
