@@ -9,6 +9,7 @@ export interface SMCCandle {
   low: number;
   close: number;
   is_green: boolean;
+  time?: number;
 }
 
 export interface SMCLiquidity {
@@ -37,6 +38,7 @@ export interface SMCSupplyDemand {
   top: number;
   bottom: number;
   index: number;
+  formedAt: number;
 }
 
 export interface MTFCheck {
@@ -277,11 +279,11 @@ export function detectSupplyDemand(candles: SMCCandle[]): SMCSupplyDemand[] {
     if (nextBody < avgRange * 1.5) continue;
 
     if (next.close > next.open && next.close > base.high) {
-      zones.push({ type: "demand", top: base.high, bottom: base.low, index: i });
+      zones.push({ type: "demand", top: base.high, bottom: base.low, index: i, formedAt: base.time ?? i });
     }
 
     if (next.close < next.open && next.close < base.low) {
-      zones.push({ type: "supply", top: base.high, bottom: base.low, index: i });
+      zones.push({ type: "supply", top: base.high, bottom: base.low, index: i, formedAt: base.time ?? i });
     }
   }
 
