@@ -1,5 +1,5 @@
 // src/lib/signal.ts
-// VP + SMC + PRICE-ACTION + LIQUIDITY SNIPER ENGINE — MTF-AWARE
+// VP + SMC + PRICE-ACTION + LIQUIDITY SNIPER ENGINE — MTF-AWARE, ATR-SIZED
 //
 // ONE signal, ALWAYS:
 //   - exactly one order per analysis
@@ -8,25 +8,23 @@
 //   - sniper entry: candidate level within min(current ATR×2, M15 ATR×2) of
 //     price (nearest if none); market-anchored fallback beyond current ATR×4
 //
-// Candidates come from every concept on every timeframe the route passes:
-//   - current TF overlays: VP (VAH/POC/VAL), sdZones, smcSupplyDemand,
-//     orderBlocks, fvgs, liquidityZones, last-candle PA highs/lows
-//   - M15 overlays: same set, tagged "mtf_m15_*"
-//   - M5 overlays: same set, tagged "mtf_m5_*"
-//   - H4 / H1 structures: lastSwingHigh, lastSwingLow, recent event levels
+// ALL DISTANCES ARE ATR-SCALED (no pips, no fixed absolute distances):
+//   entry buffer   = atrTf × 3.0   ← BIG entry cushion
+//   SL extra       = atrTf × 1.0   ← BIG SL cushion
+//   min stop       = atrTf × 0.3
+//   max stop       = atrTf × 3.0
+//   sniper max     = min(atrTf × 2, m15Atr × 2)
+//   sniper hardcap = atrTf × 4
 //
 // Bias (never neutral): H4 → H1 → M15 → M5 weighted vote; falls through to
 // price-vs-VAH/VAL then last candle direction.
 //
-// SL — exactly 5 candles back from the entry anchor + slExtraBuffer:
-//   - buy:  lowest low of the 5 candles before the anchor − slExtraBuffer
-//   - sell: highest high of the 5 candles before the anchor + slExtraBuffer
-//   - capped by maxStopDist; level-edge fallback; minStopDistance floor
+// SL — exactly 5 candles back from the entry anchor + 1× ATR cushion:
+//   - buy:  lowest low of the 5 candles before the anchor − atrTf × 1.0
+//   - sell: highest high of the 5 candles before the anchor + atrTf × 1.0
 //
 // TP LADDER — unmitigated areas with ratio gates:
-//   Collect TP targets in trade direction from unswept liquidity, unmitigated
-//   S&D zones, unfilled FVGs, VP levels. Sort by distance ascending.
-//   TP1 = nearest target ≥ 1.5× risk (else fallback to entry ± 1.5× risk)
+//   TP1 = nearest unmitigated target ≥ 1.5× risk (else entry ± 1.5× risk)
 //   TP2 = nearest target > TP1 and ≥ 3× risk (else entry ± 3× risk)
 //   TP3 = nearest target > TP2 and ≥ 6× risk (else entry ± 6× risk)
 //   TP4 = TP3
@@ -141,6 +139,8 @@ export interface InstitutionalSignalResult {
 }
 
 // ===== ASSET CLASS CONFIG =================================================
+// cls / pipSize / decimals are for rounding + display only — no sizing
+// decision depends on them.
 
 type AssetClass = "fx" | "jpy" | "gold" | "silver" | "oil" | "index" | "crypto" | "unknown";
 
@@ -148,45 +148,29 @@ interface PairSpec {
   cls: AssetClass;
   pipSize: number;
   decimals: number;
-  obBufferAtrMul: number;
-  obBufferAbs: number;
-  slExtraAtrMul: number;
-  slExtraAbs: number;
-  minStopDistance: number;
-  maxStopAtrMul: number;
 }
 
 function classifyPair(pair: string): PairSpec {
   const p = pair.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
-  if (p.includes("XAU")) {
-    return { cls: "gold", pipSize: 0.01, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 2.5, slExtraAtrMul: 0.75, slExtraAbs: 3.0, minStopDistance: 0.5, maxStopAtrMul: 3.0 };
-  }
-  if (p.includes("XAG")) {
-    return { cls: "silver", pipSize: 0.01, decimals: 3, obBufferAtrMul: 0.5, obBufferAbs: 0.10, slExtraAtrMul: 0.75, slExtraAbs: 0.15, minStopDistance: 0.05, maxStopAtrMul: 3.0 };
-  }
+  if (p.includes("XAU")) return { cls: "gold", pipSize: 0.01, decimals: 2 };
+  if (p.includes("XAG")) return { cls: "silver", pipSize: 0.01, decimals: 3 };
   if (p.includes("USOIL") || p.includes("UKOIL") || p.includes("WTI") || p.includes("BRENT") || p.includes("XTI") || p.includes("XBR")) {
-    return { cls: "oil", pipSize: 0.001, decimals: 3, obBufferAtrMul: 0.5, obBufferAbs: 0.10, slExtraAtrMul: 0.75, slExtraAbs: 0.15, minStopDistance: 0.05, maxStopAtrMul: 3.0 };
+    return { cls: "oil", pipSize: 0.001, decimals: 3 };
   }
   if (p.includes("US30") || p.includes("DOW") || p.includes("DJ")) {
-    return { cls: "index", pipSize: 1, decimals: 1, obBufferAtrMul: 0.5, obBufferAbs: 20, slExtraAtrMul: 0.75, slExtraAbs: 30, minStopDistance: 100, maxStopAtrMul: 3.0 };
+    return { cls: "index", pipSize: 1, decimals: 1 };
   }
   if (p.includes("NAS100") || p.includes("USTEC") || p.includes("SPX500") || p.includes("US500") || p.includes("GER40") || p.includes("DE40") || p.includes("UK100") || p.includes("JP225") || p.includes("NIKKEI")) {
-    return { cls: "index", pipSize: 1, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 20, slExtraAtrMul: 0.75, slExtraAbs: 30, minStopDistance: 100, maxStopAtrMul: 3.0 };
+    return { cls: "index", pipSize: 1, decimals: 2 };
   }
-  if (p.includes("BTC")) {
-    return { cls: "crypto", pipSize: 0.1, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 50, slExtraAtrMul: 0.75, slExtraAbs: 80, minStopDistance: 100, maxStopAtrMul: 3.0 };
-  }
-  if (p.includes("ETH")) {
-    return { cls: "crypto", pipSize: 0.1, decimals: 2, obBufferAtrMul: 0.5, obBufferAbs: 50, slExtraAtrMul: 0.75, slExtraAbs: 80, minStopDistance: 100, maxStopAtrMul: 3.0 };
-  }
-  if (p.includes("JPY")) {
-    return { cls: "jpy", pipSize: 0.01, decimals: 3, obBufferAtrMul: 0.5, obBufferAbs: 0.015, slExtraAtrMul: 0.75, slExtraAbs: 0.020, minStopDistance: 0.05, maxStopAtrMul: 3.0 };
-  }
+  if (p.includes("BTC")) return { cls: "crypto", pipSize: 0.1, decimals: 2 };
+  if (p.includes("ETH")) return { cls: "crypto", pipSize: 0.1, decimals: 2 };
+  if (p.includes("JPY")) return { cls: "jpy", pipSize: 0.01, decimals: 3 };
   if (p.length === 6 && !/[0-9]/.test(p) && p !== "XAUUSD" && p !== "XAGUSD") {
-    return { cls: "fx", pipSize: 0.0001, decimals: 5, obBufferAtrMul: 0.5, obBufferAbs: 0.00015, slExtraAtrMul: 0.75, slExtraAbs: 0.00020, minStopDistance: 0.00010, maxStopAtrMul: 3.0 };
+    return { cls: "fx", pipSize: 0.0001, decimals: 5 };
   }
-  return { cls: "unknown", pipSize: 0.0001, decimals: 5, obBufferAtrMul: 0.5, obBufferAbs: 0.00015, slExtraAtrMul: 0.75, slExtraAbs: 0.00020, minStopDistance: 0.00010, maxStopAtrMul: 3.0 };
+  return { cls: "unknown", pipSize: 0.0001, decimals: 5 };
 }
 
 function roundToPair(spec: PairSpec, v: number): number {
@@ -229,13 +213,17 @@ function findEntryAnchorIndex(
   return -1;
 }
 
-// ===== TP RATIO GATES =====
+// ===== ATR-BASED SIZING ===================================================
+const ENTRY_BUFFER_ATR = 3.0;   // BIG entry cushion — 3× ATR from candidate level
+const SL_EXTRA_ATR     = 1.0;   // BIG SL cushion — 1× ATR beyond 5-candle extreme
+const MIN_STOP_ATR     = 0.3;   // floor
+const MAX_STOP_ATR     = 3.0;   // cap
+
 const TP1_RISK_MULTIPLIER = 1.5;
 const TP2_RISK_MULTIPLIER = 3.0;
 const TP3_RISK_MULTIPLIER = 6.0;
 
-// ===== SNIPER DISTANCE =====
-const SNIPER_MAX_ATR_MULT = 2.0;
+const SNIPER_MAX_ATR_MULT  = 2.0;
 const SNIPER_HARD_ATR_MULT = 4.0;
 
 // ===== CANDIDATE LEVEL TYPES ==============================================
@@ -377,13 +365,10 @@ function buildCandidates(args: {
   const cands: CandidateLevel[] = [];
 
   addOverlayCandidates(cands, currentPrice, input.overlays, "tf", spec);
-
   if (input.m15Overlays) addOverlayCandidates(cands, currentPrice, input.m15Overlays, "m15", spec);
-
   if (input.m5Overlays && input.m5Overlays !== input.overlays) {
     addOverlayCandidates(cands, currentPrice, input.m5Overlays, "m5", spec);
   }
-
   addStructureCandidates(cands, currentPrice, input.mtf?.h4Structure, "mtf_h4", "H4", spec);
   addStructureCandidates(cands, currentPrice, input.mtf?.h1Structure, "mtf_h1", "H1", spec);
 
@@ -550,7 +535,7 @@ function isFvgFilled(fvg: { top: number; bottom: number; index: number }, candle
   return false;
 }
 
-// ===== PICK THE SNIPER LEVEL (MTF-aware distance) =========================
+// ===== PICK THE SNIPER LEVEL =============================================
 
 function pickSniperLevel(args: {
   candidates: CandidateLevel[];
@@ -690,7 +675,8 @@ function collectUnmitigatedTargets(args: {
     if (Number.isFinite(Number(vp?.val))) push(Number(vp.val), "VP VAL", "volumeProfile");
   }
 
-  const tolerance = Math.max((entry || 1) * 0.00005, spec.minStopDistance);
+  // Dedupe tolerance — 0.01% of entry price (no spec.minStopDistance anymore)
+  const tolerance = Math.max((entry || 1) * 0.00005, (entry || 1) * 0.0001);
   const sorted = out.slice().sort((a, b) => Math.abs(a.price - entry) - Math.abs(b.price - entry));
   const deduped: TpTarget[] = [];
   for (const t of sorted) {
@@ -811,8 +797,8 @@ function buildSignalFromCandidate(args: {
   const { currentPrice, pair } = input;
   const bias = biasInfo.bias;
 
-  const baseBuffer = Math.max(atrTf * spec.obBufferAtrMul, spec.obBufferAbs);
-  const slExtraBuffer = Math.max(atrTf * spec.slExtraAtrMul, spec.slExtraAbs);
+  const baseBuffer = atrTf * ENTRY_BUFFER_ATR;
+  const slExtraBuffer = atrTf * SL_EXTRA_ATR;
 
   const side = candidate.side;
   const direction: SignalDirection = side === "buy" ? "long" : "short";
@@ -823,23 +809,22 @@ function buildSignalFromCandidate(args: {
   if (side === "buy") {
     entryRaw = candidate.price + baseBuffer;
     if (entryRaw >= currentPrice) {
-      entryRaw = Math.max(candidate.price, currentPrice - spec.minStopDistance);
+      entryRaw = Math.max(candidate.price, currentPrice - atrTf * MIN_STOP_ATR);
     }
   } else {
     entryRaw = candidate.price - baseBuffer;
     if (entryRaw <= currentPrice) {
-      entryRaw = Math.min(candidate.price, currentPrice + spec.minStopDistance);
+      entryRaw = Math.min(candidate.price, currentPrice + atrTf * MIN_STOP_ATR);
     }
   }
 
-  // ---- SL: exactly 5 M5 candles back from the entry anchor + buffer ----
   const LOOKBACK = 5;
   const anchorIdx = findEntryAnchorIndex(tfCandles, entryRaw, side);
   const anchor = anchorIdx >= 0 ? anchorIdx : tfCandles.length - 1;
   const startIdx = Math.max(0, anchor - LOOKBACK);
   const lookbackCandles = tfCandles.slice(startIdx, anchor);
 
-  const maxStopDist = atrTf * spec.maxStopAtrMul;
+  const maxStopDist = atrTf * MAX_STOP_ATR;
 
   let stopLossRaw: number;
   let slBasis: "lookback-5-low" | "lookback-5-high" | "level-edge";
@@ -886,7 +871,7 @@ function buildSignalFromCandidate(args: {
   const entryE = roundToPair(spec, entryRaw);
   let stopLossE = roundToPair(spec, stopLossRaw);
 
-  const minStop = spec.minStopDistance;
+  const minStop = atrTf * MIN_STOP_ATR;
   if (Math.abs(entryE - stopLossE) < minStop) {
     stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
   }
@@ -968,10 +953,10 @@ function buildSignalFromCandidate(args: {
   const anchorNote = anchorIdx >= 0 ? `anchor candle #${anchorIdx}` : `anchor = chart end (entry not reached yet)`;
   const slNote =
     slBasis === "lookback-5-low"
-      ? `SL = 5-candle low before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) − slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
+      ? `SL = 5-candle low before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) − ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
       : slBasis === "lookback-5-high"
-        ? `SL = 5-candle high before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) + slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
-        : `SL = level edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`;
+        ? `SL = 5-candle high before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) + ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
+        : `SL = level edge ± ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`;
 
   const conceptList = Array.from(candidate.concepts).join(", ") || "none";
   const lowConfluenceWarning = candidate.score < 2 ? "⚠ LOW CONFLUENCE — using nearest available level" : null;
@@ -995,15 +980,16 @@ function buildSignalFromCandidate(args: {
     confidence,
     score: Math.min(100, 60 + candidate.score * 10),
     notes: [
-      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE`,
+      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE (ATR-sized)`,
       `Bias: ${bias.toUpperCase()} · alignment=${biasInfo.alignment} (${biasInfo.source})`,
       `MTF detail: H4=${biasInfo.detail.h4} · H1=${biasInfo.detail.h1} · M15=${biasInfo.detail.m15} · M5=${biasInfo.detail.m5}`,
       `Pick mode: ${mode}`,
       `Candidate level: ${roundToPair(spec, candidate.price)} · side=${side}`,
       `Confluence score: ${candidate.score} · concepts: [${conceptList}]`,
       `Sources: ${candidate.sources.join(" | ")}`,
+      `ATR(${input.timeframe}) = ${roundToPair(spec, atrTf)} · all distances ATR-scaled`,
       `Distance from price: ${roundToPair(spec, Math.abs(candidate.price - currentPrice))} (${(Math.abs(candidate.price - currentPrice) / (atrTf || 1)).toFixed(2)}× ATR)`,
-      `Entry = level ${side === "buy" ? "+" : "−"} baseBuffer (${roundToPair(spec, baseBuffer)}) = ${entryE}`,
+      `Entry = level ${side === "buy" ? "+" : "−"} ${ENTRY_BUFFER_ATR}× ATR (${roundToPair(spec, baseBuffer)}) = ${entryE}`,
       `SL = ${stopLossE} · ${slNote} · basis=${slBasis}`,
       `TP1 = ${tp1} [${ladder.tp1Source}]`,
       `TP2 = ${tp2} [${ladder.tp2Source}]`,
@@ -1016,7 +1002,7 @@ function buildSignalFromCandidate(args: {
     fibonacci: fibData,
     setupStatus: "ready",
     institutional: {
-      engine: "vp-sniper-confluence-single-limit-mtf-unmitigated-tp",
+      engine: "vp-sniper-confluence-single-limit-mtf-unmitigated-tp-atr",
       timeframe: input.timeframe,
       side,
       signalLabel,
@@ -1036,8 +1022,12 @@ function buildSignalFromCandidate(args: {
       assetClass: spec.cls,
       pipSize: spec.pipSize,
       decimals: spec.decimals,
-      minStopDistance: spec.minStopDistance,
-      maxStopDistance: roundToPair(spec, maxStopDist),
+      currentAtr: roundToPair(spec, atrTf),
+      m15Atr: roundToPair(spec, args.m15Atr),
+      entryBufferAtr: ENTRY_BUFFER_ATR,
+      slExtraAtr: SL_EXTRA_ATR,
+      minStopAtr: MIN_STOP_ATR,
+      maxStopAtr: MAX_STOP_ATR,
       baseBuffer: roundToPair(spec, baseBuffer),
       slExtraBuffer: roundToPair(spec, slExtraBuffer),
       slBasis,
@@ -1052,8 +1042,6 @@ function buildSignalFromCandidate(args: {
       tpMultiplier: TP1_RISK_MULTIPLIER,
       tpMultiples: [TP1_RISK_MULTIPLIER, TP2_RISK_MULTIPLIER, TP3_RISK_MULTIPLIER, TP3_RISK_MULTIPLIER],
       currentPrice: roundToPair(spec, currentPrice),
-      currentAtr: roundToPair(spec, atrTf),
-      m15Atr: roundToPair(spec, args.m15Atr),
       h1Trend: input.mtf?.h1Structure?.trend ?? "n/a",
       h4Trend: input.mtf?.h4Structure?.trend ?? "n/a",
       htfAligned,
@@ -1124,7 +1112,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
 
   return {
     setup: signal,
-    reason: `${timeframe} MTF VP SNIPER [bias ${biasInfo.bias.toUpperCase()} · align=${biasInfo.alignment} · mode ${pick.mode} · score ${pick.picked.score}]: ${signal.signalLabel} @ ${signal.entry} (SL ${signal.stopLoss}, TP1 ${signal.takeProfit1}, TP2 ${signal.takeProfit2}, TP3 ${signal.takeProfit3})`,
+    reason: `${timeframe} MTF VP SNIPER [ATR-sized · bias ${biasInfo.bias.toUpperCase()} · align=${biasInfo.alignment} · mode ${pick.mode} · score ${pick.picked.score}]: ${signal.signalLabel} @ ${signal.entry} (SL ${signal.stopLoss}, TP1 ${signal.takeProfit1}, TP2 ${signal.takeProfit2}, TP3 ${signal.takeProfit3})`,
     notes: signal.notes,
     setups,
     demandSignal,
