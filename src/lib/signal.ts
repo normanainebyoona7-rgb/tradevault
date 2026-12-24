@@ -1,18 +1,24 @@
 // src/lib/signal.ts
-// SIMPLIFIED OB ENGINE — always returns BUY LIMIT + SELL LIMIT when candles exist
-// - Zone pick: MOST RECENT UNMITIGATED zone (formedAt desc), not "closest to price".
-// - Mitigation: candle CLOSE beyond the zone's protective edge invalidates the zone.
-// - Lookback window: last 50 candles for mitigation check; whole-array fallback.
-// - SL: anchored at the ENTRY candle, 15 candles back (unchanged).
-// - TP: ONE target — TP1 = entry + 1.5 × risk. TP2=TP3=TP4=TP1 (was 1×).
-// - Equalization: shorter SL/TP widened to match the longer one (1.5× TP).
-// - H1-BIAS CONVERSION: counter-bias LIMIT becomes a STOP in the bias
-//   direction, at the same entry price, with SL/TP mirrored to the new side.
-//   Bullish H1 → SELL LIMIT becomes BUY STOP.
-//   Bearish H1 → BUY LIMIT becomes SELL STOP.
-//   Neutral H1 → no change.
-// - ZONE SOURCE FIX: overlays.supplyDemandZones → overlays.smcSupplyDemand.
-// - formedAt GUARD: rejects small-integer (candle-index) fallbacks.
+// VP + SMC + PRICE-ACTION + LIQUIDITY SNIPER ENGINE
+//
+// ONE signal, ALWAYS:
+//   - exactly one order per analysis
+//   - always BUY LIMIT or SELL LIMIT (never stop, never neutral, never null
+//     unless candles are empty or current price is invalid)
+//   - sniper entry: candidate level within 2× ATR of price (nearest if none);
+//     market-anchored fallback at current price beyond 4× ATR
+//
+// Candidates are every VP level (VAH/POC/VAL), every fresh S&D zone edge
+// (sdZones + smcSupplyDemand), every order-block edge, every FVG edge, every
+// unswept liquidity pool. Each candidate is SCORED by how many concepts
+// overlap at that price. Highest-confluence level wins; H1 bias breaks ties;
+// nearest to price breaks the last tie.
+//
+// SL is unchanged: 15-candle lookback low/high ± slExtraBuffer, capped by
+// maxStopDist, with level-edge fallback and minStopDistance floor.
+//
+// TP is hybrid: next VP level in trade direction if it's between 3× and
+// 4× risk; otherwise 3× risk.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -21,8 +27,8 @@ import type { SupplyDemandZone } from "@/lib/zone-strategy";
 
 export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
-export type SignalLabel = "BUY LIMIT" | "SELL LIMIT" | "BUY STOP" | "SELL STOP";
-export type OrderType = "limit" | "stop";
+export type SignalLabel = "BUY LIMIT" | "SELL LIMIT";
+export type OrderType = "limit";
 export type SniperMode = "scoring" | "strict";
 export type Confidence = "HIGH" | "MEDIUM" | "WEAK";
 
@@ -199,8 +205,6 @@ function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
   return "other";
 }
 
-// ===== ENTRY ANCHOR ========================================================
-
 function findEntryAnchorIndex(
   candles: Candle[],
   entry: number,
@@ -214,302 +218,313 @@ function findEntryAnchorIndex(
   return -1;
 }
 
-// ===== ZONE COLLECTION =====================================================
-
-interface OBZoneCandidate {
-  type: "demand" | "supply";
-  top: number;
-  bottom: number;
-  formedAt: number;
-  tag: string;
-  rawLabel: string;
-}
-
-function classifyZone(z: any): { type: "demand" | "supply" | null; rawLabel: string } {
-  const fields = [z?.label, z?.name, z?.title, z?.tag, z?.kind, z?.side, z?.type]
-    .filter(Boolean)
-    .map((x: any) => String(x));
-  const rawLabel = fields.join(" | ");
-  const L = rawLabel.toLowerCase();
-
-  if (L.includes("supply") || L.includes("bear") || L.includes("sell")) return { type: "supply", rawLabel };
-  if (L.includes("demand") || L.includes("bull") || L.includes("buy")) return { type: "demand", rawLabel };
-  return { type: null, rawLabel };
-}
-
-function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate[] {
-  const tf = input.timeframe;
-  const raw: any[] = [];
-  const ov: any = input.overlays ?? {};
-  const mtf: any = input.mtf ?? {};
-  const ov15: any = input.m15Overlays ?? {};
-  const ov5: any = input.m5Overlays ?? {};
-
-  const pushAll = (arr: any[] | undefined, tag: string) => {
-    if (Array.isArray(arr)) for (const z of arr) if (z) raw.push({ ...z, __tag: tag });
-  };
-
-  if (tf === "5m") {
-    pushAll(ov5.sdZones, "m5Overlays.sdZones");
-    pushAll(ov5.smcSupplyDemand, "m5Overlays.smcSupplyDemand");
-    pushAll(ov5.orderBlocks, "m5Overlays.orderBlocks");
-    pushAll(ov.sdZones, "overlays.sdZones");
-    pushAll(ov.smcSupplyDemand, "overlays.smcSupplyDemand");
-    pushAll(ov.orderBlocks, "overlays.orderBlocks");
-  } else if (tf === "15m") {
-    pushAll(mtf.m15Zones, "mtf.m15Zones");
-    pushAll(mtf.m15SMCZones, "mtf.m15SMCZones");
-    pushAll(ov15.sdZones, "m15Overlays.sdZones");
-    pushAll(ov15.smcSupplyDemand, "m15Overlays.smcSupplyDemand");
-    pushAll(ov15.orderBlocks, "m15Overlays.orderBlocks");
-  } else if (tf === "1H") {
-    pushAll(mtf.h1Zones, "mtf.h1Zones");
-    pushAll(mtf.orderBlocks, "mtf.orderBlocks");
-    pushAll(ov.sdZones, "overlays.sdZones");
-    pushAll(ov.smcSupplyDemand, "overlays.smcSupplyDemand");
-    pushAll(ov.orderBlocks, "overlays.orderBlocks");
-  } else {
-    pushAll(ov.sdZones, "overlays.sdZones");
-    pushAll(ov.smcSupplyDemand, "overlays.smcSupplyDemand");
-    pushAll(ov.orderBlocks, "overlays.orderBlocks");
-  }
-
-  const out: OBZoneCandidate[] = [];
-  for (const z of raw) {
-    const { type, rawLabel } = classifyZone(z);
-    if (!type) continue;
-    const top = Number(z.top ?? z.high ?? z.upper);
-    const bottom = Number(z.bottom ?? z.low ?? z.lower);
-    if (!Number.isFinite(top) || !Number.isFinite(bottom) || top <= bottom) continue;
-
-    // formedAt guard: reject small-integer (candle-index) fallbacks
-    const rawFormed = Number(z.formedAt ?? z.time ?? 0);
-    const formedAt = rawFormed > 1e9 ? rawFormed : 0;
-
-    out.push({
-      type,
-      top,
-      bottom,
-      formedAt,
-      tag: String(z.__tag ?? "unknown"),
-      rawLabel,
-    });
-  }
-
-  const seen = new Set<string>();
-  return out.filter((z) => {
-    const key = `${z.type}-${z.top.toFixed(4)}-${z.bottom.toFixed(4)}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
-
-// ===== MITIGATION CHECK ====================================================
-
-function isZoneMitigated(
-  zone: OBZoneCandidate,
-  candles: Candle[],
-): boolean {
-  if (!candles.length) return false;
-  const after = candles.filter((c) => c.time > zone.formedAt);
-  if (after.length === 0) return false;
-  if (zone.type === "demand") {
-    return after.some((c) => c.close < zone.bottom);
-  }
-  return after.some((c) => c.close > zone.top);
-}
-
 // ===== TP RATIO =====
-// TP is now 1.5 × risk (was 1.0 × risk). Change this constant only.
-const TP_RISK_MULTIPLIER = 1.5;
+const TP_RISK_MULTIPLIER = 3.0;
+const TP_NEXT_LEVEL_MAX_MULTIPLE = 4.0;
 
-// ===== FIBONACCI TP BUILDER ===============================================
+// ===== SNIPER DISTANCE =====
+const SNIPER_MAX_ATR_MULT = 2.0;
+const SNIPER_HARD_ATR_MULT = 4.0;
 
-function buildOneToRiskFib(direction: SignalDirection, entry: number, stopLoss: number): FibonacciData {
-  const risk = Math.abs(entry - stopLoss) || 1;
-  const dirSign = direction === "long" ? 1 : -1;
-  const tp1 = entry + dirSign * risk * TP_RISK_MULTIPLIER;
-  const swingStart = direction === "long" ? entry - risk * 2 : entry + risk * 2;
-  const swingEnd = entry;
-  const range = Math.abs(swingEnd - swingStart) || risk * 2;
-  return {
-    swingStart, swingEnd, range, direction,
-    ret_0_5: entry - dirSign * risk * 0.5,
-    ret_0_618: entry - dirSign * risk * 0.618,
-    ext_1_272: tp1, ext_1_618: tp1, ext_2_0: tp1, ext_2_618: tp1, ext_4_236: tp1,
-    tp1, tp2: tp1, tp3: tp1, tp4: tp1,
+// ===== CANDIDATE LEVEL TYPES ==============================================
+
+type ConceptTag = "vp" | "sd" | "smc_sd" | "ob" | "fvg" | "liq" | "pa";
+
+interface CandidateLevel {
+  price: number;
+  side: "buy" | "sell";        // buy = level below price → BUY LIMIT; sell = level above → SELL LIMIT
+  concepts: Set<ConceptTag>;
+  sources: string[];           // human-readable source labels for notes
+  score: number;               // filled after dedupe
+  freshnessPenalty: number;
+}
+
+// ===== BUILD CANDIDATES ===================================================
+
+function buildCandidates(args: {
+  currentPrice: number;
+  overlays: any;
+  candles: Candle[];
+  atr: number;
+  spec: PairSpec;
+}): CandidateLevel[] {
+  const { currentPrice, overlays, candles, atr, spec } = args;
+  const ov = overlays ?? {};
+  const cands: CandidateLevel[] = [];
+
+  const pushCand = (price: number, concept: ConceptTag, source: string) => {
+    if (!Number.isFinite(price) || price <= 0) return;
+    if (Math.abs(price - currentPrice) < 1e-9) return; // level == price, skip
+    const side: "buy" | "sell" = price < currentPrice ? "buy" : "sell";
+    cands.push({
+      price,
+      side,
+      concepts: new Set([concept]),
+      sources: [source],
+      score: 0,
+      freshnessPenalty: 0,
+    });
   };
-}
 
-// ===== H1-BIAS ORDER-TYPE CONVERSION ======================================
-
-function convertCounterBiasLimitToStop(
-  order: TradingSignal,
-  h1Trend: string,
-  spec: PairSpec,
-): TradingSignal {
-  const isBull = h1Trend === "bullish";
-  const isBear = h1Trend === "bearish";
-  if (!isBull && !isBear) return order;
-
-  const tpPipsFromRisk = (risk: number) =>
-    Math.max(1, Math.round((risk * TP_RISK_MULTIPLIER) / spec.pipSize));
-  const rrLabel = `1:${TP_RISK_MULTIPLIER.toFixed(1)}`;
-
-  // ── Bullish H1 + SELL LIMIT → BUY STOP ──
-  if (isBull && order.signalLabel === "SELL LIMIT") {
-    const entry = order.entry;
-    const risk = Math.abs(entry - order.stopLoss) || spec.minStopDistance;
-    const newSL = roundToPair(spec, entry - risk);
-    const newTP = roundToPair(spec, entry + risk * TP_RISK_MULTIPLIER);
-    const tpPips = tpPipsFromRisk(risk);
-
-    return {
-      ...order,
-      direction: "long",
-      orderType: "stop",
-      signalLabel: "BUY STOP",
-      stopLoss: newSL,
-      takeProfit1: newTP,
-      takeProfit2: newTP,
-      takeProfit3: newTP,
-      takeProfit4: newTP,
-      riskPips: Math.max(1, Math.round(risk / spec.pipSize)),
-      rewardPips: [tpPips, tpPips, tpPips, tpPips],
-      riskReward: [rrLabel, rrLabel, rrLabel, rrLabel],
-      fibonacci: {
-        ...order.fibonacci,
-        direction: "long",
-        swingStart: roundToPair(spec, entry - risk * 2),
-        swingEnd: entry,
-        range: roundToPair(spec, risk * 2),
-        ret_0_5: roundToPair(spec, entry - risk * 0.5),
-        ret_0_618: roundToPair(spec, entry - risk * 0.618),
-        ext_1_272: newTP,
-        ext_1_618: newTP,
-        ext_2_0: newTP,
-        ext_2_618: newTP,
-        ext_4_236: newTP,
-        tp1: newTP,
-        tp2: newTP,
-        tp3: newTP,
-        tp4: newTP,
-      },
-      notes: [
-        ...order.notes,
-        `H1 BULLISH → counter-bias SELL LIMIT converted to BUY STOP @ ${entry} (entry preserved, SL/TP mirrored to long, TP = ${TP_RISK_MULTIPLIER}× risk)`,
-      ],
-      institutional: {
-        ...(order.institutional ?? {}),
-        orderType: "stop",
-        signalLabel: "BUY STOP",
-        direction: "long",
-        h1BiasConversion: "sell-limit→buy-stop",
-        h1BiasEntryPreserved: entry,
-        h1BiasRiskPreserved: roundToPair(spec, risk),
-        tpMultiplier: TP_RISK_MULTIPLIER,
-      },
-    };
+  // ---- Volume Profile ----
+  const vp = ov.volumeProfile;
+  if (vp) {
+    if (Number.isFinite(vp.vah)) pushCand(vp.vah, "vp", `VP.VAH ${roundToPair(spec, vp.vah)}`);
+    if (Number.isFinite(vp.poc)) pushCand(vp.poc, "vp", `VP.POC ${roundToPair(spec, vp.poc)}`);
+    if (Number.isFinite(vp.val)) pushCand(vp.val, "vp", `VP.VAL ${roundToPair(spec, vp.val)}`);
   }
 
-  // ── Bearish H1 + BUY LIMIT → SELL STOP ──
-  if (isBear && order.signalLabel === "BUY LIMIT") {
-    const entry = order.entry;
-    const risk = Math.abs(entry - order.stopLoss) || spec.minStopDistance;
-    const newSL = roundToPair(spec, entry + risk);
-    const newTP = roundToPair(spec, entry - risk * TP_RISK_MULTIPLIER);
-    const tpPips = tpPipsFromRisk(risk);
-
-    return {
-      ...order,
-      direction: "short",
-      orderType: "stop",
-      signalLabel: "SELL STOP",
-      stopLoss: newSL,
-      takeProfit1: newTP,
-      takeProfit2: newTP,
-      takeProfit3: newTP,
-      takeProfit4: newTP,
-      riskPips: Math.max(1, Math.round(risk / spec.pipSize)),
-      rewardPips: [tpPips, tpPips, tpPips, tpPips],
-      riskReward: [rrLabel, rrLabel, rrLabel, rrLabel],
-      fibonacci: {
-        ...order.fibonacci,
-        direction: "short",
-        swingStart: entry + risk * 2,
-        swingEnd: entry,
-        range: roundToPair(spec, risk * 2),
-        ret_0_5: roundToPair(spec, entry + risk * 0.5),
-        ret_0_618: roundToPair(spec, entry + risk * 0.618),
-        ext_1_272: newTP,
-        ext_1_618: newTP,
-        ext_2_0: newTP,
-        ext_2_618: newTP,
-        ext_4_236: newTP,
-        tp1: newTP,
-        tp2: newTP,
-        tp3: newTP,
-        tp4: newTP,
-      },
-      notes: [
-        ...order.notes,
-        `H1 BEARISH → counter-bias BUY LIMIT converted to SELL STOP @ ${entry} (entry preserved, SL/TP mirrored to short, TP = ${TP_RISK_MULTIPLIER}× risk)`,
-      ],
-      institutional: {
-        ...(order.institutional ?? {}),
-        orderType: "stop",
-        signalLabel: "SELL STOP",
-        direction: "short",
-        h1BiasConversion: "buy-limit→sell-stop",
-        h1BiasEntryPreserved: entry,
-        h1BiasRiskPreserved: roundToPair(spec, risk),
-        tpMultiplier: TP_RISK_MULTIPLIER,
-      },
-    };
+  // ---- S&D zones (sdZones) ----
+  const sdZones: any[] = Array.isArray(ov.sdZones) ? ov.sdZones : [];
+  for (const z of sdZones) {
+    const top = Number(z?.top), bot = Number(z?.bottom);
+    if (!Number.isFinite(top) || !Number.isFinite(bot)) continue;
+    pushCand(top, "sd", `SD-zone top (${z?.type ?? "?"})`);
+    pushCand(bot, "sd", `SD-zone bottom (${z?.type ?? "?"})`);
   }
 
-  return order;
+  // ---- SMC S&D (smcSupplyDemand — the field that actually exists) ----
+  const smcSD: any[] = Array.isArray(ov.smcSupplyDemand) ? ov.smcSupplyDemand : [];
+  for (const z of smcSD) {
+    const top = Number(z?.top), bot = Number(z?.bottom);
+    if (!Number.isFinite(top) || !Number.isFinite(bot)) continue;
+    pushCand(top, "smc_sd", `SMC-SD top (${z?.type ?? "?"})`);
+    pushCand(bot, "smc_sd", `SMC-SD bottom (${z?.type ?? "?"})`);
+  }
+
+  // ---- Order blocks ----
+  const obs: any[] = Array.isArray(ov.orderBlocks) ? ov.orderBlocks : [];
+  for (const o of obs) {
+    const top = Number(o?.top), bot = Number(o?.bottom);
+    if (!Number.isFinite(top) || !Number.isFinite(bot)) continue;
+    pushCand(top, "ob", `OB top (${o?.type ?? "?"})`);
+    pushCand(bot, "ob", `OB bottom (${o?.type ?? "?"})`);
+  }
+
+  // ---- FVGs ----
+  const fvgs: any[] = Array.isArray(ov.fvgs) ? ov.fvgs : [];
+  for (const f of fvgs) {
+    const top = Number(f?.top), bot = Number(f?.bottom);
+    if (!Number.isFinite(top) || !Number.isFinite(bot)) continue;
+    pushCand(top, "fvg", `FVG top (${f?.type ?? "?"})`);
+    pushCand(bot, "fvg", `FVG bottom (${f?.type ?? "?"})`);
+  }
+
+  // ---- Liquidity pools ----
+  const liq: any[] = Array.isArray(ov.liquidityZones) ? ov.liquidityZones : [];
+  for (const l of liq) {
+    const price = Number(l?.price);
+    if (!Number.isFinite(price)) continue;
+    pushCand(price, "liq", `Liquidity (${l?.type ?? "?"})`);
+  }
+
+  // ---- Price action: last-candle extreme as a PA level ----
+  const last = candles[candles.length - 1];
+  if (last) {
+    pushCand(last.high, "pa", "PA last-candle high");
+    pushCand(last.low, "pa", "PA last-candle low");
+  }
+
+  return cands;
 }
 
-// ===== BUILD ONE ORDER FROM A ZONE =========================================
+// ===== MERGE OVERLAPPING CANDIDATES =======================================
 
-function buildOrderFromZone(args: {
-  zone: OBZoneCandidate;
+function mergeCandidates(cands: CandidateLevel[], tolerance: number): CandidateLevel[] {
+  if (!cands.length) return [];
+  const sorted = cands.slice().sort((a, b) => a.price - b.price);
+  const merged: CandidateLevel[] = [];
+
+  let cur = { ...sorted[0], concepts: new Set(sorted[0].concepts), sources: [...sorted[0].sources] };
+  let curSum = sorted[0].price;
+  let curCount = 1;
+
+  const flush = () => {
+    cur.price = curSum / curCount;
+    cur.score = cur.concepts.size - cur.freshnessPenalty;
+    merged.push(cur);
+  };
+
+  for (let i = 1; i < sorted.length; i++) {
+    const c = sorted[i];
+    if (c.price - cur.price <= tolerance) {
+      for (const t of c.concepts) cur.concepts.add(t);
+      cur.sources.push(...c.sources);
+      cur.freshnessPenalty += c.freshnessPenalty;
+      curSum += c.price;
+      curCount += 1;
+    } else {
+      flush();
+      cur = { ...c, concepts: new Set(c.concepts), sources: [...c.sources] };
+      curSum = c.price;
+      curCount = 1;
+    }
+  }
+  flush();
+
+  return merged;
+}
+
+// ===== BIAS (never neutral) ===============================================
+
+function resolveBias(args: {
+  h1Trend: string;
+  currentPrice: number;
+  overlays: any;
+  candles: Candle[];
+}): { bias: "bullish" | "bearish"; source: string } {
+  const { h1Trend, currentPrice, overlays, candles } = args;
+  if (h1Trend === "bullish") return { bias: "bullish", source: "H1 structure" };
+  if (h1Trend === "bearish") return { bias: "bearish", source: "H1 structure" };
+
+  const vp = overlays?.volumeProfile;
+  if (vp) {
+    const vah = Number(vp.vah), val = Number(vp.val);
+    if (Number.isFinite(vah) && currentPrice > vah) {
+      return { bias: "bullish", source: "price > VAH (VP fallback)" };
+    }
+    if (Number.isFinite(val) && currentPrice < val) {
+      return { bias: "bearish", source: "price < VAL (VP fallback)" };
+    }
+    const last = candles[candles.length - 1];
+    if (last) {
+      return {
+        bias: last.is_green ? "bullish" : "bearish",
+        source: "inside value area → last candle direction",
+      };
+    }
+  }
+
+  const last = candles[candles.length - 1];
+  if (last) return { bias: last.is_green ? "bullish" : "bearish", source: "last candle direction (no VP)" };
+
+  return { bias: "bullish", source: "default" };
+}
+
+// ===== PICK THE SNIPER LEVEL ==============================================
+
+function pickSniperLevel(args: {
+  candidates: CandidateLevel[];
+  currentPrice: number;
+  atr: number;
+  bias: "bullish" | "bearish";
+}): { picked: CandidateLevel; mode: "sniper" | "nearest" | "hard-fallback" } {
+  const { candidates, currentPrice, atr, bias } = args;
+  const maxDist = atr * SNIPER_MAX_ATR_MULT;
+  const hardCap = atr * SNIPER_HARD_ATR_MULT;
+
+  const inRange = candidates.filter((c) => Math.abs(c.price - currentPrice) <= maxDist);
+
+  const biasSide: "buy" | "sell" = bias === "bullish" ? "buy" : "sell";
+
+  const sorter = (a: CandidateLevel, b: CandidateLevel) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const aBias = a.side === biasSide ? 1 : 0;
+    const bBias = b.side === biasSide ? 1 : 0;
+    if (bBias !== aBias) return bBias - aBias;
+    return Math.abs(a.price - currentPrice) - Math.abs(b.price - currentPrice);
+  };
+
+  if (inRange.length) {
+    const sorted = inRange.slice().sort(sorter);
+    return { picked: sorted[0], mode: "sniper" };
+  }
+
+  if (candidates.length) {
+    const sorted = candidates.slice().sort((a, b) => {
+      const d = Math.abs(a.price - currentPrice) - Math.abs(b.price - currentPrice);
+      if (Math.abs(d) > 1e-9) return d;
+      return b.score - a.score;
+    });
+    const nearest = sorted[0];
+    if (Math.abs(nearest.price - currentPrice) <= hardCap) {
+      return { picked: nearest, mode: "nearest" };
+    }
+  }
+
+  const fallback: CandidateLevel = {
+    price: currentPrice,
+    side: biasSide,
+    concepts: new Set<ConceptTag>(),
+    sources: ["market-anchored fallback (no level within hard ATR cap)"],
+    score: 0,
+    freshnessPenalty: 0,
+  };
+  return { picked: fallback, mode: "hard-fallback" };
+}
+
+// ===== NEXT VP LEVEL IN TRADE DIRECTION ===================================
+
+function nextVpTarget(args: {
+  vp: any;
   side: "buy" | "sell";
+  entry: number;
+  risk: number;
+  spec: PairSpec;
+}): number | null {
+  const { vp, side, entry, risk } = args;
+  if (!vp) return null;
+  const levels: number[] = [Number(vp.vah), Number(vp.poc), Number(vp.val)].filter(
+    (v) => Number.isFinite(v),
+  );
+  if (side === "buy") {
+    const above = levels.filter((v) => v > entry + 1e-9).sort((a, b) => a - b);
+    if (!above.length) return null;
+    const target = above[0];
+    const dist = target - entry;
+    if (dist >= risk * TP_RISK_MULTIPLIER - 1e-9 && dist <= risk * TP_NEXT_LEVEL_MAX_MULTIPLE + 1e-9) {
+      return target;
+    }
+    return null;
+  } else {
+    const below = levels.filter((v) => v < entry - 1e-9).sort((a, b) => b - a);
+    if (!below.length) return null;
+    const target = below[0];
+    const dist = entry - target;
+    if (dist >= risk * TP_RISK_MULTIPLIER - 1e-9 && dist <= risk * TP_NEXT_LEVEL_MAX_MULTIPLE + 1e-9) {
+      return target;
+    }
+    return null;
+  }
+}
+
+// ===== BUILD THE ONE SIGNAL ===============================================
+
+function buildSignalFromCandidate(args: {
+  candidate: CandidateLevel;
   input: InstitutionalSignalInput;
   spec: PairSpec;
   atrTf: number;
   tfCandles: Candle[];
-  mode: SniperMode;
-  h1Trend: string;
-}): TradingSignal | null {
-  const { zone, side, input, spec, atrTf, tfCandles, mode, h1Trend } = args;
+  bias: "bullish" | "bearish";
+  biasSource: string;
+  mode: "sniper" | "nearest" | "hard-fallback";
+}): TradingSignal {
+  const { candidate, input, spec, atrTf, tfCandles, bias, biasSource, mode } = args;
   const { currentPrice, pair } = input;
 
   const baseBuffer = Math.max(atrTf * spec.obBufferAtrMul, spec.obBufferAbs);
   const slExtraBuffer = Math.max(atrTf * spec.slExtraAtrMul, spec.slExtraAbs);
 
+  const side = candidate.side;
   const direction: SignalDirection = side === "buy" ? "long" : "short";
   const orderType: OrderType = "limit";
   const signalLabel: SignalLabel = side === "buy" ? "BUY LIMIT" : "SELL LIMIT";
 
   let entryRaw: number;
   if (side === "buy") {
-    const candTop = zone.top + baseBuffer;
-    const candBottom = zone.bottom + baseBuffer;
-    if (candTop < currentPrice) entryRaw = candTop;
-    else if (candBottom < currentPrice) entryRaw = candBottom;
-    else return null;
+    entryRaw = candidate.price + baseBuffer;
+    if (entryRaw >= currentPrice) {
+      entryRaw = Math.max(candidate.price, currentPrice - spec.minStopDistance);
+    }
   } else {
-    const candBottom = zone.bottom - baseBuffer;
-    const candTop = zone.top - baseBuffer;
-    if (candBottom > currentPrice) entryRaw = candBottom;
-    else if (candTop > currentPrice) entryRaw = candTop;
-    else return null;
+    entryRaw = candidate.price - baseBuffer;
+    if (entryRaw <= currentPrice) {
+      entryRaw = Math.min(candidate.price, currentPrice + spec.minStopDistance);
+    }
   }
 
-  // ---- SL anchored at the entry candle, 15 candles back ----
+  // ---- SL: unchanged 15-candle lookback ----
   const LOOKBACK = 15;
   const anchorIdx = findEntryAnchorIndex(tfCandles, entryRaw, side);
   const anchor = anchorIdx >= 0 ? anchorIdx : tfCandles.length - 1;
@@ -519,7 +534,7 @@ function buildOrderFromZone(args: {
   const maxStopDist = atrTf * spec.maxStopAtrMul;
 
   let stopLossRaw: number;
-  let slBasis: "lookback-low" | "lookback-high" | "zone-edge";
+  let slBasis: "lookback-low" | "lookback-high" | "level-edge";
   let slSourceLevel: number | null = null;
 
   if (side === "buy") {
@@ -527,7 +542,7 @@ function buildOrderFromZone(args: {
       ? Math.min(...lookbackCandles.map((c) => c.low))
       : NaN;
     const lookbackStop = Number.isFinite(lowestLow) ? lowestLow - slExtraBuffer : NaN;
-    const zoneStop = zone.bottom - slExtraBuffer;
+    const levelStop = candidate.price - slExtraBuffer;
     if (
       Number.isFinite(lookbackStop) &&
       entryRaw - lookbackStop > 0 &&
@@ -537,15 +552,15 @@ function buildOrderFromZone(args: {
       slBasis = "lookback-low";
       slSourceLevel = lowestLow;
     } else {
-      stopLossRaw = zoneStop;
-      slBasis = "zone-edge";
+      stopLossRaw = levelStop;
+      slBasis = "level-edge";
     }
   } else {
     const highestHigh = lookbackCandles.length > 0
       ? Math.max(...lookbackCandles.map((c) => c.high))
       : NaN;
     const lookbackStop = Number.isFinite(highestHigh) ? highestHigh + slExtraBuffer : NaN;
-    const zoneStop = zone.top + slExtraBuffer;
+    const levelStop = candidate.price + slExtraBuffer;
     if (
       Number.isFinite(lookbackStop) &&
       lookbackStop - entryRaw > 0 &&
@@ -555,8 +570,8 @@ function buildOrderFromZone(args: {
       slBasis = "lookback-high";
       slSourceLevel = highestHigh;
     } else {
-      stopLossRaw = zoneStop;
-      slBasis = "zone-edge";
+      stopLossRaw = levelStop;
+      slBasis = "level-edge";
     }
   }
 
@@ -574,26 +589,36 @@ function buildOrderFromZone(args: {
     stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
   }
 
-  // ---- TP: TP_RISK_MULTIPLIER × risk (currently 1.5×) ----
-  const rData = buildOneToRiskFib(direction, entryE, stopLossE);
-  const tp1 = roundToPair(spec, rData.tp1);
+  const risk = Math.abs(entryE - stopLossE);
+
+  // ---- TP: hybrid — next VP level if 3×–4× risk, else 3× risk ----
+  const vpTarget = nextVpTarget({ vp: (input.overlays as any)?.volumeProfile, side, entry: entryE, risk, spec });
+  let tp1Raw: number;
+  let tpSource: "next-vp-level" | "3x-risk";
+  if (vpTarget != null) {
+    tp1Raw = vpTarget;
+    tpSource = "next-vp-level";
+  } else {
+    tp1Raw = side === "buy" ? entryE + risk * TP_RISK_MULTIPLIER : entryE - risk * TP_RISK_MULTIPLIER;
+    tpSource = "3x-risk";
+  }
+  const tp1 = roundToPair(spec, tp1Raw);
   const tp2 = tp1, tp3 = tp1, tp4 = tp1;
 
+  const dirSign = direction === "long" ? 1 : -1;
   const fibData: FibonacciData = {
-    swingStart: roundToPair(spec, rData.swingStart),
-    swingEnd: roundToPair(spec, rData.swingEnd),
-    range: roundToPair(spec, rData.range),
+    swingStart: roundToPair(spec, entryE - dirSign * risk * 2),
+    swingEnd: entryE,
+    range: roundToPair(spec, risk * 2),
     direction,
-    ret_0_5: roundToPair(spec, rData.ret_0_5),
-    ret_0_618: roundToPair(spec, rData.ret_0_618),
+    ret_0_5: roundToPair(spec, entryE - dirSign * risk * 0.5),
+    ret_0_618: roundToPair(spec, entryE - dirSign * risk * 0.618),
     ext_1_272: tp1, ext_1_618: tp1, ext_2_0: tp1, ext_2_618: tp1, ext_4_236: tp1,
     tp1, tp2, tp3, tp4,
   };
 
-  const risk = Math.abs(entryE - stopLossE);
-  const toPips = (p: number) => Math.round(Math.abs(p - entryE) / spec.pipSize);
   const riskPips = Math.max(1, Math.round(risk / spec.pipSize));
-  const tpPips = toPips(tp1);
+  const tpPips = Math.max(1, Math.round(Math.abs(tp1 - entryE) / spec.pipSize));
   const rewardPips: [number, number, number, number] = [tpPips, tpPips, tpPips, tpPips];
   const rr = `1:${(tpPips / (riskPips || 1)).toFixed(1)}`;
   const riskReward: [string, string, string, string] = [rr, rr, rr, rr];
@@ -603,28 +628,29 @@ function buildOrderFromZone(args: {
   const lastCandle = tfCandles[tfCandles.length - 1];
 
   const htfAligned =
-    (direction === "long" && h1Trend === "bullish") ||
-    (direction === "short" && h1Trend === "bearish");
-  const htfCounterTrend =
-    (direction === "long" && h1Trend === "bearish") ||
-    (direction === "short" && h1Trend === "bullish");
+    (direction === "long" && bias === "bullish") ||
+    (direction === "short" && bias === "bearish");
+  const htfCounterTrend = !htfAligned;
 
-  const confidence: Confidence = htfCounterTrend ? "MEDIUM" : "HIGH";
+  const confidence: Confidence =
+    candidate.score >= 4 ? "HIGH" :
+    candidate.score >= 2 ? "MEDIUM" :
+    "WEAK";
 
   const microZone: SupplyDemandZone = {
     type: side === "buy" ? "demand" : "supply",
-    top: roundToPair(spec, zone.top),
-    bottom: roundToPair(spec, zone.bottom),
+    top: roundToPair(spec, candidate.price + baseBuffer),
+    bottom: roundToPair(spec, candidate.price - baseBuffer),
     index: 0,
-    formedAt: zone.formedAt,
-    swingHigh: zone.top,
-    swingLow: zone.bottom,
-    distanceToPrice: 0,
-    atZone: true,
+    formedAt: 0,
+    swingHigh: candidate.price + baseBuffer,
+    swingLow: candidate.price - baseBuffer,
+    distanceToPrice: Math.abs(candidate.price - currentPrice),
+    atZone: Math.abs(candidate.price - currentPrice) <= baseBuffer,
   } as SupplyDemandZone;
 
   const anchorNote = anchorIdx >= 0
-    ? `anchor candle #${anchorIdx} (${anchorIdx} back)`
+    ? `anchor candle #${anchorIdx}`
     : `anchor = chart end (entry not reached yet)`;
 
   const slNote =
@@ -632,7 +658,10 @@ function buildOrderFromZone(args: {
       ? `SL = 15-candle low before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) − slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
       : slBasis === "lookback-high"
         ? `SL = 15-candle high before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) + slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
-        : `SL = zone opposite edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`;
+        : `SL = level edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`;
+
+  const conceptList = Array.from(candidate.concepts).join(", ") || "none";
+  const lowConfluenceWarning = candidate.score < 2 ? "⚠ LOW CONFLUENCE — using nearest available level" : null;
 
   return {
     pair,
@@ -651,58 +680,60 @@ function buildOrderFromZone(args: {
     rewardPips,
     riskReward,
     confidence,
-    score: 90,
+    score: Math.min(100, 60 + candidate.score * 10),
     notes: [
-      `${input.timeframe} ${signalLabel} from ${zone.type.toUpperCase()} zone`,
-      `Zone picked: MOST RECENT UNMITIGATED ${zone.type.toUpperCase()} (formedAt=${new Date(zone.formedAt * 1000).toISOString()})`,
-      `${TP_RISK_MULTIPLIER}× risk TP: TP1 = entry + ${TP_RISK_MULTIPLIER}× risk (${tp1})`,
-      `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals} · minStop=${spec.minStopDistance}`,
-      `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
-      `Zone (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · source=${zone.tag} · label="${zone.rawLabel}"`,
-      `Current price: ${roundToPair(spec, currentPrice)}`,
-      `Entry = ${side === "buy" ? "zone + baseBuffer" : "zone − baseBuffer"} = ${entryE}`,
+      `${input.timeframe} ${signalLabel} — VP SNIPER ENGINE`,
+      `Bias: ${bias.toUpperCase()} (${biasSource})`,
+      `Pick mode: ${mode}`,
+      `Candidate level: ${roundToPair(spec, candidate.price)} · side=${side}`,
+      `Confluence score: ${candidate.score} · concepts: [${conceptList}]`,
+      `Sources: ${candidate.sources.join(" | ")}`,
+      `Distance from price: ${roundToPair(spec, Math.abs(candidate.price - currentPrice))} (${(Math.abs(candidate.price - currentPrice) / (atrTf || 1)).toFixed(2)}× ATR)`,
+      `Entry = level ${side === "buy" ? "+" : "−"} baseBuffer (${roundToPair(spec, baseBuffer)}) = ${entryE}`,
       `SL = ${stopLossE} · ${slNote} · basis=${slBasis}`,
-      `TP1 = ${tp1} · R:R = ${rr}`,
-      `H1 trend: ${h1Trend.toUpperCase()}${htfAligned ? " ✓ aligned" : htfCounterTrend ? " ⚠ counter-trend" : ""}`,
+      `TP1 = ${tp1} · source=${tpSource} · R:R = ${rr}`,
+      `H1 trend: ${input.mtf?.h1Structure?.trend ?? "n/a"} · resolved bias: ${bias.toUpperCase()}`,
+      ...(lowConfluenceWarning ? [lowConfluenceWarning] : []),
+      ...(sessionGood ? [`Session: ${session} ✓`] : [`Session: ${session} ✗`]),
     ],
     zone: microZone,
     fibonacci: fibData,
     setupStatus: "ready",
     institutional: {
-      engine: "ob-simple-tp1.5r-15lookback-unmitigated-h1bias",
+      engine: "vp-sniper-confluence-single-limit",
       timeframe: input.timeframe,
       side,
-      zoneSource: zone.tag,
-      zoneLabel: zone.rawLabel,
-      originalZoneType: zone.type,
-      zoneFormedAt: zone.formedAt,
+      signalLabel,
+      orderType,
+      direction,
+      bias,
+      biasSource,
+      pickMode: mode,
+      candidateLevel: roundToPair(spec, candidate.price),
+      candidateDistance: roundToPair(spec, Math.abs(candidate.price - currentPrice)),
+      candidateDistanceAtr: Number((Math.abs(candidate.price - currentPrice) / (atrTf || 1)).toFixed(3)),
+      confluenceScore: candidate.score,
+      concepts: Array.from(candidate.concepts),
+      sources: candidate.sources,
       assetClass: spec.cls,
       pipSize: spec.pipSize,
       decimals: spec.decimals,
       minStopDistance: spec.minStopDistance,
       maxStopDistance: roundToPair(spec, maxStopDist),
-      zone: {
-        type: zone.type,
-        top: roundToPair(spec, zone.top),
-        bottom: roundToPair(spec, zone.bottom),
-        formedAt: zone.formedAt,
-      },
       baseBuffer: roundToPair(spec, baseBuffer),
       slExtraBuffer: roundToPair(spec, slExtraBuffer),
       slBasis,
       slSourceLevel: slSourceLevel != null ? roundToPair(spec, slSourceLevel) : null,
       slAnchorIdx: anchorIdx,
-      direction,
-      orderType,
-      signalLabel,
       slExact: stopLossE,
-      sniperMode: mode,
-      tpMethod: "one-point-five-r",
+      tpMethod: tpSource,
+      tpMultiplier: TP_RISK_MULTIPLIER,
       tpMultiples: [TP_RISK_MULTIPLIER, TP_RISK_MULTIPLIER, TP_RISK_MULTIPLIER, TP_RISK_MULTIPLIER],
       currentPrice: roundToPair(spec, currentPrice),
-      h1Trend,
+      h1Trend: input.mtf?.h1Structure?.trend ?? "n/a",
       htfAligned,
       htfCounterTrend,
+      lowConfluence: candidate.score < 2,
     },
   };
 }
@@ -711,7 +742,6 @@ function buildOrderFromZone(args: {
 
 export function buildInstitutionalSignals(input: InstitutionalSignalInput): InstitutionalSignalResult {
   const { currentPrice, pair, timeframe } = input;
-  const mode: SniperMode = input.sniperMode ?? "scoring";
   const spec = classifyPair(pair);
 
   const candles = input.candles && input.candles.length
@@ -729,164 +759,56 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     return { setup: null, reason: "Current price is not valid.", notes: [], setups: [], demandSignal: null, supplySignal: null };
   }
 
-  const atrTf = calcATR(candles, 14);
-  const zones = collectTimeframeZones(input);
+  const atrTf = calcATR(candles, 14) || (currentPrice * 0.001);
   const h1Trend = String((input.mtf?.h1Structure as any)?.trend ?? "neutral").toLowerCase();
 
-  const demandZones = zones.filter((z) => z.type === "demand");
-  const supplyZones = zones.filter((z) => z.type === "supply");
+  const biasInfo = resolveBias({
+    h1Trend,
+    currentPrice,
+    overlays: input.overlays,
+    candles,
+  });
 
-  const MITIGATION_WINDOW = 50;
-  const windowCandles = candles.slice(-MITIGATION_WINDOW);
+  const rawCandidates = buildCandidates({
+    currentPrice,
+    overlays: input.overlays,
+    candles,
+    atr: atrTf,
+    spec,
+  });
 
-  const pickZone = (
-    list: OBZoneCandidate[],
-    side: "buy" | "sell",
-    window: Candle[],
-  ): OBZoneCandidate | undefined => {
-    const priceFilter =
-      side === "buy"
-        ? (z: OBZoneCandidate) => z.top < currentPrice || z.bottom < currentPrice
-        : (z: OBZoneCandidate) => z.bottom > currentPrice || z.top > currentPrice;
-    return list
-      .filter(priceFilter)
-      .filter((z) => !isZoneMitigated(z, window))
-      .sort((a, b) => b.formedAt - a.formedAt)[0];
-  };
+  const tolerance = Math.max(atrTf * 0.25, currentPrice * 0.0001);
+  const merged = mergeCandidates(rawCandidates, tolerance);
 
-  let buyZone = pickZone(demandZones, "buy", windowCandles);
-  let sellZone = pickZone(supplyZones, "sell", windowCandles);
+  const highQuality = merged.filter((c) => c.score >= 2);
+  const candidates = highQuality.length ? highQuality : merged;
 
-  if (!buyZone) buyZone = pickZone(demandZones, "buy", candles);
-  if (!sellZone) sellZone = pickZone(supplyZones, "sell", candles);
+  const pick = candidates.length
+    ? pickSniperLevel({ candidates, currentPrice, atr: atrTf, bias: biasInfo.bias })
+    : pickSniperLevel({ candidates: [], currentPrice, atr: atrTf, bias: biasInfo.bias });
 
-  const buyLimitRaw = buyZone
-    ? buildOrderFromZone({ zone: buyZone, side: "buy", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
-    : null;
+  const signal = buildSignalFromCandidate({
+    candidate: pick.picked,
+    input,
+    spec,
+    atrTf,
+    tfCandles: candles,
+    bias: biasInfo.bias,
+    biasSource: biasInfo.source,
+    mode: pick.mode,
+  });
 
-  const sellLimitRaw = sellZone
-    ? buildOrderFromZone({ zone: sellZone, side: "sell", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
-    : null;
-
-  const buyLimit = buyLimitRaw
-    ? convertCounterBiasLimitToStop(buyLimitRaw, h1Trend, spec)
-    : null;
-  const sellLimit = sellLimitRaw
-    ? convertCounterBiasLimitToStop(sellLimitRaw, h1Trend, spec)
-    : null;
-
-  const setups: TradingSignal[] = [];
-  if (buyLimit) setups.push(buyLimit);
-  if (sellLimit) setups.push(sellLimit);
-
-  if (!setups.length) {
-    const highest = zones.slice().sort((a, b) => b.top - a.top)[0];
-    const lowest = zones.slice().sort((a, b) => a.bottom - b.bottom)[0];
-    const fbBuyRaw = lowest && lowest.type === "demand"
-      ? buildOrderFromZone({ zone: lowest, side: "buy", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
-      : null;
-    const fbSellRaw = highest && highest.type === "supply"
-      ? buildOrderFromZone({ zone: highest, side: "sell", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
-      : null;
-    const fbBuy = fbBuyRaw ? convertCounterBiasLimitToStop(fbBuyRaw, h1Trend, spec) : null;
-    const fbSell = fbSellRaw ? convertCounterBiasLimitToStop(fbSellRaw, h1Trend, spec) : null;
-    if (fbBuy) setups.push(fbBuy);
-    if (fbSell) setups.push(fbSell);
-  }
-
-  if (!setups.length) {
-    return {
-      setup: null,
-      reason: `${timeframe}: no demand zone below price or supply zone above price for a pending order (price ${roundToPair(spec, currentPrice)}).`,
-      notes: [],
-      setups: [],
-      demandSignal: null,
-      supplySignal: null,
-    };
-  }
-
-  const buy = setups.find((s) => s.direction === "long") ?? null;
-  const sell = setups.find((s) => s.direction === "short") ?? null;
-
-  // ---- EQUALIZE SL/TP DISTANCES (TP = 1.5 × max risk) ----
-  if (buy && sell) {
-    const riskBuy = Math.abs(buy.entry - buy.stopLoss);
-    const riskSell = Math.abs(sell.entry - sell.stopLoss);
-    const maxRisk = Math.max(riskBuy, riskSell);
-
-    const widenBuy = riskBuy < maxRisk - 1e-9;
-    const widenSell = riskSell < maxRisk - 1e-9;
-
-    const dirSignBuy = buy.direction === "long" ? 1 : -1;
-    const dirSignSell = sell.direction === "long" ? 1 : -1;
-
-    const tpDist = maxRisk * TP_RISK_MULTIPLIER;
-    const tpPips = Math.max(1, Math.round(tpDist / spec.pipSize));
-    const rrLabel = `1:${TP_RISK_MULTIPLIER.toFixed(1)}`;
-
-    if (widenBuy) {
-      const newSL = roundToPair(spec, buy.entry - dirSignBuy * maxRisk);
-      const newTP = roundToPair(spec, buy.entry + dirSignBuy * tpDist);
-      buy.stopLoss = newSL;
-      buy.takeProfit1 = newTP;
-      buy.takeProfit2 = newTP;
-      buy.takeProfit3 = newTP;
-      buy.takeProfit4 = newTP;
-      buy.riskPips = Math.max(1, Math.round(maxRisk / spec.pipSize));
-      buy.rewardPips = [tpPips, tpPips, tpPips, tpPips];
-      buy.riskReward = [rrLabel, rrLabel, rrLabel, rrLabel];
-      buy.fibonacci.tp1 = newTP;
-      buy.fibonacci.tp2 = newTP;
-      buy.fibonacci.tp3 = newTP;
-      buy.fibonacci.tp4 = newTP;
-      buy.fibonacci.ext_1_272 = newTP;
-      buy.fibonacci.ext_1_618 = newTP;
-      buy.fibonacci.ext_2_0 = newTP;
-      buy.fibonacci.ext_2_618 = newTP;
-      buy.fibonacci.ext_4_236 = newTP;
-      buy.notes.push(`SL widened to match SELL LIMIT risk (${roundToPair(spec, maxRisk)}) · TP = ${TP_RISK_MULTIPLIER}× risk`);
-    }
-    if (widenSell) {
-      const newSL = roundToPair(spec, sell.entry - dirSignSell * maxRisk);
-      const newTP = roundToPair(spec, sell.entry + dirSignSell * tpDist);
-      sell.stopLoss = newSL;
-      sell.takeProfit1 = newTP;
-      sell.takeProfit2 = newTP;
-      sell.takeProfit3 = newTP;
-      sell.takeProfit4 = newTP;
-      sell.riskPips = Math.max(1, Math.round(maxRisk / spec.pipSize));
-      sell.rewardPips = [tpPips, tpPips, tpPips, tpPips];
-      sell.riskReward = [rrLabel, rrLabel, rrLabel, rrLabel];
-      sell.fibonacci.tp1 = newTP;
-      sell.fibonacci.tp2 = newTP;
-      sell.fibonacci.tp3 = newTP;
-      sell.fibonacci.tp4 = newTP;
-      sell.fibonacci.ext_1_272 = newTP;
-      sell.fibonacci.ext_1_618 = newTP;
-      sell.fibonacci.ext_2_0 = newTP;
-      sell.fibonacci.ext_2_618 = newTP;
-      sell.fibonacci.ext_4_236 = newTP;
-      sell.notes.push(`SL widened to match BUY LIMIT risk (${roundToPair(spec, maxRisk)}) · TP = ${TP_RISK_MULTIPLIER}× risk`);
-    }
-  }
-
-  const primary = buy ?? sell!;
-
-  const parts: string[] = [];
-  if (buy) parts.push(`${buy.signalLabel} @ ${buy.entry} (SL ${buy.stopLoss}, TP ${buy.takeProfit1})`);
-  if (sell) parts.push(`${sell.signalLabel} @ ${sell.entry} (SL ${sell.stopLoss}, TP ${sell.takeProfit1})`);
-
-  const notes: string[] = [];
-  if (buy) notes.push(`${buy.signalLabel} @ ${buy.entry} · SL ${buy.stopLoss} · TP1 ${buy.takeProfit1} (${TP_RISK_MULTIPLIER}× risk)`);
-  if (sell) notes.push(`${sell.signalLabel} @ ${sell.entry} · SL ${sell.stopLoss} · TP1 ${sell.takeProfit1} (${TP_RISK_MULTIPLIER}× risk)`);
+  const setups: TradingSignal[] = [signal];
+  const demandSignal = signal.direction === "long" ? signal : null;
+  const supplySignal = signal.direction === "short" ? signal : null;
 
   return {
-    setup: primary,
-    reason: `${timeframe} OB [H1 ${h1Trend.toUpperCase()}]: ${parts.join(" | ")}`,
-    notes,
+    setup: signal,
+    reason: `${timeframe} VP SNIPER [bias ${biasInfo.bias.toUpperCase()} · mode ${pick.mode} · score ${pick.picked.score}]: ${signal.signalLabel} @ ${signal.entry} (SL ${signal.stopLoss}, TP ${signal.takeProfit1})`,
+    notes: signal.notes,
     setups,
-    demandSignal: buy,
-    supplySignal: sell,
+    demandSignal,
+    supplySignal,
   };
 }
 
