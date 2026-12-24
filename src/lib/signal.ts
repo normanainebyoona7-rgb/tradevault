@@ -9,24 +9,26 @@
 //     price (nearest if none); market-anchored fallback beyond current ATR×4
 //
 // ALL DISTANCES ARE ATR-SCALED (no pips, no fixed absolute distances):
-//   entry buffer   = atrTf × 3.0   ← BIG entry cushion
-//   SL extra       = atrTf × 1.0   ← BIG SL cushion
+//   entry buffer   = atrTf × 3.0
+//   SL extra       = atrTf × 1.0
 //   min stop       = atrTf × 0.3
 //   max stop       = atrTf × 3.0
 //   sniper max     = min(atrTf × 2, m15Atr × 2)
 //   sniper hardcap = atrTf × 4
 //
-// Bias (never neutral): H4 → H1 → M15 → M5 weighted vote; falls through to
-// price-vs-VAH/VAL then last candle direction.
+// SL — ANCHORED TO THE REAL INSTITUTIONAL ZONE the candidate came from:
+//   If candidate.zone exists (from sdZones or smcSupplyDemand):
+//     BUY LIMIT  → SL = realZone.bottom − 1× ATR
+//     SELL LIMIT → SL = realZone.top    + 1× ATR
+//   If candidate.zone is null (VP/FVG/OB/liq/PA/swing):
+//     SL = candidate.price ∓ 1× ATR
+//   Capped: min stop = 0.3× ATR, max stop = 3× ATR.
 //
-// SL — ANCHORED TO THE INSTITUTIONAL ZONE, NOT A 5-CANDLE LOOKBACK:
-//   BUY LIMIT  (candidate = demand zone bottom) → SL = candidate − 1× ATR
-//   SELL LIMIT (candidate = supply zone top)    → SL = candidate + 1× ATR
-//   (candidate.price is already the winning zone edge — top for supply,
-//    bottom for demand — so the SL is exactly that edge ± 1 ATR cushion)
-//   Capped: min stop = 0.3× ATR (floor), max stop = 3× ATR (cap).
+// The signal's `zone` field is the REAL zone (not synthetic) when available —
+// so the chart's green/red "INSTITUTIONAL DEMAND/SUPPLY OB" box matches the
+// zone the SL is anchored on.
 //
-// TP LADDER — unmitigated areas with ratio gates:
+// TP LADDER — unmitigated areas with ratio gates (unchanged):
 //   TP1 = nearest unmitigated target ≥ 1.5× risk (else entry ± 1.5× risk)
 //   TP2 = nearest target > TP1 and ≥ 3× risk (else entry ± 3× risk)
 //   TP3 = nearest target > TP2 and ≥ 6× risk (else entry ± 6× risk)
@@ -204,10 +206,10 @@ function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
 }
 
 // ===== ATR-BASED SIZING ===================================================
-const ENTRY_BUFFER_ATR = 3.0;   // BIG entry cushion — 3× ATR from candidate level
-const SL_EXTRA_ATR     = 1.0;   // BIG SL cushion — 1× ATR beyond the institutional zone edge
-const MIN_STOP_ATR     = 0.3;   // floor
-const MAX_STOP_ATR     = 3.0;   // cap
+const ENTRY_BUFFER_ATR = 3.0;
+const SL_EXTRA_ATR     = 1.0;
+const MIN_STOP_ATR     = 0.3;
+const MAX_STOP_ATR     = 3.0;
 
 const TP1_RISK_MULTIPLIER = 1.5;
 const TP2_RISK_MULTIPLIER = 3.0;
@@ -215,6 +217,18 @@ const TP3_RISK_MULTIPLIER = 6.0;
 
 const SNIPER_MAX_ATR_MULT  = 2.0;
 const SNIPER_HARD_ATR_MULT = 4.0;
+
+// ===== REAL ZONE TYPE =====================================================
+
+type RealZoneSource = "sdZones" | "smcSupplyDemand";
+
+interface RealZone {
+  type: "demand" | "supply";
+  top: number;
+  bottom: number;
+  formedAt: number;
+  source: RealZoneSource;
+}
 
 // ===== CANDIDATE LEVEL TYPES ==============================================
 
@@ -231,6 +245,7 @@ interface CandidateLevel {
   sources: string[];
   score: number;
   freshnessPenalty: number;
+  zone: RealZone | null;   // the actual S&D/SMC zone this candidate came from (if any)
 }
 
 // ===== CANDIDATE PUSHERS ==================================================
@@ -241,6 +256,7 @@ function pushCandidate(
   price: number,
   concept: ConceptTag,
   source: string,
+  zone: RealZone | null = null,
 ): void {
   if (!Number.isFinite(price) || price <= 0) return;
   if (Math.abs(price - currentPrice) < 1e-9) return;
@@ -252,6 +268,7 @@ function pushCandidate(
     sources: [source],
     score: 0,
     freshnessPenalty: 0,
+    zone,
   });
 }
 
@@ -280,17 +297,23 @@ function addOverlayCandidates(
   const sdZones: any[] = Array.isArray(ov.sdZones) ? ov.sdZones : [];
   for (const z of sdZones) {
     const top = Number(z?.top), bot = Number(z?.bottom);
-    if (!Number.isFinite(top) || !Number.isFinite(bot)) continue;
-    pushCandidate(cands, currentPrice, top, tag("sd"), `${label}.SD top (${z?.type ?? "?"})`);
-    pushCandidate(cands, currentPrice, bot, tag("sd"), `${label}.SD bottom (${z?.type ?? "?"})`);
+    if (!Number.isFinite(top) || !Number.isFinite(bot) || top <= bot) continue;
+    const type: "demand" | "supply" = z?.type === "supply" ? "supply" : "demand";
+    const formedAt = Number(z?.formedAt ?? z?.time ?? 0);
+    const realZone: RealZone = { type, top, bottom: bot, formedAt, source: "sdZones" };
+    pushCandidate(cands, currentPrice, top, tag("sd"), `${label}.SD top (${z?.type ?? "?"})`, realZone);
+    pushCandidate(cands, currentPrice, bot, tag("sd"), `${label}.SD bottom (${z?.type ?? "?"})`, realZone);
   }
 
   const smcSD: any[] = Array.isArray(ov.smcSupplyDemand) ? ov.smcSupplyDemand : [];
   for (const z of smcSD) {
     const top = Number(z?.top), bot = Number(z?.bottom);
-    if (!Number.isFinite(top) || !Number.isFinite(bot)) continue;
-    pushCandidate(cands, currentPrice, top, tag("smc_sd"), `${label}.SMC-SD top (${z?.type ?? "?"})`);
-    pushCandidate(cands, currentPrice, bot, tag("smc_sd"), `${label}.SMC-SD bottom (${z?.type ?? "?"})`);
+    if (!Number.isFinite(top) || !Number.isFinite(bot) || top <= bot) continue;
+    const type: "demand" | "supply" = z?.type === "supply" ? "supply" : "demand";
+    const formedAt = Number(z?.formedAt ?? z?.time ?? 0);
+    const realZone: RealZone = { type, top, bottom: bot, formedAt, source: "smcSupplyDemand" };
+    pushCandidate(cands, currentPrice, top, tag("smc_sd"), `${label}.SMC-SD top (${z?.type ?? "?"})`, realZone);
+    pushCandidate(cands, currentPrice, bot, tag("smc_sd"), `${label}.SMC-SD bottom (${z?.type ?? "?"})`, realZone);
   }
 
   const obs: any[] = Array.isArray(ov.orderBlocks) ? ov.orderBlocks : [];
@@ -381,10 +404,20 @@ function mergeCandidates(cands: CandidateLevel[], tolerance: number): CandidateL
   let cur = { ...sorted[0], concepts: new Set(sorted[0].concepts), sources: [...sorted[0].sources] };
   let curSum = sorted[0].price;
   let curCount = 1;
+  let curZone: RealZone | null = sorted[0].zone;
+  let curZoneDist = curZone ? Math.abs(cur.price - curZone.top) : Number.POSITIVE_INFINITY;
+  // Actually track which zone edge matches cur.price closest — use the original candidate's price
+  let curZoneEdgeDist = sorted[0].zone
+    ? Math.min(
+        Math.abs(sorted[0].price - sorted[0].zone.top),
+        Math.abs(sorted[0].price - sorted[0].zone.bottom),
+      )
+    : Number.POSITIVE_INFINITY;
 
   const flush = () => {
     cur.price = curSum / curCount;
     cur.score = cur.concepts.size - cur.freshnessPenalty;
+    cur.zone = curZone;
     merged.push(cur);
   };
 
@@ -396,14 +429,40 @@ function mergeCandidates(cands: CandidateLevel[], tolerance: number): CandidateL
       cur.freshnessPenalty += c.freshnessPenalty;
       curSum += c.price;
       curCount += 1;
+
+      // Pick the zone whose edge is closest to the merged price (Option B).
+      if (c.zone) {
+        const edgeDist = Math.min(
+          Math.abs(c.price - c.zone.top),
+          Math.abs(c.price - c.zone.bottom),
+        );
+        if (edgeDist < curZoneEdgeDist) {
+          curZone = c.zone;
+          curZoneEdgeDist = edgeDist;
+        }
+      }
     } else {
       flush();
       cur = { ...c, concepts: new Set(c.concepts), sources: [...c.sources] };
       curSum = c.price;
       curCount = 1;
+      curZone = c.zone;
+      curZoneEdgeDist = c.zone
+        ? Math.min(Math.abs(c.price - c.zone.top), Math.abs(c.price - c.zone.bottom))
+        : Number.POSITIVE_INFINITY;
     }
   }
   flush();
+
+  // Final pass: ensure every merged candidate has a zone assigned
+  for (const m of merged) {
+    if (!m.zone) {
+      // find any original candidate in the cluster whose zone we lost
+      const contributors = cands.filter((c) => Math.abs(c.price - m.price) <= tolerance);
+      const withZone = contributors.find((c) => c.zone);
+      if (withZone) m.zone = withZone.zone;
+    }
+  }
 
   return merged;
 }
@@ -575,6 +634,7 @@ function pickSniperLevel(args: {
     sources: ["market-anchored fallback (no level within hard ATR cap)"],
     score: 0,
     freshnessPenalty: 0,
+    zone: null,
   };
   return { picked: fallback, mode: "hard-fallback" };
 }
@@ -807,21 +867,27 @@ function buildSignalFromCandidate(args: {
     }
   }
 
-  // ---- SL: anchored on the institutional zone edge (candidate.price) ± 1× ATR ----
-  // For a BUY LIMIT the candidate is the demand zone bottom → SL = candidate − 1× ATR
-  // For a SELL LIMIT the candidate is the supply zone top   → SL = candidate + 1× ATR
-  // minStop floor / maxStop cap are applied as safety nets.
+  // ---- SL anchor: real zone protective edge when available, else candidate price ----
+  const realZone = candidate.zone;
+  let slAnchorPrice: number;
+  let slBasis: "zone-bottom" | "zone-top" | "candidate-price";
+  if (realZone) {
+    slAnchorPrice = side === "buy" ? realZone.bottom : realZone.top;
+    slBasis = side === "buy" ? "zone-bottom" : "zone-top";
+  } else {
+    slAnchorPrice = candidate.price;
+    slBasis = "candidate-price";
+  }
+
   const minStopDist = atrTf * MIN_STOP_ATR;
   const maxStopDist = atrTf * MAX_STOP_ATR;
 
   const rawStop =
     side === "buy"
-      ? candidate.price - slExtraBuffer
-      : candidate.price + slExtraBuffer;
+      ? slAnchorPrice - slExtraBuffer
+      : slAnchorPrice + slExtraBuffer;
 
   const entryE = roundToPair(spec, entryRaw);
-
-  // Distance from entry to raw stop (must be > 0 and on the correct side of entry)
   let stopLossE = roundToPair(spec, rawStop);
 
   const sideOK =
@@ -829,35 +895,18 @@ function buildSignalFromCandidate(args: {
     (direction === "short" && stopLossE > entryE);
 
   if (!sideOK) {
-    // Zone edge ended up on the wrong side of entry — clamp to the nearest valid side
-    stopLossE = roundToPair(
-      spec,
-      side === "buy" ? entryE - minStopDist : entryE + minStopDist,
-    );
+    stopLossE = roundToPair(spec, side === "buy" ? entryE - minStopDist : entryE + minStopDist);
   }
 
   const distToStop = Math.abs(entryE - stopLossE);
+  let slCapped: "exact" | "maxStop cap applied" | "minStop floor applied" = "exact";
   if (distToStop < minStopDist) {
-    stopLossE = roundToPair(
-      spec,
-      side === "buy" ? entryE - minStopDist : entryE + minStopDist,
-    );
+    stopLossE = roundToPair(spec, side === "buy" ? entryE - minStopDist : entryE + minStopDist);
+    slCapped = "minStop floor applied";
   } else if (distToStop > maxStopDist) {
-    stopLossE = roundToPair(
-      spec,
-      side === "buy" ? entryE - maxStopDist : entryE + maxStopDist,
-    );
+    stopLossE = roundToPair(spec, side === "buy" ? entryE - maxStopDist : entryE + maxStopDist);
+    slCapped = "maxStop cap applied";
   }
-
-  const slBasis: "zone-top" | "zone-bottom" =
-    side === "buy" ? "zone-bottom" : "zone-top";
-  const slSourceLevel = candidate.price;
-  const slCapped =
-    Math.abs(entryE - stopLossE) < Math.abs(entryE - rawStop) - 1e-9
-      ? "maxStop cap applied"
-      : Math.abs(entryE - stopLossE) > Math.abs(entryE - rawStop) + 1e-9
-        ? "minStop floor applied"
-        : "exact";
 
   const risk = Math.abs(entryE - stopLossE);
 
@@ -915,22 +964,37 @@ function buildSignalFromCandidate(args: {
   }
   if (htfCounterTrend && confidence === "HIGH") confidence = "MEDIUM";
 
-  const microZone: SupplyDemandZone = {
-    type: side === "buy" ? "demand" : "supply",
-    top: roundToPair(spec, candidate.price + baseBuffer),
-    bottom: roundToPair(spec, candidate.price - baseBuffer),
-    index: 0,
-    formedAt: 0,
-    swingHigh: candidate.price + baseBuffer,
-    swingLow: candidate.price - baseBuffer,
-    distanceToPrice: Math.abs(candidate.price - currentPrice),
-    atZone: Math.abs(candidate.price - currentPrice) <= baseBuffer,
-  } as SupplyDemandZone;
+  // ---- Signal's zone box: use the REAL zone if the candidate came from one ----
+  const signalZone: SupplyDemandZone = realZone
+    ? ({
+        type: realZone.type,
+        top: roundToPair(spec, realZone.top),
+        bottom: roundToPair(spec, realZone.bottom),
+        index: 0,
+        formedAt: realZone.formedAt,
+        swingHigh: realZone.top,
+        swingLow: realZone.bottom,
+        distanceToPrice: Math.abs((realZone.top + realZone.bottom) / 2 - currentPrice),
+        atZone: currentPrice >= realZone.bottom && currentPrice <= realZone.top,
+      } as SupplyDemandZone)
+    : ({
+        type: side === "buy" ? "demand" : "supply",
+        top: roundToPair(spec, candidate.price + baseBuffer),
+        bottom: roundToPair(spec, candidate.price - baseBuffer),
+        index: 0,
+        formedAt: 0,
+        swingHigh: candidate.price + baseBuffer,
+        swingLow: candidate.price - baseBuffer,
+        distanceToPrice: Math.abs(candidate.price - currentPrice),
+        atZone: Math.abs(candidate.price - currentPrice) <= baseBuffer,
+      } as SupplyDemandZone);
 
   const slNote =
-    side === "buy"
-      ? `SL = demand zone bottom (${roundToPair(spec, slSourceLevel)}) − ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) = ${stopLossE} · ${slCapped}`
-      : `SL = supply zone top (${roundToPair(spec, slSourceLevel)}) + ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) = ${stopLossE} · ${slCapped}`;
+    slBasis === "zone-bottom"
+      ? `SL = real demand zone bottom (${roundToPair(spec, slAnchorPrice)}) − ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) = ${stopLossE} · ${slCapped} · source=${realZone?.source ?? "?"}`
+      : slBasis === "zone-top"
+        ? `SL = real supply zone top (${roundToPair(spec, slAnchorPrice)}) + ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) = ${stopLossE} · ${slCapped} · source=${realZone?.source ?? "?"}`
+        : `SL = candidate price (${roundToPair(spec, slAnchorPrice)}) ${side === "buy" ? "−" : "+"} ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) = ${stopLossE} · ${slCapped} · (no real zone — VP/FVG/OB/liq/PA level)`;
 
   const conceptList = Array.from(candidate.concepts).join(", ") || "none";
   const lowConfluenceWarning = candidate.score < 2 ? "⚠ LOW CONFLUENCE — using nearest available level" : null;
@@ -954,7 +1018,7 @@ function buildSignalFromCandidate(args: {
     confidence,
     score: Math.min(100, 60 + candidate.score * 10),
     notes: [
-      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE (ATR-sized)`,
+      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE (ATR-sized, real-zone SL)`,
       `Bias: ${bias.toUpperCase()} · alignment=${biasInfo.alignment} (${biasInfo.source})`,
       `MTF detail: H4=${biasInfo.detail.h4} · H1=${biasInfo.detail.h1} · M15=${biasInfo.detail.m15} · M5=${biasInfo.detail.m5}`,
       `Pick mode: ${mode}`,
@@ -972,11 +1036,11 @@ function buildSignalFromCandidate(args: {
       ...(lowConfluenceWarning ? [lowConfluenceWarning] : []),
       ...(sessionGood ? [`Session: ${session} ✓`] : [`Session: ${session} ✗`]),
     ],
-    zone: microZone,
+    zone: signalZone,
     fibonacci: fibData,
     setupStatus: "ready",
     institutional: {
-      engine: "vp-sniper-confluence-single-limit-mtf-unmitigated-tp-atr-zone-sl",
+      engine: "vp-sniper-confluence-single-limit-mtf-unmitigated-tp-atr-realzone-sl",
       timeframe: input.timeframe,
       side,
       signalLabel,
@@ -1005,9 +1069,13 @@ function buildSignalFromCandidate(args: {
       baseBuffer: roundToPair(spec, baseBuffer),
       slExtraBuffer: roundToPair(spec, slExtraBuffer),
       slBasis,
-      slSourceLevel: roundToPair(spec, slSourceLevel),
+      slSourceLevel: roundToPair(spec, slAnchorPrice),
       slCapped,
       slExact: stopLossE,
+      slZoneSource: realZone?.source ?? null,
+      slZoneTop: realZone ? roundToPair(spec, realZone.top) : null,
+      slZoneBottom: realZone ? roundToPair(spec, realZone.bottom) : null,
+      slZoneFormedAt: realZone ? realZone.formedAt : null,
       tpMethod: "unmitigated-area-with-ratio-gates",
       tp1Source: ladder.tp1Source,
       tp2Source: ladder.tp2Source,
@@ -1085,7 +1153,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
 
   return {
     setup: signal,
-    reason: `${timeframe} MTF VP SNIPER [ATR-sized · bias ${biasInfo.bias.toUpperCase()} · align=${biasInfo.alignment} · mode ${pick.mode} · score ${pick.picked.score}]: ${signal.signalLabel} @ ${signal.entry} (SL ${signal.stopLoss}, TP1 ${signal.takeProfit1}, TP2 ${signal.takeProfit2}, TP3 ${signal.takeProfit3})`,
+    reason: `${timeframe} MTF VP SNIPER [ATR-sized · real-zone SL · bias ${biasInfo.bias.toUpperCase()} · align=${biasInfo.alignment} · mode ${pick.mode} · score ${pick.picked.score}]: ${signal.signalLabel} @ ${signal.entry} (SL ${signal.stopLoss}, TP1 ${signal.takeProfit1}, TP2 ${signal.takeProfit2}, TP3 ${signal.takeProfit3})`,
     notes: signal.notes,
     setups,
     demandSignal,
