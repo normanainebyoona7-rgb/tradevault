@@ -1,7 +1,8 @@
 // src/lib/data/candles.ts
 // Hybrid candle source:
 //   - Dukascopy for forex + crypto (free, no API key, real institutional data)
-//   - Yahoo Finance fallback for metals (XAU, XAG) and anything Dukascopy doesn't cover
+//   - biquote for spot metals (XAU, XAG) — MT5 feed, matches broker prices
+//   - Yahoo fallback for anything neither covers
 // Single source of truth for OHLC candles.
 // Used by BOTH the chart widget AND the AI signal engine.
 
@@ -18,7 +19,7 @@ export interface Candle {
   is_green: boolean;
 }
 
-export type CandleSource = "dukascopy" | "yahoo";
+export type CandleSource = "dukascopy" | "yahoo" | "biquote";
 
 export interface CandleDataset {
   candles: Candle[];
@@ -76,13 +77,12 @@ export function getClosedCandles(
 
 // ===== SYMBOL MAPPING =====
 
-// Dukascopy's free feed covers forex + crypto but NOT spot metals.
-// Metals go to Yahoo.
-const YAHOO_ONLY = ["XAU", "XAG"];
+// Metals go to biquote (MT5 feed — spot gold, not futures).
+const METALS = ["XAU", "XAG"];
 
-function isYahooOnly(pair: string): boolean {
+function isMetalPair(pair: string): boolean {
   const upper = pair.toUpperCase();
-  return YAHOO_ONLY.some((m) => upper.includes(m));
+  return METALS.some((m) => upper.includes(m));
 }
 
 function toDukascopySymbol(pair: string): string {
@@ -101,6 +101,24 @@ export function toYahooSymbol(pair: string): string {
   if (base && quote) return `${base}${quote}=X`;
 
   return "EURUSD=X";
+}
+
+// biquote uses no slash: EURUSD, XAUUSD. Intervals: 1m,5m,15m,30m,1h,4h,1d.
+function toBiquoteSymbol(pair: string): string {
+  return pair.replace("/", "").toUpperCase();
+}
+
+function toBiquoteInterval(timeframe: string): string {
+  switch (timeframe) {
+    case "1m": return "1m";
+    case "5m": return "5m";
+    case "15m": return "15m";
+    case "30m": return "30m";
+    case "1H": return "1h";
+    case "4H": return "4h";
+    case "1D": return "1d";
+    default: return "1h";
+  }
 }
 
 // ===== TIMEFRAME MAPPING =====
@@ -250,6 +268,83 @@ async function getCandlesFromDukascopy(
   }
 }
 
+// ===== BIQUOTE FETCH (METALS — MT5 FEED) =====
+
+async function getCandlesFromBiquote(
+  pair: string,
+  timeframe: string,
+  count: number
+): Promise<Candle[]> {
+  const symbol = toBiquoteSymbol(pair);
+  const interval = toBiquoteInterval(timeframe);
+  const limit = Math.min(1000, Math.max(count, 100));
+
+  const url =
+    `https://biquote.io/api/${encodeURIComponent(symbol)}/ohlc` +
+    `?interval=${interval}&limit=${limit}`;
+
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!res.ok) {
+      console.error(`[candles] biquote HTTP ${res.status} for ${pair} ${timeframe}`);
+      return [];
+    }
+
+    const json: any = await res.json();
+    const bars: any[] = Array.isArray(json?.bars) ? json.bars : [];
+
+    if (bars.length === 0) {
+      console.error(`[candles] biquote: empty bars for ${pair} ${timeframe}`);
+      return [];
+    }
+
+    // biquote: { openTime, open, high, low, close, volume, tickVolume, isOpen }
+    // Candle:  { time (unix seconds), open, high, low, close, volume, is_green }
+    const candles: Candle[] = bars
+      .filter((b) => !b.isOpen)
+      .map((b) => {
+        const t = Math.floor(new Date(b.openTime).getTime() / 1000);
+        const open = Number(b.open);
+        const close = Number(b.close);
+        return {
+          time: t,
+          open,
+          high: Number(b.high),
+          low: Number(b.low),
+          close,
+          volume: Number(b.tickVolume ?? b.volume ?? 0),
+          is_green: close >= open,
+        };
+      })
+      .filter(
+        (c) =>
+          Number.isFinite(c.time) &&
+          Number.isFinite(c.open) &&
+          Number.isFinite(c.close) &&
+          c.open > 0 &&
+          c.close > 0
+      )
+      .sort((a, b) => a.time - b.time);
+
+    if (candles.length === 0) {
+      console.error(`[candles] biquote: zero valid candles ${pair} ${timeframe}`);
+      return [];
+    }
+
+    return candles.slice(-count);
+  } catch (e: any) {
+    console.error(
+      `[candles] biquote fetch failed ${pair} ${timeframe}: ${e?.message}`
+    );
+    return [];
+  }
+}
+
 // ===== YAHOO FETCH =====
 
 export async function getCandlesFromYahoo(
@@ -349,7 +444,17 @@ export async function getCandlesWithSource(
     throw new Error("Unsupported timeframe");
   }
 
-  if (!isYahooOnly(pair)) {
+  // ---- Metals: biquote first (MT5 feed, spot gold/silver) ----
+  if (isMetalPair(pair)) {
+    const bq = await getCandlesFromBiquote(pair, timeframe, count);
+    if (bq.length > 0) {
+      return { candles: bq, source: "biquote", fetchedAt: Date.now() };
+    }
+    console.log(`[candles] ${pair} biquote empty → Yahoo fallback`);
+  }
+
+  // ---- FX + crypto: Dukascopy first, Yahoo fallback ----
+  if (!isMetalPair(pair)) {
     const duka = await getCandlesFromDukascopy(pair, timeframe, count);
     if (duka.length > 0) {
       return { candles: duka, source: "dukascopy", fetchedAt: Date.now() };
@@ -357,8 +462,11 @@ export async function getCandlesWithSource(
     console.log(`[candles] ${pair} Dukascopy empty → Yahoo fallback`);
   }
 
+  // ---- Yahoo fallback (also the final fallback for metals) ----
   const yahoo = await getCandlesFromYahoo(pair, timeframe, count);
-  if (yahoo.length > 0 && isYahooOnly(pair)) {
+  if (yahoo.length > 0 && isMetalPair(pair)) {
+    // Keep the Swissquote basis adjustment for the rare case where biquote
+    // failed and we fell back to Yahoo futures for metals.
     const quote = await getSwissquoteQuote(pair);
     const rawPrice = yahoo[yahoo.length - 1].close;
     if (quote && Number.isFinite(rawPrice) && rawPrice > 0) {
