@@ -19,9 +19,12 @@
 // Bias (never neutral): H4 → H1 → M15 → M5 weighted vote; falls through to
 // price-vs-VAH/VAL then last candle direction.
 //
-// SL — exactly 5 candles back from the entry anchor + 1× ATR cushion:
-//   - buy:  lowest low of the 5 candles before the anchor − atrTf × 1.0
-//   - sell: highest high of the 5 candles before the anchor + atrTf × 1.0
+// SL — ANCHORED TO THE INSTITUTIONAL ZONE, NOT A 5-CANDLE LOOKBACK:
+//   BUY LIMIT  (candidate = demand zone bottom) → SL = candidate − 1× ATR
+//   SELL LIMIT (candidate = supply zone top)    → SL = candidate + 1× ATR
+//   (candidate.price is already the winning zone edge — top for supply,
+//    bottom for demand — so the SL is exactly that edge ± 1 ATR cushion)
+//   Capped: min stop = 0.3× ATR (floor), max stop = 3× ATR (cap).
 //
 // TP LADDER — unmitigated areas with ratio gates:
 //   TP1 = nearest unmitigated target ≥ 1.5× risk (else entry ± 1.5× risk)
@@ -200,22 +203,9 @@ function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
   return "other";
 }
 
-function findEntryAnchorIndex(
-  candles: Candle[],
-  entry: number,
-  side: "buy" | "sell",
-): number {
-  if (!candles.length) return -1;
-  for (let i = candles.length - 1; i >= 0; i--) {
-    if (side === "buy" && candles[i].low <= entry) return i;
-    if (side === "sell" && candles[i].high >= entry) return i;
-  }
-  return -1;
-}
-
 // ===== ATR-BASED SIZING ===================================================
 const ENTRY_BUFFER_ATR = 3.0;   // BIG entry cushion — 3× ATR from candidate level
-const SL_EXTRA_ATR     = 1.0;   // BIG SL cushion — 1× ATR beyond 5-candle extreme
+const SL_EXTRA_ATR     = 1.0;   // BIG SL cushion — 1× ATR beyond the institutional zone edge
 const MIN_STOP_ATR     = 0.3;   // floor
 const MAX_STOP_ATR     = 3.0;   // cap
 
@@ -675,7 +665,6 @@ function collectUnmitigatedTargets(args: {
     if (Number.isFinite(Number(vp?.val))) push(Number(vp.val), "VP VAL", "volumeProfile");
   }
 
-  // Dedupe tolerance — 0.01% of entry price (no spec.minStopDistance anymore)
   const tolerance = Math.max((entry || 1) * 0.00005, (entry || 1) * 0.0001);
   const sorted = out.slice().sort((a, b) => Math.abs(a.price - entry) - Math.abs(b.price - entry));
   const deduped: TpTarget[] = [];
@@ -818,69 +807,57 @@ function buildSignalFromCandidate(args: {
     }
   }
 
-  const LOOKBACK = 5;
-  const anchorIdx = findEntryAnchorIndex(tfCandles, entryRaw, side);
-  const anchor = anchorIdx >= 0 ? anchorIdx : tfCandles.length - 1;
-  const startIdx = Math.max(0, anchor - LOOKBACK);
-  const lookbackCandles = tfCandles.slice(startIdx, anchor);
-
+  // ---- SL: anchored on the institutional zone edge (candidate.price) ± 1× ATR ----
+  // For a BUY LIMIT the candidate is the demand zone bottom → SL = candidate − 1× ATR
+  // For a SELL LIMIT the candidate is the supply zone top   → SL = candidate + 1× ATR
+  // minStop floor / maxStop cap are applied as safety nets.
+  const minStopDist = atrTf * MIN_STOP_ATR;
   const maxStopDist = atrTf * MAX_STOP_ATR;
 
-  let stopLossRaw: number;
-  let slBasis: "lookback-5-low" | "lookback-5-high" | "level-edge";
-  let slSourceLevel: number | null = null;
-
-  if (side === "buy") {
-    const lowestLow = lookbackCandles.length > 0
-      ? Math.min(...lookbackCandles.map((c) => c.low))
-      : NaN;
-    const lookbackStop = Number.isFinite(lowestLow) ? lowestLow - slExtraBuffer : NaN;
-    const levelStop = candidate.price - slExtraBuffer;
-    if (
-      Number.isFinite(lookbackStop) &&
-      entryRaw - lookbackStop > 0 &&
-      entryRaw - lookbackStop <= maxStopDist
-    ) {
-      stopLossRaw = lookbackStop;
-      slBasis = "lookback-5-low";
-      slSourceLevel = lowestLow;
-    } else {
-      stopLossRaw = levelStop;
-      slBasis = "level-edge";
-    }
-  } else {
-    const highestHigh = lookbackCandles.length > 0
-      ? Math.max(...lookbackCandles.map((c) => c.high))
-      : NaN;
-    const lookbackStop = Number.isFinite(highestHigh) ? highestHigh + slExtraBuffer : NaN;
-    const levelStop = candidate.price + slExtraBuffer;
-    if (
-      Number.isFinite(lookbackStop) &&
-      lookbackStop - entryRaw > 0 &&
-      lookbackStop - entryRaw <= maxStopDist
-    ) {
-      stopLossRaw = lookbackStop;
-      slBasis = "lookback-5-high";
-      slSourceLevel = highestHigh;
-    } else {
-      stopLossRaw = levelStop;
-      slBasis = "level-edge";
-    }
-  }
+  const rawStop =
+    side === "buy"
+      ? candidate.price - slExtraBuffer
+      : candidate.price + slExtraBuffer;
 
   const entryE = roundToPair(spec, entryRaw);
-  let stopLossE = roundToPair(spec, stopLossRaw);
 
-  const minStop = atrTf * MIN_STOP_ATR;
-  if (Math.abs(entryE - stopLossE) < minStop) {
-    stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
+  // Distance from entry to raw stop (must be > 0 and on the correct side of entry)
+  let stopLossE = roundToPair(spec, rawStop);
+
+  const sideOK =
+    (direction === "long" && stopLossE < entryE) ||
+    (direction === "short" && stopLossE > entryE);
+
+  if (!sideOK) {
+    // Zone edge ended up on the wrong side of entry — clamp to the nearest valid side
+    stopLossE = roundToPair(
+      spec,
+      side === "buy" ? entryE - minStopDist : entryE + minStopDist,
+    );
   }
-  if (
-    (direction === "long" && stopLossE >= entryE) ||
-    (direction === "short" && stopLossE <= entryE)
-  ) {
-    stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
+
+  const distToStop = Math.abs(entryE - stopLossE);
+  if (distToStop < minStopDist) {
+    stopLossE = roundToPair(
+      spec,
+      side === "buy" ? entryE - minStopDist : entryE + minStopDist,
+    );
+  } else if (distToStop > maxStopDist) {
+    stopLossE = roundToPair(
+      spec,
+      side === "buy" ? entryE - maxStopDist : entryE + maxStopDist,
+    );
   }
+
+  const slBasis: "zone-top" | "zone-bottom" =
+    side === "buy" ? "zone-bottom" : "zone-top";
+  const slSourceLevel = candidate.price;
+  const slCapped =
+    Math.abs(entryE - stopLossE) < Math.abs(entryE - rawStop) - 1e-9
+      ? "maxStop cap applied"
+      : Math.abs(entryE - stopLossE) > Math.abs(entryE - rawStop) + 1e-9
+        ? "minStop floor applied"
+        : "exact";
 
   const risk = Math.abs(entryE - stopLossE);
 
@@ -950,13 +927,10 @@ function buildSignalFromCandidate(args: {
     atZone: Math.abs(candidate.price - currentPrice) <= baseBuffer,
   } as SupplyDemandZone;
 
-  const anchorNote = anchorIdx >= 0 ? `anchor candle #${anchorIdx}` : `anchor = chart end (entry not reached yet)`;
   const slNote =
-    slBasis === "lookback-5-low"
-      ? `SL = 5-candle low before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) − ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
-      : slBasis === "lookback-5-high"
-        ? `SL = 5-candle high before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) + ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
-        : `SL = level edge ± ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`;
+    side === "buy"
+      ? `SL = demand zone bottom (${roundToPair(spec, slSourceLevel)}) − ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) = ${stopLossE} · ${slCapped}`
+      : `SL = supply zone top (${roundToPair(spec, slSourceLevel)}) + ${SL_EXTRA_ATR}× ATR (${roundToPair(spec, slExtraBuffer)}) = ${stopLossE} · ${slCapped}`;
 
   const conceptList = Array.from(candidate.concepts).join(", ") || "none";
   const lowConfluenceWarning = candidate.score < 2 ? "⚠ LOW CONFLUENCE — using nearest available level" : null;
@@ -990,7 +964,7 @@ function buildSignalFromCandidate(args: {
       `ATR(${input.timeframe}) = ${roundToPair(spec, atrTf)} · all distances ATR-scaled`,
       `Distance from price: ${roundToPair(spec, Math.abs(candidate.price - currentPrice))} (${(Math.abs(candidate.price - currentPrice) / (atrTf || 1)).toFixed(2)}× ATR)`,
       `Entry = level ${side === "buy" ? "+" : "−"} ${ENTRY_BUFFER_ATR}× ATR (${roundToPair(spec, baseBuffer)}) = ${entryE}`,
-      `SL = ${stopLossE} · ${slNote} · basis=${slBasis}`,
+      slNote,
       `TP1 = ${tp1} [${ladder.tp1Source}]`,
       `TP2 = ${tp2} [${ladder.tp2Source}]`,
       `TP3 = ${tp3} [${ladder.tp3Source}]`,
@@ -1002,7 +976,7 @@ function buildSignalFromCandidate(args: {
     fibonacci: fibData,
     setupStatus: "ready",
     institutional: {
-      engine: "vp-sniper-confluence-single-limit-mtf-unmitigated-tp-atr",
+      engine: "vp-sniper-confluence-single-limit-mtf-unmitigated-tp-atr-zone-sl",
       timeframe: input.timeframe,
       side,
       signalLabel,
@@ -1031,9 +1005,8 @@ function buildSignalFromCandidate(args: {
       baseBuffer: roundToPair(spec, baseBuffer),
       slExtraBuffer: roundToPair(spec, slExtraBuffer),
       slBasis,
-      slSourceLevel: slSourceLevel != null ? roundToPair(spec, slSourceLevel) : null,
-      slAnchorIdx: anchorIdx,
-      slLookbackCandles: LOOKBACK,
+      slSourceLevel: roundToPair(spec, slSourceLevel),
+      slCapped,
       slExact: stopLossE,
       tpMethod: "unmitigated-area-with-ratio-gates",
       tp1Source: ladder.tp1Source,
