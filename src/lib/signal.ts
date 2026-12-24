@@ -4,15 +4,8 @@
 // - Mitigation: candle CLOSE beyond the zone's protective edge invalidates the zone.
 // - Lookback window: last 50 candles for mitigation check; whole-array fallback.
 // - SL: anchored at the ENTRY candle, 15 candles back (unchanged).
-// - TP: ONE target — TP1 = entry + 1.5 × risk. TP2=TP3=TP4=TP1 (was 1×).
-// - Equalization: shorter SL/TP widened to match the longer one (1.5× TP).
-// - H1-BIAS CONVERSION: counter-bias LIMIT becomes a STOP in the bias
-//   direction, at the same entry price, with SL/TP mirrored to the new side.
-//   Bullish H1 → SELL LIMIT becomes BUY STOP.
-//   Bearish H1 → BUY LIMIT becomes SELL STOP.
-//   Neutral H1 → no change.
-// - ZONE SOURCE FIX: overlays.supplyDemandZones → overlays.smcSupplyDemand.
-// - formedAt GUARD: rejects small-integer (candle-index) fallbacks.
+// - TP: ONE target — TP1 = entry + 1 × risk. TP2=TP3=TP4=TP1 (unchanged).
+// - Equalization: shorter SL/TP widened to match the longer one (unchanged).
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -21,8 +14,8 @@ import type { SupplyDemandZone } from "@/lib/zone-strategy";
 
 export type AnalysisTimeframe = "1m" | "5m" | "15m" | "30m" | "1H" | "4H" | "1D";
 export type SignalDirection = "long" | "short";
-export type SignalLabel = "BUY LIMIT" | "SELL LIMIT" | "BUY STOP" | "SELL STOP";
-export type OrderType = "limit" | "stop";
+export type SignalLabel = "BUY LIMIT" | "SELL LIMIT";
+export type OrderType = "limit";
 export type SniperMode = "scoring" | "strict";
 export type Confidence = "HIGH" | "MEDIUM" | "WEAK";
 
@@ -251,26 +244,24 @@ function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate
 
   if (tf === "5m") {
     pushAll(ov5.sdZones, "m5Overlays.sdZones");
-    pushAll(ov5.smcSupplyDemand, "m5Overlays.smcSupplyDemand");
+    pushAll(ov5.supplyDemandZones, "m5Overlays.supplyDemandZones");
     pushAll(ov5.orderBlocks, "m5Overlays.orderBlocks");
     pushAll(ov.sdZones, "overlays.sdZones");
-    pushAll(ov.smcSupplyDemand, "overlays.smcSupplyDemand");
     pushAll(ov.orderBlocks, "overlays.orderBlocks");
   } else if (tf === "15m") {
     pushAll(mtf.m15Zones, "mtf.m15Zones");
     pushAll(mtf.m15SMCZones, "mtf.m15SMCZones");
     pushAll(ov15.sdZones, "m15Overlays.sdZones");
-    pushAll(ov15.smcSupplyDemand, "m15Overlays.smcSupplyDemand");
+    pushAll(ov15.supplyDemandZones, "m15Overlays.supplyDemandZones");
     pushAll(ov15.orderBlocks, "m15Overlays.orderBlocks");
   } else if (tf === "1H") {
     pushAll(mtf.h1Zones, "mtf.h1Zones");
     pushAll(mtf.orderBlocks, "mtf.orderBlocks");
     pushAll(ov.sdZones, "overlays.sdZones");
-    pushAll(ov.smcSupplyDemand, "overlays.smcSupplyDemand");
     pushAll(ov.orderBlocks, "overlays.orderBlocks");
   } else {
     pushAll(ov.sdZones, "overlays.sdZones");
-    pushAll(ov.smcSupplyDemand, "overlays.smcSupplyDemand");
+    pushAll(ov.supplyDemandZones, "overlays.supplyDemandZones");
     pushAll(ov.orderBlocks, "overlays.orderBlocks");
   }
 
@@ -281,16 +272,11 @@ function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate
     const top = Number(z.top ?? z.high ?? z.upper);
     const bottom = Number(z.bottom ?? z.low ?? z.lower);
     if (!Number.isFinite(top) || !Number.isFinite(bottom) || top <= bottom) continue;
-
-    // formedAt guard: reject small-integer (candle-index) fallbacks
-    const rawFormed = Number(z.formedAt ?? z.time ?? 0);
-    const formedAt = rawFormed > 1e9 ? rawFormed : 0;
-
     out.push({
       type,
       top,
       bottom,
-      formedAt,
+      formedAt: Number(z.formedAt ?? z.time ?? 0),
       tag: String(z.__tag ?? "unknown"),
       rawLabel,
     });
@@ -307,6 +293,14 @@ function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate
 
 // ===== MITIGATION CHECK ====================================================
 
+/**
+ * A zone is MITIGATED if any candle AFTER the zone formed closed past the
+ * zone's protective edge:
+ *   demand → any candle close < zone.bottom
+ *   supply → any candle close > zone.top
+ *
+ * Mitigation is CLOSE-based (conservative SMC convention).
+ */
 function isZoneMitigated(
   zone: OBZoneCandidate,
   candles: Candle[],
@@ -320,16 +314,12 @@ function isZoneMitigated(
   return after.some((c) => c.close > zone.top);
 }
 
-// ===== TP RATIO =====
-// TP is now 1.5 × risk (was 1.0 × risk). Change this constant only.
-const TP_RISK_MULTIPLIER = 1.5;
-
-// ===== FIBONACCI TP BUILDER ===============================================
+// ===== 1× RISK TP ==========================================================
 
 function buildOneToRiskFib(direction: SignalDirection, entry: number, stopLoss: number): FibonacciData {
   const risk = Math.abs(entry - stopLoss) || 1;
   const dirSign = direction === "long" ? 1 : -1;
-  const tp1 = entry + dirSign * risk * TP_RISK_MULTIPLIER;
+  const tp1 = entry + dirSign * risk * 1.0;
   const swingStart = direction === "long" ? entry - risk * 2 : entry + risk * 2;
   const swingEnd = entry;
   const range = Math.abs(swingEnd - swingStart) || risk * 2;
@@ -340,136 +330,6 @@ function buildOneToRiskFib(direction: SignalDirection, entry: number, stopLoss: 
     ext_1_272: tp1, ext_1_618: tp1, ext_2_0: tp1, ext_2_618: tp1, ext_4_236: tp1,
     tp1, tp2: tp1, tp3: tp1, tp4: tp1,
   };
-}
-
-// ===== H1-BIAS ORDER-TYPE CONVERSION ======================================
-
-function convertCounterBiasLimitToStop(
-  order: TradingSignal,
-  h1Trend: string,
-  spec: PairSpec,
-): TradingSignal {
-  const isBull = h1Trend === "bullish";
-  const isBear = h1Trend === "bearish";
-  if (!isBull && !isBear) return order;
-
-  const tpPipsFromRisk = (risk: number) =>
-    Math.max(1, Math.round((risk * TP_RISK_MULTIPLIER) / spec.pipSize));
-  const rrLabel = `1:${TP_RISK_MULTIPLIER.toFixed(1)}`;
-
-  // ── Bullish H1 + SELL LIMIT → BUY STOP ──
-  if (isBull && order.signalLabel === "SELL LIMIT") {
-    const entry = order.entry;
-    const risk = Math.abs(entry - order.stopLoss) || spec.minStopDistance;
-    const newSL = roundToPair(spec, entry - risk);
-    const newTP = roundToPair(spec, entry + risk * TP_RISK_MULTIPLIER);
-    const tpPips = tpPipsFromRisk(risk);
-
-    return {
-      ...order,
-      direction: "long",
-      orderType: "stop",
-      signalLabel: "BUY STOP",
-      stopLoss: newSL,
-      takeProfit1: newTP,
-      takeProfit2: newTP,
-      takeProfit3: newTP,
-      takeProfit4: newTP,
-      riskPips: Math.max(1, Math.round(risk / spec.pipSize)),
-      rewardPips: [tpPips, tpPips, tpPips, tpPips],
-      riskReward: [rrLabel, rrLabel, rrLabel, rrLabel],
-      fibonacci: {
-        ...order.fibonacci,
-        direction: "long",
-        swingStart: roundToPair(spec, entry - risk * 2),
-        swingEnd: entry,
-        range: roundToPair(spec, risk * 2),
-        ret_0_5: roundToPair(spec, entry - risk * 0.5),
-        ret_0_618: roundToPair(spec, entry - risk * 0.618),
-        ext_1_272: newTP,
-        ext_1_618: newTP,
-        ext_2_0: newTP,
-        ext_2_618: newTP,
-        ext_4_236: newTP,
-        tp1: newTP,
-        tp2: newTP,
-        tp3: newTP,
-        tp4: newTP,
-      },
-      notes: [
-        ...order.notes,
-        `H1 BULLISH → counter-bias SELL LIMIT converted to BUY STOP @ ${entry} (entry preserved, SL/TP mirrored to long, TP = ${TP_RISK_MULTIPLIER}× risk)`,
-      ],
-      institutional: {
-        ...(order.institutional ?? {}),
-        orderType: "stop",
-        signalLabel: "BUY STOP",
-        direction: "long",
-        h1BiasConversion: "sell-limit→buy-stop",
-        h1BiasEntryPreserved: entry,
-        h1BiasRiskPreserved: roundToPair(spec, risk),
-        tpMultiplier: TP_RISK_MULTIPLIER,
-      },
-    };
-  }
-
-  // ── Bearish H1 + BUY LIMIT → SELL STOP ──
-  if (isBear && order.signalLabel === "BUY LIMIT") {
-    const entry = order.entry;
-    const risk = Math.abs(entry - order.stopLoss) || spec.minStopDistance;
-    const newSL = roundToPair(spec, entry + risk);
-    const newTP = roundToPair(spec, entry - risk * TP_RISK_MULTIPLIER);
-    const tpPips = tpPipsFromRisk(risk);
-
-    return {
-      ...order,
-      direction: "short",
-      orderType: "stop",
-      signalLabel: "SELL STOP",
-      stopLoss: newSL,
-      takeProfit1: newTP,
-      takeProfit2: newTP,
-      takeProfit3: newTP,
-      takeProfit4: newTP,
-      riskPips: Math.max(1, Math.round(risk / spec.pipSize)),
-      rewardPips: [tpPips, tpPips, tpPips, tpPips],
-      riskReward: [rrLabel, rrLabel, rrLabel, rrLabel],
-      fibonacci: {
-        ...order.fibonacci,
-        direction: "short",
-        swingStart: entry + risk * 2,
-        swingEnd: entry,
-        range: roundToPair(spec, risk * 2),
-        ret_0_5: roundToPair(spec, entry + risk * 0.5),
-        ret_0_618: roundToPair(spec, entry + risk * 0.618),
-        ext_1_272: newTP,
-        ext_1_618: newTP,
-        ext_2_0: newTP,
-        ext_2_618: newTP,
-        ext_4_236: newTP,
-        tp1: newTP,
-        tp2: newTP,
-        tp3: newTP,
-        tp4: newTP,
-      },
-      notes: [
-        ...order.notes,
-        `H1 BEARISH → counter-bias BUY LIMIT converted to SELL STOP @ ${entry} (entry preserved, SL/TP mirrored to short, TP = ${TP_RISK_MULTIPLIER}× risk)`,
-      ],
-      institutional: {
-        ...(order.institutional ?? {}),
-        orderType: "stop",
-        signalLabel: "SELL STOP",
-        direction: "short",
-        h1BiasConversion: "buy-limit→sell-stop",
-        h1BiasEntryPreserved: entry,
-        h1BiasRiskPreserved: roundToPair(spec, risk),
-        tpMultiplier: TP_RISK_MULTIPLIER,
-      },
-    };
-  }
-
-  return order;
 }
 
 // ===== BUILD ONE ORDER FROM A ZONE =========================================
@@ -574,7 +434,7 @@ function buildOrderFromZone(args: {
     stopLossE = roundToPair(spec, side === "buy" ? entryE - minStop : entryE + minStop);
   }
 
-  // ---- TP: TP_RISK_MULTIPLIER × risk (currently 1.5×) ----
+  // ---- TP: 1× risk ----
   const rData = buildOneToRiskFib(direction, entryE, stopLossE);
   const tp1 = roundToPair(spec, rData.tp1);
   const tp2 = tp1, tp3 = tp1, tp4 = tp1;
@@ -655,7 +515,7 @@ function buildOrderFromZone(args: {
     notes: [
       `${input.timeframe} ${signalLabel} from ${zone.type.toUpperCase()} zone`,
       `Zone picked: MOST RECENT UNMITIGATED ${zone.type.toUpperCase()} (formedAt=${new Date(zone.formedAt * 1000).toISOString()})`,
-      `${TP_RISK_MULTIPLIER}× risk TP: TP1 = entry + ${TP_RISK_MULTIPLIER}× risk (${tp1})`,
+      `1× risk TP: TP1 = entry + 1× risk (${tp1})`,
       `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals} · minStop=${spec.minStopDistance}`,
       `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
       `Zone (${zone.type.toUpperCase()}): ${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)} · source=${zone.tag} · label="${zone.rawLabel}"`,
@@ -669,7 +529,7 @@ function buildOrderFromZone(args: {
     fibonacci: fibData,
     setupStatus: "ready",
     institutional: {
-      engine: "ob-simple-tp1.5r-15lookback-unmitigated-h1bias",
+      engine: "ob-simple-1tp-15lookback-unmitigated",
       timeframe: input.timeframe,
       side,
       zoneSource: zone.tag,
@@ -697,8 +557,8 @@ function buildOrderFromZone(args: {
       signalLabel,
       slExact: stopLossE,
       sniperMode: mode,
-      tpMethod: "one-point-five-r",
-      tpMultiples: [TP_RISK_MULTIPLIER, TP_RISK_MULTIPLIER, TP_RISK_MULTIPLIER, TP_RISK_MULTIPLIER],
+      tpMethod: "one-r",
+      tpMultiples: [1.0, 1.0, 1.0, 1.0],
       currentPrice: roundToPair(spec, currentPrice),
       h1Trend,
       htfAligned,
@@ -736,6 +596,9 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   const demandZones = zones.filter((z) => z.type === "demand");
   const supplyZones = zones.filter((z) => z.type === "supply");
 
+  // ---- Most recent UNMITIGATED zones below/above price ----
+  // Use the last 50 candles for the mitigation check (4h on M5).
+  // If none unmitigated in that window → retry with the whole candle array.
   const MITIGATION_WINDOW = 50;
   const windowCandles = candles.slice(-MITIGATION_WINDOW);
 
@@ -760,19 +623,12 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   if (!buyZone) buyZone = pickZone(demandZones, "buy", candles);
   if (!sellZone) sellZone = pickZone(supplyZones, "sell", candles);
 
-  const buyLimitRaw = buyZone
+  const buyLimit = buyZone
     ? buildOrderFromZone({ zone: buyZone, side: "buy", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
     : null;
 
-  const sellLimitRaw = sellZone
+  const sellLimit = sellZone
     ? buildOrderFromZone({ zone: sellZone, side: "sell", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
-    : null;
-
-  const buyLimit = buyLimitRaw
-    ? convertCounterBiasLimitToStop(buyLimitRaw, h1Trend, spec)
-    : null;
-  const sellLimit = sellLimitRaw
-    ? convertCounterBiasLimitToStop(sellLimitRaw, h1Trend, spec)
     : null;
 
   const setups: TradingSignal[] = [];
@@ -780,24 +636,23 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   if (sellLimit) setups.push(sellLimit);
 
   if (!setups.length) {
+    // Fallback: try any demand/supply regardless of unmitigated status
     const highest = zones.slice().sort((a, b) => b.top - a.top)[0];
     const lowest = zones.slice().sort((a, b) => a.bottom - b.bottom)[0];
-    const fbBuyRaw = lowest && lowest.type === "demand"
+    const fallbackBuy = lowest && lowest.type === "demand"
       ? buildOrderFromZone({ zone: lowest, side: "buy", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
       : null;
-    const fbSellRaw = highest && highest.type === "supply"
+    const fallbackSell = highest && highest.type === "supply"
       ? buildOrderFromZone({ zone: highest, side: "sell", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
       : null;
-    const fbBuy = fbBuyRaw ? convertCounterBiasLimitToStop(fbBuyRaw, h1Trend, spec) : null;
-    const fbSell = fbSellRaw ? convertCounterBiasLimitToStop(fbSellRaw, h1Trend, spec) : null;
-    if (fbBuy) setups.push(fbBuy);
-    if (fbSell) setups.push(fbSell);
+    if (fallbackBuy) setups.push(fallbackBuy);
+    if (fallbackSell) setups.push(fallbackSell);
   }
 
   if (!setups.length) {
     return {
       setup: null,
-      reason: `${timeframe}: no demand zone below price or supply zone above price for a pending order (price ${roundToPair(spec, currentPrice)}).`,
+      reason: `${timeframe}: no demand zone below price or supply zone above price for a LIMIT order (price ${roundToPair(spec, currentPrice)}).`,
       notes: [],
       setups: [],
       demandSignal: null,
@@ -808,7 +663,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   const buy = setups.find((s) => s.direction === "long") ?? null;
   const sell = setups.find((s) => s.direction === "short") ?? null;
 
-  // ---- EQUALIZE SL/TP DISTANCES (TP = 1.5 × max risk) ----
+  // ---- EQUALIZE SL/TP DISTANCES ----
   if (buy && sell) {
     const riskBuy = Math.abs(buy.entry - buy.stopLoss);
     const riskSell = Math.abs(sell.entry - sell.stopLoss);
@@ -820,21 +675,18 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     const dirSignBuy = buy.direction === "long" ? 1 : -1;
     const dirSignSell = sell.direction === "long" ? 1 : -1;
 
-    const tpDist = maxRisk * TP_RISK_MULTIPLIER;
-    const tpPips = Math.max(1, Math.round(tpDist / spec.pipSize));
-    const rrLabel = `1:${TP_RISK_MULTIPLIER.toFixed(1)}`;
-
     if (widenBuy) {
       const newSL = roundToPair(spec, buy.entry - dirSignBuy * maxRisk);
-      const newTP = roundToPair(spec, buy.entry + dirSignBuy * tpDist);
+      const newTP = roundToPair(spec, buy.entry + dirSignBuy * maxRisk);
       buy.stopLoss = newSL;
       buy.takeProfit1 = newTP;
       buy.takeProfit2 = newTP;
       buy.takeProfit3 = newTP;
       buy.takeProfit4 = newTP;
       buy.riskPips = Math.max(1, Math.round(maxRisk / spec.pipSize));
+      const tpPips = Math.round(maxRisk / spec.pipSize);
       buy.rewardPips = [tpPips, tpPips, tpPips, tpPips];
-      buy.riskReward = [rrLabel, rrLabel, rrLabel, rrLabel];
+      buy.riskReward = ["1:1.0", "1:1.0", "1:1.0", "1:1.0"];
       buy.fibonacci.tp1 = newTP;
       buy.fibonacci.tp2 = newTP;
       buy.fibonacci.tp3 = newTP;
@@ -844,19 +696,20 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
       buy.fibonacci.ext_2_0 = newTP;
       buy.fibonacci.ext_2_618 = newTP;
       buy.fibonacci.ext_4_236 = newTP;
-      buy.notes.push(`SL widened to match SELL LIMIT risk (${roundToPair(spec, maxRisk)}) · TP = ${TP_RISK_MULTIPLIER}× risk`);
+      buy.notes.push(`SL widened to match SELL LIMIT risk (${roundToPair(spec, maxRisk)})`);
     }
     if (widenSell) {
       const newSL = roundToPair(spec, sell.entry - dirSignSell * maxRisk);
-      const newTP = roundToPair(spec, sell.entry + dirSignSell * tpDist);
+      const newTP = roundToPair(spec, sell.entry + dirSignSell * maxRisk);
       sell.stopLoss = newSL;
       sell.takeProfit1 = newTP;
       sell.takeProfit2 = newTP;
       sell.takeProfit3 = newTP;
       sell.takeProfit4 = newTP;
       sell.riskPips = Math.max(1, Math.round(maxRisk / spec.pipSize));
+      const tpPips = Math.round(maxRisk / spec.pipSize);
       sell.rewardPips = [tpPips, tpPips, tpPips, tpPips];
-      sell.riskReward = [rrLabel, rrLabel, rrLabel, rrLabel];
+      sell.riskReward = ["1:1.0", "1:1.0", "1:1.0", "1:1.0"];
       sell.fibonacci.tp1 = newTP;
       sell.fibonacci.tp2 = newTP;
       sell.fibonacci.tp3 = newTP;
@@ -866,19 +719,19 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
       sell.fibonacci.ext_2_0 = newTP;
       sell.fibonacci.ext_2_618 = newTP;
       sell.fibonacci.ext_4_236 = newTP;
-      sell.notes.push(`SL widened to match BUY LIMIT risk (${roundToPair(spec, maxRisk)}) · TP = ${TP_RISK_MULTIPLIER}× risk`);
+      sell.notes.push(`SL widened to match BUY LIMIT risk (${roundToPair(spec, maxRisk)})`);
     }
   }
 
   const primary = buy ?? sell!;
 
   const parts: string[] = [];
-  if (buy) parts.push(`${buy.signalLabel} @ ${buy.entry} (SL ${buy.stopLoss}, TP ${buy.takeProfit1})`);
-  if (sell) parts.push(`${sell.signalLabel} @ ${sell.entry} (SL ${sell.stopLoss}, TP ${sell.takeProfit1})`);
+  if (buy) parts.push(`BUY LIMIT @ ${buy.entry} (SL ${buy.stopLoss}, TP ${buy.takeProfit1})`);
+  if (sell) parts.push(`SELL LIMIT @ ${sell.entry} (SL ${sell.stopLoss}, TP ${sell.takeProfit1})`);
 
   const notes: string[] = [];
-  if (buy) notes.push(`${buy.signalLabel} @ ${buy.entry} · SL ${buy.stopLoss} · TP1 ${buy.takeProfit1} (${TP_RISK_MULTIPLIER}× risk)`);
-  if (sell) notes.push(`${sell.signalLabel} @ ${sell.entry} · SL ${sell.stopLoss} · TP1 ${sell.takeProfit1} (${TP_RISK_MULTIPLIER}× risk)`);
+  if (buy) notes.push(`BUY LIMIT @ ${buy.entry} · SL ${buy.stopLoss} · TP1 ${buy.takeProfit1} (1× risk)`);
+  if (sell) notes.push(`SELL LIMIT @ ${sell.entry} · SL ${sell.stopLoss} · TP1 ${sell.takeProfit1} (1× risk)`);
 
   return {
     setup: primary,
