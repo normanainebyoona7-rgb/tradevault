@@ -28,7 +28,6 @@ import { computeOverlays, type Overlays } from "@/lib/overlays";
 import type { Candle } from "@/lib/data/candles";
 import { useSpeechSynthesis } from "@/hooks/useSpeechSynthesis";
 
-// Only M5 and H1 (per user)
 const TIMEFRAMES = ["5m", "1H"];
 
 const TF_SECONDS: Record<string, number> = {
@@ -383,7 +382,7 @@ export function LiveChart({
       }
     };
 
-    // ===== VOLUME PROFILE (ALWAYS ON) =====
+    // ===== VOLUME PROFILE =====
     if (ov?.volumeProfile) {
       const vp: any = ov.volumeProfile;
       const bins: any[] = Array.isArray(vp.bins) ? vp.bins : [];
@@ -424,7 +423,7 @@ export function LiveChart({
       }
     }
 
-    // ===== SESSIONS (ALWAYS ON) =====
+    // ===== SESSIONS =====
     if (ov?.sessions && (ov as any).sessions.length) {
       for (const s of (ov as any).sessions) {
         drawBox(
@@ -443,7 +442,7 @@ export function LiveChart({
       }
     }
 
-    // ===== S&D / ORDER BLOCK ZONES (ALWAYS ON) =====
+    // ===== S&D / ORDER BLOCK ZONES =====
     if (ov?.sdZones?.length) {
       for (const z of ov.sdZones) {
         drawBox(
@@ -460,7 +459,7 @@ export function LiveChart({
       }
     }
 
-    // ===== SIGNAL OB + ENTRY / SL / TP1 / TP2 / TP3 (per active signal) =====
+    // ===== SIGNAL: OB + ENTRY / SL / TP1 / TP2 / TP3 =====
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
@@ -511,14 +510,20 @@ export function LiveChart({
           "#f43f5e",
           {},
         );
-        // reward zone (entry -> TP1)
-        if (Number.isFinite(tp1)) {
+
+        // reward zone — extends entry -> TP3 (full target), with TP1/TP2 as interior lines
+        const finalTp = Number.isFinite(tp3)
+          ? tp3
+          : Number.isFinite(tp2)
+            ? tp2
+            : tp1;
+        if (Number.isFinite(finalTp)) {
           drawBox(
-            Math.max(entryP, tp1),
-            Math.min(entryP, tp1),
+            Math.max(entryP, finalTp),
+            Math.min(entryP, finalTp),
             boxLeft,
             boxWidth,
-            "rgba(56,189,248,0.14)",
+            "rgba(56,189,248,0.10)",
             "#0ea5e9",
             {},
           );
