@@ -1,10 +1,11 @@
 // src/lib/signal.ts
 // SIMPLIFIED OB ENGINE — always returns BUY LIMIT + SELL LIMIT when candles exist
-// - SL lookback: anchored at the ENTRY candle, 15 candles back
-// - TP: ONE target — TP1 = entry + 1 × risk. TP2=TP3=TP4=TP1.
-// - Equalization: if BOTH orders exist, the SL/TP distance of both is equalized
-//   to the LONGER one (larger stop stays at its structural level; shorter stop
-//   is widened to match).
+// - Zone pick: MOST RECENT UNMITIGATED zone (formedAt desc), not "closest to price".
+// - Mitigation: candle CLOSE beyond the zone's protective edge invalidates the zone.
+// - Lookback window: last 50 candles for mitigation check; whole-array fallback.
+// - SL: anchored at the ENTRY candle, 15 candles back (unchanged).
+// - TP: ONE target — TP1 = entry + 1 × risk. TP2=TP3=TP4=TP1 (unchanged).
+// - Equalization: shorter SL/TP widened to match the longer one (unchanged).
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -290,6 +291,29 @@ function collectTimeframeZones(input: InstitutionalSignalInput): OBZoneCandidate
   });
 }
 
+// ===== MITIGATION CHECK ====================================================
+
+/**
+ * A zone is MITIGATED if any candle AFTER the zone formed closed past the
+ * zone's protective edge:
+ *   demand → any candle close < zone.bottom
+ *   supply → any candle close > zone.top
+ *
+ * Mitigation is CLOSE-based (conservative SMC convention).
+ */
+function isZoneMitigated(
+  zone: OBZoneCandidate,
+  candles: Candle[],
+): boolean {
+  if (!candles.length) return false;
+  const after = candles.filter((c) => c.time > zone.formedAt);
+  if (after.length === 0) return false;
+  if (zone.type === "demand") {
+    return after.some((c) => c.close < zone.bottom);
+  }
+  return after.some((c) => c.close > zone.top);
+}
+
 // ===== 1× RISK TP ==========================================================
 
 function buildOneToRiskFib(direction: SignalDirection, entry: number, stopLoss: number): FibonacciData {
@@ -490,6 +514,7 @@ function buildOrderFromZone(args: {
     score: 90,
     notes: [
       `${input.timeframe} ${signalLabel} from ${zone.type.toUpperCase()} zone`,
+      `Zone picked: MOST RECENT UNMITIGATED ${zone.type.toUpperCase()} (formedAt=${new Date(zone.formedAt * 1000).toISOString()})`,
       `1× risk TP: TP1 = entry + 1× risk (${tp1})`,
       `Asset: ${spec.cls.toUpperCase()} · pip=${spec.pipSize} · decimals=${spec.decimals} · minStop=${spec.minStopDistance}`,
       `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
@@ -504,12 +529,13 @@ function buildOrderFromZone(args: {
     fibonacci: fibData,
     setupStatus: "ready",
     institutional: {
-      engine: "ob-simple-1tp-15lookback-anchored-v2",
+      engine: "ob-simple-1tp-15lookback-unmitigated",
       timeframe: input.timeframe,
       side,
       zoneSource: zone.tag,
       zoneLabel: zone.rawLabel,
       originalZoneType: zone.type,
+      zoneFormedAt: zone.formedAt,
       assetClass: spec.cls,
       pipSize: spec.pipSize,
       decimals: spec.decimals,
@@ -570,13 +596,32 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   const demandZones = zones.filter((z) => z.type === "demand");
   const supplyZones = zones.filter((z) => z.type === "supply");
 
-  const buyZone = demandZones
-    .filter((z) => z.top < currentPrice || z.bottom < currentPrice)
-    .sort((a, b) => Math.abs(currentPrice - b.top) - Math.abs(currentPrice - a.top))[0];
+  // ---- Most recent UNMITIGATED zones below/above price ----
+  // Use the last 50 candles for the mitigation check (4h on M5).
+  // If none unmitigated in that window → retry with the whole candle array.
+  const MITIGATION_WINDOW = 50;
+  const windowCandles = candles.slice(-MITIGATION_WINDOW);
 
-  const sellZone = supplyZones
-    .filter((z) => z.bottom > currentPrice || z.top > currentPrice)
-    .sort((a, b) => Math.abs(a.bottom - currentPrice) - Math.abs(b.bottom - currentPrice))[0];
+  const pickZone = (
+    list: OBZoneCandidate[],
+    side: "buy" | "sell",
+    window: Candle[],
+  ): OBZoneCandidate | undefined => {
+    const priceFilter =
+      side === "buy"
+        ? (z: OBZoneCandidate) => z.top < currentPrice || z.bottom < currentPrice
+        : (z: OBZoneCandidate) => z.bottom > currentPrice || z.top > currentPrice;
+    return list
+      .filter(priceFilter)
+      .filter((z) => !isZoneMitigated(z, window))
+      .sort((a, b) => b.formedAt - a.formedAt)[0];
+  };
+
+  let buyZone = pickZone(demandZones, "buy", windowCandles);
+  let sellZone = pickZone(supplyZones, "sell", windowCandles);
+
+  if (!buyZone) buyZone = pickZone(demandZones, "buy", candles);
+  if (!sellZone) sellZone = pickZone(supplyZones, "sell", candles);
 
   const buyLimit = buyZone
     ? buildOrderFromZone({ zone: buyZone, side: "buy", input, spec, atrTf, tfCandles: candles, mode, h1Trend })
@@ -591,6 +636,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   if (sellLimit) setups.push(sellLimit);
 
   if (!setups.length) {
+    // Fallback: try any demand/supply regardless of unmitigated status
     const highest = zones.slice().sort((a, b) => b.top - a.top)[0];
     const lowest = zones.slice().sort((a, b) => a.bottom - b.bottom)[0];
     const fallbackBuy = lowest && lowest.type === "demand"
@@ -618,8 +664,6 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   const sell = setups.find((s) => s.direction === "short") ?? null;
 
   // ---- EQUALIZE SL/TP DISTANCES ----
-  // If both orders exist, the larger SL (bigger risk) is the reference.
-  // The smaller SL is widened to match; its TP becomes entry ± maxRisk.
   if (buy && sell) {
     const riskBuy = Math.abs(buy.entry - buy.stopLoss);
     const riskSell = Math.abs(sell.entry - sell.stopLoss);
