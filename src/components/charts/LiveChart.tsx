@@ -13,6 +13,8 @@ import {
 } from "lightweight-charts";
 import {
   Activity,
+  ChevronDown,
+  ChevronRight,
   Loader2,
   Maximize2,
   Minimize2,
@@ -54,6 +56,7 @@ interface AnalysisResult {
   mtf?: any;
   pair: string;
   timeframe: string;
+  marketState?: "open" | "closed";
 }
 
 function isDark(): boolean {
@@ -72,6 +75,13 @@ function palette() {
     grid: dark ? "#143028" : "#eef2f1",
     border: dark ? "#143028" : "#e5e7eb",
   };
+}
+
+function trendColor(t: string | undefined | null): string {
+  const v = String(t ?? "neutral").toLowerCase();
+  if (v === "bullish") return "#10b981";
+  if (v === "bearish") return "#f43f5e";
+  return "#64748b";
 }
 
 export function LiveChart({
@@ -135,7 +145,7 @@ export function LiveChart({
 
   const [tickSource, setTickSource] = useState("connecting");
   const [tickStatus, setTickStatus] = useState<
-    "connecting" | "live" | "stale" | "offline"
+    "connecting" | "live" | "stale" | "offline" | "closed"
   >("connecting");
 
   const [lastTickAt, setLastTickAt] = useState<Date | null>(null);
@@ -144,11 +154,11 @@ export function LiveChart({
 
   const [analyzing, setAnalyzing] = useState(false);
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
-
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
+  const [showChecks, setShowChecks] = useState(false);
 
   const layers = {
     zones: true,
@@ -256,7 +266,6 @@ export function LiveChart({
     const series = candleSeriesRef.current;
     const candles = candlesRef.current;
     const ov = overlaysRef.current;
-    const L = layersRef.current;
 
     if (!host) return;
     host.innerHTML = "";
@@ -270,17 +279,18 @@ export function LiveChart({
     const theme = palette();
     const pairForLabels = activeSetupRef.current[0]?.pair || selectedPair;
 
+    // Better tag collision avoidance — wider gap, more attempts
     const placedTags: number[] = [];
-    const pickTagY = (yCenter: number, minGap = 14): number => {
+    const pickTagY = (yCenter: number, minGap = 16): number => {
       let y = yCenter - 9;
       let tries = 0;
-      while (tries < 12) {
+      while (tries < 30) {
         const conflict = placedTags.some((py) => Math.abs(py - y) < minGap);
         if (!conflict) break;
         y += minGap;
         tries++;
       }
-      y = Math.max(2, Math.min(chartHeight - 16, y));
+      y = Math.max(2, Math.min(chartHeight - 18, y));
       placedTags.push(y);
       return y;
     };
@@ -295,6 +305,7 @@ export function LiveChart({
       widthPx = right,
       textAlign: "right" | "left" = "right",
       forceTag = true,
+      marker?: string,
     ) => {
       if (price == null || !Number.isFinite(price)) return;
       const yRaw = series.priceToCoordinate(price);
@@ -313,6 +324,19 @@ export function LiveChart({
       line.style.pointerEvents = "none";
       line.style.opacity = "0.95";
       host.appendChild(line);
+
+      if (marker) {
+        const mk = document.createElement("span");
+        mk.textContent = marker;
+        mk.style.position = "absolute";
+        mk.style.left = `${leftPx}px`;
+        mk.style.top = `${y - 6}px`;
+        mk.style.fontSize = "10px";
+        mk.style.color = color;
+        mk.style.pointerEvents = "none";
+        mk.style.zIndex = "2";
+        host.appendChild(mk);
+      }
 
       if (!label || !forceTag) return;
       const tag = document.createElement("span");
@@ -442,7 +466,7 @@ export function LiveChart({
       }
     }
 
-    // ===== S&D / ORDER BLOCK ZONES =====
+    // ===== S&D ZONES =====
     if (ov?.sdZones?.length) {
       for (const z of ov.sdZones) {
         drawBox(
@@ -463,6 +487,7 @@ export function LiveChart({
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
+      const isStop = setup.orderType === "stop";
 
       if (
         setup.zone &&
@@ -470,8 +495,7 @@ export function LiveChart({
         Number.isFinite(setup.zone.bottom)
       ) {
         const zoneType = (setup.zone as any).type as string | undefined;
-        const isDemand =
-          zoneType === "demand" || (zoneType == null && isLong);
+        const isDemand = zoneType === "demand" || (zoneType == null && isLong);
         const obFill = isDemand
           ? "rgba(16,185,129,0.18)"
           : "rgba(244,63,94,0.18)";
@@ -500,7 +524,6 @@ export function LiveChart({
         const boxLeft = Math.max(0, right * 0.55);
         const boxWidth = Math.max(90, right * 0.42);
 
-        // risk zone (entry -> SL)
         drawBox(
           Math.max(entryP, slP),
           Math.min(entryP, slP),
@@ -511,7 +534,6 @@ export function LiveChart({
           {},
         );
 
-        // reward zone — extends entry -> TP3 (full target), with TP1/TP2 as interior lines
         const finalTp = Number.isFinite(tp3)
           ? tp3
           : Number.isFinite(tp2)
@@ -531,16 +553,18 @@ export function LiveChart({
 
         const entryLabel =
           setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT");
+        // limit → dashed line; stop → solid line + ▶ marker
         drawHorizontalLine(
           entryP,
-          entryLabel,
+          `${entryLabel}${isStop ? " ▶" : ""}`,
           isLong ? "#0ea5e9" : "#f43f5e",
-          false,
+          !isStop,
           2.5,
           boxLeft,
           boxWidth,
           "left",
           true,
+          isStop ? "▶" : undefined,
         );
         if (Number.isFinite(tp1)) {
           drawHorizontalLine(tp1, "TP1 (1.5R)", "#10b981", true, 1.5, boxLeft, boxWidth, "left", true);
@@ -903,6 +927,12 @@ export function LiveChart({
         const json = await res.json();
         if (stopped || json?.pair !== selectedPair) return;
 
+        // marketState passthrough — if the feed says closed, show Closed
+        if (json?.marketState === "closed") {
+          setTickStatus("closed");
+          return;
+        }
+
         const price = Number(json.price);
         const fetchedAge = Date.now() - Number(json.fetchedAt);
         const sourceAge =
@@ -979,6 +1009,7 @@ export function LiveChart({
           .map((sig) => ({
             pair,
             direction: sig.direction,
+            orderType: sig.orderType,
             entryPrice: sig.entryPrice,
             stopLossPrice: sig.stopLossPrice,
             takeProfit1Price: sig.takeProfit1Price,
@@ -1037,11 +1068,13 @@ export function LiveChart({
   const feedLabel =
     !online || !networkOnline
       ? "Offline"
-      : feedFresh
-        ? "Live"
-        : tickStatus === "connecting"
-          ? "Connecting"
-          : "Stale";
+      : tickStatus === "closed"
+        ? "Closed"
+        : feedFresh
+          ? "Live"
+          : tickStatus === "connecting"
+            ? "Connecting"
+            : "Stale";
 
   const signals: any[] =
     Array.isArray(analysis?.signals) && analysis!.signals!.length > 0
@@ -1053,6 +1086,14 @@ export function LiveChart({
   const wrapperClass = isFullscreen
     ? "fixed inset-0 z-[100] flex flex-col overflow-hidden bg-card rounded-none border-0"
     : "overflow-hidden bg-card shadow-card rounded-2xl border border-border";
+
+  const feedDotClass = error
+    ? "bg-destructive"
+    : tickStatus === "closed"
+      ? "bg-slate-500"
+      : feedFresh
+        ? "bg-emerald-500"
+        : "bg-warning";
 
   return (
     <div className={wrapperClass}>
@@ -1136,11 +1177,7 @@ export function LiveChart({
 
         <div className="ml-auto flex items-center gap-3">
           <div className="flex items-center gap-1.5">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                error ? "bg-destructive" : feedFresh ? "bg-emerald-500" : "bg-warning"
-              }`}
-            />
+            <span className={`h-2 w-2 rounded-full ${feedDotClass}`} />
             <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
               {error ? "Offline" : feedLabel}
             </span>
@@ -1194,7 +1231,7 @@ export function LiveChart({
         </button>
 
         <span className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2 py-1.5 text-[11px] font-semibold text-muted-foreground">
-          Entry: M5 · Trend: H1
+          Entry: M5 · Trend: MTF (H4/H1/M15/M5)
         </span>
 
         {lastUpdate && (
@@ -1212,16 +1249,14 @@ export function LiveChart({
       )}
 
       {analysis && signals.length > 0 && !isFullscreen && (
-        <div className="max-h-[500px] overflow-y-auto border-t border-border bg-background px-4 py-4">
+        <div className="max-h-[600px] overflow-y-auto border-t border-border bg-background px-4 py-4">
           <div className="mb-3 flex items-start justify-between gap-2">
             <div>
               <h3 className="text-sm font-bold text-foreground">
-                {analysis.pair} · {analysis.timeframe} · Institutional OB
+                {analysis.pair} · {analysis.timeframe} · MTF VP SNIPER
               </h3>
               <p className="text-xs text-muted-foreground">
-                {signals.length > 1
-                  ? `${signals.length} orders · BUY LIMIT + SELL LIMIT`
-                  : analysis.message || "Signal"}
+                {analysis.message || "Signal"}
               </p>
             </div>
             <button
@@ -1246,10 +1281,28 @@ export function LiveChart({
                   : conf === "WEAK"
                     ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
                     : "border-border bg-muted text-muted-foreground";
-              const htfAligned = sig.institutional?.htfAligned;
-              const htfCounter = sig.institutional?.htfCounterTrend;
-              const h1Trend = String(sig.institutional?.h1Trend || "neutral").toUpperCase();
-              const mtfAlign = sig.institutional?.mtfAlignment as string | undefined;
+              const inst = sig.institutional || {};
+              const mtfAlign = inst.mtfAlignment as string | undefined;
+              const mtfDetail = inst.mtfDetail as
+                | { h4?: string; h1?: string; m15?: string; m5?: string }
+                | undefined;
+              const htfAligned = inst.htfAligned;
+              const htfCounter = inst.htfCounterTrend;
+              const h1Trend = String(inst.h1Trend || "neutral").toUpperCase();
+              const h4Trend = String(inst.h4Trend || "neutral").toUpperCase();
+              const m15Trend = String((analysis as any)?.mtf?.m15Trend || mtfDetail?.m15 || "neutral").toUpperCase();
+              const m5Trend = String(mtfDetail?.m5 || sig.direction || "neutral").toUpperCase();
+              const isStop = sig.orderType === "stop";
+              const directionLock = inst.directionLock as string | undefined;
+              const orderTypeRule = inst.orderTypeRule as string | undefined;
+              const slBasis = inst.slBasis as string | undefined;
+              const slCapped = inst.slCapped as string | undefined;
+              const tp1Source = inst.tp1Source as string | undefined;
+              const tp2Source = inst.tp2Source as string | undefined;
+              const tp3Source = inst.tp3Source as string | undefined;
+              const checks = inst.professionalChecks;
+              const cb = inst.confidenceBreakdown;
+              const slLevelsUsed: any[] = Array.isArray(inst.slLevelsUsed) ? inst.slLevelsUsed : [];
 
               return (
                 <div
@@ -1269,6 +1322,15 @@ export function LiveChart({
                       }`}
                     >
                       {isLong ? "▲" : "▼"} {sig.signalLabel}
+                    </span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${
+                        isStop
+                          ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                          : "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                      }`}
+                    >
+                      {isStop ? "STOP" : "LIMIT"}
                     </span>
                     <span
                       className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${confClass}`}
@@ -1292,6 +1354,33 @@ export function LiveChart({
                       </span>
                     )}
                   </div>
+
+                  {/* ===== MTF STRIP — all timeframes shown ===== */}
+                  <div className="mb-2 grid grid-cols-4 gap-1.5 rounded-lg border border-border bg-background/60 px-2 py-1.5">
+                    {[
+                      { tf: "H4", trend: h4Trend },
+                      { tf: "H1", trend: h1Trend },
+                      { tf: "M15", trend: m15Trend },
+                      { tf: "M5", trend: m5Trend },
+                    ].map((row) => (
+                      <div key={row.tf} className="flex flex-col items-center">
+                        <span className="text-[9px] font-semibold uppercase text-muted-foreground">{row.tf}</span>
+                        <span
+                          className="text-[11px] font-bold uppercase"
+                          style={{ color: trendColor(row.trend) }}
+                        >
+                          {row.trend}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  {directionLock && (
+                    <div className="mb-2 text-[10px] font-semibold text-muted-foreground">
+                      {directionLock}
+                      {orderTypeRule ? ` · ${orderTypeRule}` : ""}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-3 gap-2">
                     <div className="rounded-lg border border-border bg-background px-3 py-2">
@@ -1337,6 +1426,75 @@ export function LiveChart({
                       </div>
                     </div>
                   </div>
+
+                  {/* ===== SL BASIS / CAP / TP SOURCES ===== */}
+                  <div className="mt-2 grid grid-cols-1 gap-1 text-[10px] text-muted-foreground">
+                    {slBasis && (
+                      <div>
+                        <span className="font-semibold">SL basis:</span> {slBasis}
+                        {slCapped && slCapped !== "exact" ? ` · ${slCapped}` : ""}
+                      </div>
+                    )}
+                    {tp1Source && (
+                      <div>
+                        <span className="font-semibold">TP1:</span> {tp1Source}
+                      </div>
+                    )}
+                    {tp2Source && (
+                      <div>
+                        <span className="font-semibold">TP2:</span> {tp2Source}
+                      </div>
+                    )}
+                    {tp3Source && (
+                      <div>
+                        <span className="font-semibold">TP3:</span> {tp3Source}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* ===== CONFIDENCE BREAKDOWN (collapsible) ===== */}
+                  {cb && Array.isArray(cb.adjustments) && cb.adjustments.length > 0 && (
+                    <div className="mt-2">
+                      <button
+                        onClick={() => setShowChecks((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[10px] font-bold uppercase text-muted-foreground hover:text-foreground"
+                      >
+                        {showChecks ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                        Confidence breakdown ({cb.start} → {cb.final})
+                      </button>
+                      {showChecks && (
+                        <ul className="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
+                          {cb.adjustments.map((a: any, i: number) => (
+                            <li key={i} className="truncate" title={a.reason}>
+                              · {a.label} {a.delta > 0 ? "+" : ""}{a.delta} — {a.reason}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
+                  {/* ===== SL LEVELS USED (collapsible) ===== */}
+                  {slLevelsUsed.length > 0 && (
+                    <div className="mt-2">
+                      <button
+                        onClick={() => setShowChecks((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[10px] font-bold uppercase text-muted-foreground hover:text-foreground"
+                      >
+                        {showChecks ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                        SL invalidation levels ({slLevelsUsed.filter((l: any) => l.used).length} chosen)
+                      </button>
+                      {showChecks && (
+                        <ul className="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
+                          {slLevelsUsed.map((l: any, i: number) => (
+                            <li key={i} className={l.used ? "font-semibold text-foreground" : ""}>
+                              · {l.label} @ {formatPrice(analysis.pair, l.price)}{l.used ? " ← used" : ""} — {l.reason}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
 
                   {sig.notes && sig.notes.length > 0 && (
                     <ul className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
