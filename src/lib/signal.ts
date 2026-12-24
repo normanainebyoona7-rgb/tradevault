@@ -18,16 +18,14 @@
 // Bias (never neutral): H4 → H1 → M15 → M5 weighted vote; falls through to
 // price-vs-VAH/VAL then last candle direction.
 //
-// SL is unchanged: 15-candle lookback low/high ± slExtraBuffer, capped by
-// maxStopDist, level-edge fallback, minStopDistance floor.
+// SL — exactly 5 candles back from the entry anchor + slExtraBuffer:
+//   - buy:  lowest low of the 5 candles before the anchor − slExtraBuffer
+//   - sell: highest high of the 5 candles before the anchor + slExtraBuffer
+//   - capped by maxStopDist; level-edge fallback; minStopDistance floor
 //
 // TP LADDER — unmitigated areas with ratio gates:
-//   Collect TP targets in trade direction from:
-//     - unswept liquidity pools (already filtered by detectLiquidity)
-//     - unmitigated S&D zones (sdZones + smcSupplyDemand, via isZoneMitigated)
-//     - unfilled FVGs (price hasn't re-entered the gap since formation)
-//     - VP levels VAH / POC / VAL
-//   Sort targets by distance from entry ascending.
+//   Collect TP targets in trade direction from unswept liquidity, unmitigated
+//   S&D zones, unfilled FVGs, VP levels. Sort by distance ascending.
 //   TP1 = nearest target ≥ 1.5× risk (else fallback to entry ± 1.5× risk)
 //   TP2 = nearest target > TP1 and ≥ 3× risk (else entry ± 3× risk)
 //   TP3 = nearest target > TP2 and ≥ 6× risk (else entry ± 6× risk)
@@ -529,16 +527,6 @@ function resolveBiasFallback(args: {
 
 // ===== MITIGATION HELPERS =================================================
 
-/**
- * A zone is MITIGATED if any candle AFTER `formedAt` closed past the zone's
- * protective edge:
- *   demand → any close < zone.bottom
- *   supply → any close > zone.top
- *
- * Requires `formedAt` in UNIX seconds (same units as Candle.time). If
- * `formedAt` is missing / 0 / small-integer index, treat as "no timestamp"
- * and conservatively check the whole candle array.
- */
 function isZoneMitigated(
   zone: { type: "demand" | "supply"; top: number; bottom: number; formedAt: number },
   candles: Candle[],
@@ -552,11 +540,6 @@ function isZoneMitigated(
   return after.some((c) => c.close > zone.top);
 }
 
-/**
- * An FVG is "filled" (i.e. no longer unmitigated) if any candle after its
- * formation index has traded inside the gap:
- *   low <= fvg.top && high >= fvg.bottom
- */
 function isFvgFilled(fvg: { top: number; bottom: number; index: number }, candles: Candle[]): boolean {
   if (!candles.length) return false;
   const from = Math.max(0, Number(fvg.index) + 1);
@@ -629,15 +612,6 @@ interface TpTarget {
   source: string;
 }
 
-/**
- * Collect TP target prices in the trade direction from unmitigated areas:
- *   - unswept liquidity pools (already filtered by detectLiquidity)
- *   - unmitigated S&D zones (sdZones + smcSupplyDemand, via isZoneMitigated)
- *   - unfilled FVGs (price hasn't re-entered the gap since formation)
- *   - VP levels VAH / POC / VAL (always valid)
- *
- * Returns targets sorted by distance from entry ascending (nearest first).
- */
 function collectUnmitigatedTargets(args: {
   input: InstitutionalSignalInput;
   candles: Candle[];
@@ -657,7 +631,6 @@ function collectUnmitigatedTargets(args: {
     out.push({ price, label, source });
   };
 
-  // ---- 1. Unswept liquidity pools (already unmitigated by detectLiquidity) ----
   const liq: any[] = [
     ...(Array.isArray(ov.liquidityZones) ? ov.liquidityZones : []),
     ...(Array.isArray(m15.liquidityZones) ? m15.liquidityZones : []),
@@ -669,7 +642,6 @@ function collectUnmitigatedTargets(args: {
     push(p, `Liquidity ${t}`, "liquidityZones");
   }
 
-  // ---- 2. Unmitigated S&D zones (sdZones + smcSupplyDemand) ----
   const sdZones: any[] = [
     ...(Array.isArray(ov.sdZones) ? ov.sdZones : []),
     ...(Array.isArray(m15.sdZones) ? m15.sdZones : []),
@@ -680,8 +652,6 @@ function collectUnmitigatedTargets(args: {
     const type = z?.type === "supply" ? "supply" : "demand";
     if (!Number.isFinite(top) || !Number.isFinite(bot) || top <= bot) continue;
     if (isZoneMitigated({ type, top, bottom: bot, formedAt }, candles)) continue;
-    // target the protective edge (top for supply above, bottom for demand below)
-    // but also add the near edge — whichever lands in the trade direction
     push(top, `S&D ${type} top`, "sdZones");
     push(bot, `S&D ${type} bottom`, "sdZones");
   }
@@ -700,7 +670,6 @@ function collectUnmitigatedTargets(args: {
     push(bot, `SMC-SD ${type} bottom`, "smcSupplyDemand");
   }
 
-  // ---- 3. Unfilled FVGs ----
   const fvgs: any[] = [
     ...(Array.isArray(ov.fvgs) ? ov.fvgs : []),
     ...(Array.isArray(m15.fvgs) ? m15.fvgs : []),
@@ -714,7 +683,6 @@ function collectUnmitigatedTargets(args: {
     push(bot, `FVG ${f?.type ?? "?"} bottom`, "fvgs");
   }
 
-  // ---- 4. VP levels (always valid) ----
   const vps: any[] = [ov.volumeProfile, m15.volumeProfile].filter(Boolean);
   for (const vp of vps) {
     if (Number.isFinite(Number(vp?.vah))) push(Number(vp.vah), "VP VAH", "volumeProfile");
@@ -722,7 +690,6 @@ function collectUnmitigatedTargets(args: {
     if (Number.isFinite(Number(vp?.val))) push(Number(vp.val), "VP VAL", "volumeProfile");
   }
 
-  // Dedupe by price (within tolerance) keeping the highest-priority label
   const tolerance = Math.max((entry || 1) * 0.00005, spec.minStopDistance);
   const sorted = out.slice().sort((a, b) => Math.abs(a.price - entry) - Math.abs(b.price - entry));
   const deduped: TpTarget[] = [];
@@ -743,14 +710,6 @@ interface TpLadder {
   tp3Source: string;
 }
 
-/**
- * Build the TP ladder from unmitigated targets with ratio minimum gates.
- *
- *   TP1 = nearest target ≥ 1.5× risk (else fallback to entry ± 1.5× risk)
- *   TP2 = nearest target > TP1 and ≥ 3× risk (else entry ± 3× risk)
- *   TP3 = nearest target > TP2 and ≥ 6× risk (else entry ± 6× risk)
- *   TP4 = TP3
- */
 function buildTpLadder(args: {
   input: InstitutionalSignalInput;
   candles: Candle[];
@@ -771,8 +730,8 @@ function buildTpLadder(args: {
     for (const t of targets) {
       const d = distOf(t.price);
       const r = ratioOf(t.price);
-      if (r < minRatio - 1e-9) continue;             // too close — skip
-      if (r > maxRatio + 1e-9) break;                // beyond cap — sorted, stop
+      if (r < minRatio - 1e-9) continue;
+      if (r > maxRatio + 1e-9) break;
       if (minPrice != null) {
         const beyond = side === "buy" ? t.price > minPrice + 1e-9 : t.price < minPrice - 1e-9;
         if (!beyond) continue;
@@ -782,7 +741,6 @@ function buildTpLadder(args: {
     return null;
   };
 
-  // TP1: nearest unmitigated target ≥ 1.5× risk, but no upper cap (first valid target)
   let tp1Target: TpTarget | null = pickFrom(null, TP1_RISK_MULTIPLIER, Number.POSITIVE_INFINITY);
   let tp1: number;
   let tp1Source: string;
@@ -794,7 +752,6 @@ function buildTpLadder(args: {
     tp1Source = "fallback:1.5x-risk";
   }
 
-  // TP2: nearest unmitigated target > TP1 and ≥ 3× risk
   let tp2Target: TpTarget | null = pickFrom(tp1, TP2_RISK_MULTIPLIER, Number.POSITIVE_INFINITY);
   let tp2: number;
   let tp2Source: string;
@@ -806,7 +763,6 @@ function buildTpLadder(args: {
     tp2Source = "fallback:3x-risk";
   }
 
-  // TP3: nearest unmitigated target > TP2 and ≥ 6× risk
   let tp3Target: TpTarget | null = pickFrom(tp2, TP3_RISK_MULTIPLIER, Number.POSITIVE_INFINITY);
   let tp3: number;
   let tp3Source: string;
@@ -818,7 +774,6 @@ function buildTpLadder(args: {
     tp3Source = "fallback:6x-risk";
   }
 
-  // Ensure strict ordering in trade direction (if something went weird)
   const ordered = side === "buy"
     ? [tp1, tp2, tp3].every((v, i, a) => i === 0 || v > a[i - 1])
     : [tp1, tp2, tp3].every((v, i, a) => i === 0 || v < a[i - 1]);
@@ -877,7 +832,8 @@ function buildSignalFromCandidate(args: {
     }
   }
 
-  const LOOKBACK = 15;
+  // ---- SL: exactly 5 M5 candles back from the entry anchor + buffer ----
+  const LOOKBACK = 5;
   const anchorIdx = findEntryAnchorIndex(tfCandles, entryRaw, side);
   const anchor = anchorIdx >= 0 ? anchorIdx : tfCandles.length - 1;
   const startIdx = Math.max(0, anchor - LOOKBACK);
@@ -886,7 +842,7 @@ function buildSignalFromCandidate(args: {
   const maxStopDist = atrTf * spec.maxStopAtrMul;
 
   let stopLossRaw: number;
-  let slBasis: "lookback-low" | "lookback-high" | "level-edge";
+  let slBasis: "lookback-5-low" | "lookback-5-high" | "level-edge";
   let slSourceLevel: number | null = null;
 
   if (side === "buy") {
@@ -901,7 +857,7 @@ function buildSignalFromCandidate(args: {
       entryRaw - lookbackStop <= maxStopDist
     ) {
       stopLossRaw = lookbackStop;
-      slBasis = "lookback-low";
+      slBasis = "lookback-5-low";
       slSourceLevel = lowestLow;
     } else {
       stopLossRaw = levelStop;
@@ -919,7 +875,7 @@ function buildSignalFromCandidate(args: {
       lookbackStop - entryRaw <= maxStopDist
     ) {
       stopLossRaw = lookbackStop;
-      slBasis = "lookback-high";
+      slBasis = "lookback-5-high";
       slSourceLevel = highestHigh;
     } else {
       stopLossRaw = levelStop;
@@ -1011,10 +967,10 @@ function buildSignalFromCandidate(args: {
 
   const anchorNote = anchorIdx >= 0 ? `anchor candle #${anchorIdx}` : `anchor = chart end (entry not reached yet)`;
   const slNote =
-    slBasis === "lookback-low"
-      ? `SL = 15-candle low before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) − slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
-      : slBasis === "lookback-high"
-        ? `SL = 15-candle high before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) + slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
+    slBasis === "lookback-5-low"
+      ? `SL = 5-candle low before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) − slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
+      : slBasis === "lookback-5-high"
+        ? `SL = 5-candle high before anchor (${slSourceLevel != null ? roundToPair(spec, slSourceLevel) : "—"}) + slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`
         : `SL = level edge ± slExtra (${roundToPair(spec, slExtraBuffer)}) · ${anchorNote}`;
 
   const conceptList = Array.from(candidate.concepts).join(", ") || "none";
@@ -1087,6 +1043,7 @@ function buildSignalFromCandidate(args: {
       slBasis,
       slSourceLevel: slSourceLevel != null ? roundToPair(spec, slSourceLevel) : null,
       slAnchorIdx: anchorIdx,
+      slLookbackCandles: LOOKBACK,
       slExact: stopLossE,
       tpMethod: "unmitigated-area-with-ratio-gates",
       tp1Source: ladder.tp1Source,
