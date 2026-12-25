@@ -28,6 +28,7 @@ import {
 import { PAIR_GROUPS, formatPrice } from "@/lib/pairs";
 import { computeOverlays, type Overlays } from "@/lib/overlays";
 import type { Candle } from "@/lib/data/candles";
+import type { SniperMode } from "@/lib/signal";
 import { useSpeechSynthesis } from "@/hooks/useSpeechSynthesis";
 
 // Widened — any of these can be chosen as the chart AND analysis timeframe
@@ -143,6 +144,9 @@ export function LiveChart({
 
   const [selectedPair, setSelectedPair] = useState(initialPair || "EUR/USD");
   const [timeframe, setTimeframe] = useState(initialTimeframe || "5m");
+
+  // ===== SNIPER MODE TOGGLE (scoring = always fire, strict = filtered) =====
+  const [sniperMode, setSniperMode] = useState<SniperMode>("scoring");
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -576,10 +580,10 @@ export function LiveChart({
           drawHorizontalLine(tp1, "TP1 (1.5R)", "#10b981", true, 1.5, boxLeft, boxWidth, "left", true);
         }
         if (Number.isFinite(tp2)) {
-          drawHorizontalLine(tp2, "TP2 (3R)", "#34d399", true, 1.2, boxLeft, boxWidth, "left", true);
+          drawHorizontalLine(tp2, "TP2 (2R)", "#34d399", true, 1.2, boxLeft, boxWidth, "left", true);
         }
         if (Number.isFinite(tp3)) {
-          drawHorizontalLine(tp3, "TP3 (6R)", "#6ee7b7", true, 1.0, boxLeft, boxWidth, "left", true);
+          drawHorizontalLine(tp3, "TP3 (3R)", "#6ee7b7", true, 1.0, boxLeft, boxWidth, "left", true);
         }
         drawHorizontalLine(slP, "SL", "#dc2626", true, 1.5, boxLeft, boxWidth, "left", true);
       }
@@ -990,7 +994,7 @@ export function LiveChart({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
-        body: JSON.stringify({ pair, timeframe: tf }),
+        body: JSON.stringify({ pair, timeframe: tf, sniperMode }),
       });
 
       if (sequence !== analysisSequenceRef.current) return;
@@ -1060,6 +1064,7 @@ export function LiveChart({
     candleCount,
     selectedPair,
     timeframe,
+    sniperMode,
     voiceEnabled,
     voiceSupported,
     speakVoice,
@@ -1150,6 +1155,28 @@ export function LiveChart({
             </button>
           ))}
         </div>
+
+        {/* ===== SNIPER MODE TOGGLE ===== */}
+        <button
+          onClick={() => setSniperMode((m) => (m === "scoring" ? "strict" : "scoring"))}
+          title={
+            sniperMode === "strict"
+              ? "STRICT mode — skips conflict/single-tf alignment, non-exact SL, fallback picks, WEAK confidence. Click for SCORING."
+              : "SCORING mode — always fires one signal. Click for STRICT filtering."
+          }
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-bold uppercase transition ${
+            sniperMode === "strict"
+              ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+              : "border-border bg-muted text-muted-foreground hover:text-foreground"
+          }`}
+        >
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              sniperMode === "strict" ? "bg-emerald-500" : "bg-slate-500"
+            }`}
+          />
+          {sniperMode === "strict" ? "STRICT" : "SCORING"}
+        </button>
 
         <button
           onClick={() => setIsFullscreen((v) => !v)}
@@ -1282,7 +1309,7 @@ export function LiveChart({
         </button>
 
         <span className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2 py-1.5 text-[11px] font-semibold text-muted-foreground">
-          Entry: {timeframe.toUpperCase()} · Trend: MTF (H4/H1/M15/M5)
+          Entry: {timeframe.toUpperCase()} · Trend: MTF (H4/H1/M15/M5) · Mode: {sniperMode.toUpperCase()}
         </span>
 
         {lastUpdate && (
@@ -1452,7 +1479,7 @@ export function LiveChart({
                       </div>
                     </div>
                     <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP2 (3R)</div>
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP2 (2R)</div>
                       <div className="text-sm font-bold tabular-nums text-emerald-500">
                         {sig.takeProfit2Price != null
                           ? formatPrice(analysis.pair, sig.takeProfit2Price)
@@ -1460,7 +1487,7 @@ export function LiveChart({
                       </div>
                     </div>
                     <div className="rounded-lg border border-border bg-background px-3 py-2">
-                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP3 (6R)</div>
+                      <div className="text-[10px] font-semibold uppercase text-muted-foreground">TP3 (3R)</div>
                       <div className="text-sm font-bold tabular-nums text-emerald-400">
                         {sig.takeProfit3Price != null
                           ? formatPrice(analysis.pair, sig.takeProfit3Price)
