@@ -1,13 +1,8 @@
 // src/lib/signal.ts
 // VP + SMC + PRICE-ACTION + LIQUIDITY + ORDER-FLOW SNIPER ENGINE
 // v13 — ZONE-FIRST BUY/SELL WITH LIMIT/STOP BASED ON PRICE POSITION
-//
-// Zone-first behavior:
-//   - Demand zone → BUY side  (BUY LIMIT if price above zone, BUY STOP if price inside)
-//   - Supply zone → SELL side (SELL LIMIT if price below zone, SELL STOP if price inside)
-//   - If both zones valid → 2 signals returned
-//   - If price broke the zone → skip that side, try next-most-recent zone
-//   - If no valid zone signal → fall back to the v12.1 candidate engine
+// Level 3 SL buffers — zoneBufferAtr 0.75, slWickBufferAtr 1.0, mtfLiquidityBufferAtr 1.5,
+//                     minStopAtr 0.9, maxStopAtr 3.5, TP1_RISK_UPPER_BOUND 2.5
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -104,7 +99,7 @@ function getSession(): "london" | "ny" | "overlap" | "asian" | "other" {
   return "other";
 }
 
-// ===== PER-SYMBOL VOLATILITY PROFILE ======================================
+// ===== PER-SYMBOL VOLATILITY PROFILE — LEVEL 3 =============================
 
 interface SymbolVolProfile {
   atrMult: number;
@@ -116,15 +111,16 @@ interface SymbolVolProfile {
   mtfLiquidityBufferAtr: number;
 }
 
+// LEVEL 3 — wider SL buffers (3× the previous FX values)
 const DEFAULT_VOL_PROFILE: Record<AssetClass, SymbolVolProfile> = {
-  fx:      { atrMult: 1.0, minStopAtr: 0.3, maxStopAtr: 2.5, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.25, slWickBufferAtr: 0.5, mtfLiquidityBufferAtr: 1.0 },
-  jpy:     { atrMult: 1.0, minStopAtr: 0.3, maxStopAtr: 2.5, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.25, slWickBufferAtr: 0.5, mtfLiquidityBufferAtr: 1.0 },
-  gold:    { atrMult: 1.3, minStopAtr: 0.4, maxStopAtr: 3.5, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.30, slWickBufferAtr: 0.65, mtfLiquidityBufferAtr: 1.3 },
-  silver:  { atrMult: 1.3, minStopAtr: 0.4, maxStopAtr: 3.5, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.30, slWickBufferAtr: 0.65, mtfLiquidityBufferAtr: 1.3 },
-  oil:     { atrMult: 1.2, minStopAtr: 0.4, maxStopAtr: 3.0, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.30, slWickBufferAtr: 0.6, mtfLiquidityBufferAtr: 1.2 },
-  index:   { atrMult: 1.2, minStopAtr: 0.4, maxStopAtr: 3.0, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.25, slWickBufferAtr: 0.6, mtfLiquidityBufferAtr: 1.2 },
-  crypto:  { atrMult: 1.5, minStopAtr: 0.5, maxStopAtr: 4.0, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.35, slWickBufferAtr: 0.75, mtfLiquidityBufferAtr: 1.5 },
-  unknown: { atrMult: 1.0, minStopAtr: 0.3, maxStopAtr: 3.0, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.25, slWickBufferAtr: 0.5, mtfLiquidityBufferAtr: 1.0 },
+  fx:      { atrMult: 1.0, minStopAtr: 0.9, maxStopAtr: 3.5, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.75, slWickBufferAtr: 1.0, mtfLiquidityBufferAtr: 1.5 },
+  jpy:     { atrMult: 1.0, minStopAtr: 0.9, maxStopAtr: 3.5, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.75, slWickBufferAtr: 1.0, mtfLiquidityBufferAtr: 1.5 },
+  gold:    { atrMult: 1.3, minStopAtr: 1.0, maxStopAtr: 4.5, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.75, slWickBufferAtr: 1.0, mtfLiquidityBufferAtr: 1.75 },
+  silver:  { atrMult: 1.3, minStopAtr: 1.0, maxStopAtr: 4.5, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.75, slWickBufferAtr: 1.0, mtfLiquidityBufferAtr: 1.75 },
+  oil:     { atrMult: 1.2, minStopAtr: 1.0, maxStopAtr: 4.0, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.75, slWickBufferAtr: 1.0, mtfLiquidityBufferAtr: 1.75 },
+  index:   { atrMult: 1.2, minStopAtr: 1.0, maxStopAtr: 4.0, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.75, slWickBufferAtr: 1.0, mtfLiquidityBufferAtr: 1.75 },
+  crypto:  { atrMult: 1.5, minStopAtr: 1.2, maxStopAtr: 5.0, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 1.0, slWickBufferAtr: 1.25, mtfLiquidityBufferAtr: 2.0 },
+  unknown: { atrMult: 1.0, minStopAtr: 0.9, maxStopAtr: 3.5, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.75, slWickBufferAtr: 1.0, mtfLiquidityBufferAtr: 1.5 },
 };
 
 function getVolProfile(spec: PairSpec): SymbolVolProfile {
@@ -134,11 +130,11 @@ function getVolProfile(spec: PairSpec): SymbolVolProfile {
 // ===== ATR SIZING =========================================================
 
 const ENTRY_BUFFER_ATR = 3.0;
-const ZONE_ENTRY_BUFFER_ATR = 0.25;
+const ZONE_ENTRY_BUFFER_ATR = 0.75;
 const LIQUIDITY_ENTRY_BUFFER_ATR = 0.5;
 const SL_EXTRA_ATR = 1.0;
-const MIN_STOP_ATR = 0.3;
-const MAX_STOP_ATR = 3.0;
+const MIN_STOP_ATR = 0.9;
+const MAX_STOP_ATR = 3.5;
 const SL_LIQUIDITY_ATR_MULT = 1.0;
 const SL_OB_ATR_MULT = 1.0;
 const SL_FVG_ATR_MULT = 1.0;
@@ -147,10 +143,10 @@ const SL_SWING_ATR_MULT = 1.0;
 const LONG_SL_EXTRA_BUFFER_ATR = 0.0;
 
 const SWING_WICK_LOOKBACK = 20;
-const SL_WICK_BUFFER_ATR = 0.5;
+const SL_WICK_BUFFER_ATR = 1.0;
 
 const TP1_RISK_MULTIPLIER = 1.5;
-const TP1_RISK_UPPER_BOUND = 2.0;
+const TP1_RISK_UPPER_BOUND = 2.5;
 const TP2_RISK_MULTIPLIER = 2.0;
 const TP3_RISK_MULTIPLIER = 3.0;
 const WEDGE_LOOKBACK_MIN = 15;
@@ -1506,7 +1502,6 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   const m15Atr = input.m15Candles && input.m15Candles.length >= 15 ? calcATR(input.m15Candles, 14) : 0;
   const biasInfo = resolveMtfBias({ input, currentPrice, candles });
 
-  // ---- Locked signal bypass ----
   const lock = input.previousSignal ?? null;
   if (isLockStillValid(lock, biasInfo.bias, currentPrice)) {
     const lockedSig = buildLockedSignal({ lock: lock!, input, spec, atrTf, m15Atr, tfCandles: candles, biasInfo, profile });
@@ -1525,21 +1520,18 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   const demandZones = unmitigated.filter((z) => z.type === "demand");
   const supplyZones = unmitigated.filter((z) => z.type === "supply");
 
-  // BUY from best demand zone
   let buySig: TradingSignal | null = null;
   for (const z of demandZones) {
     const sig = buildZoneSignal({ zone: z, input, candles, spec, profile, atrTf, biasInfo });
     if (sig) { buySig = sig; break; }
   }
 
-  // SELL from best supply zone
   let sellSig: TradingSignal | null = null;
   for (const z of supplyZones) {
     const sig = buildZoneSignal({ zone: z, input, candles, spec, profile, atrTf, biasInfo });
     if (sig) { sellSig = sig; break; }
   }
 
-  // Strict-mode filter on zone signals
   if (mode === "strict") {
     const strictSkip = (sig: TradingSignal | null): boolean => {
       if (!sig) return false;
@@ -1569,7 +1561,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     };
   }
 
-  // ---- FALLBACK: no zone signal → use v12.1 candidate engine ----
+  // ---- FALLBACK: no zone signal → candidate engine ----
   const rawCandidates = buildCandidates({ input, currentPrice, candles, spec, bias: biasInfo.bias, atrTf, profile });
   const tolerance = Math.max(atrTf * 0.25, currentPrice * 0.0001);
   const merged = mergeCandidates(rawCandidates, tolerance);
