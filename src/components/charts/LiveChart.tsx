@@ -147,7 +147,6 @@ export function LiveChart({
   const [selectedPair, setSelectedPair] = useState(initialPair || "EUR/USD");
   const [timeframe, setTimeframe] = useState(initialTimeframe || "5m");
 
-  // SCORING = always fires one signal; STRICT = filters conflict/single-tf/non-exact SL/fallback/WEAK
   const [sniperMode, setSniperMode] = useState<SniperMode>("scoring");
 
   const [loading, setLoading] = useState(true);
@@ -236,14 +235,36 @@ export function LiveChart({
     const theme = palette();
     const pairForLabels = activeSetupRef.current[0]?.pair || selectedPair;
 
+    // v8 fix: tag stacking direction — away from entry, so TP tags never cross SL/entry tags
     const placedTags: number[] = [];
-    const pickTagY = (yCenter: number, minGap = 16): number => {
-      let y = yCenter - 9; let tries = 0;
-      while (tries < 30) { const conflict = placedTags.some((py) => Math.abs(py - y) < minGap); if (!conflict) break; y += minGap; tries++; }
-      y = Math.max(2, Math.min(chartHeight - 18, y)); placedTags.push(y); return y;
+    const pickTagY = (yCenter: number, stackDir: "up" | "down", minGap = 14): number => {
+      let y = yCenter - 9;
+      const step = stackDir === "down" ? minGap : -minGap;
+      let tries = 0;
+      while (tries < 30) {
+        const conflict = placedTags.some((py) => Math.abs(py - y) < minGap);
+        if (!conflict) break;
+        y += step;
+        tries++;
+      }
+      y = Math.max(2, Math.min(chartHeight - 18, y));
+      placedTags.push(y);
+      return y;
     };
 
-    const drawHorizontalLine = (price: number | null | undefined, label: string, color: string, dashed = true, width = 1, leftPx = 0, widthPx = right, textAlign: "right" | "left" = "right", forceTag = true, marker?: string) => {
+    const drawHorizontalLine = (
+      price: number | null | undefined,
+      label: string,
+      color: string,
+      dashed = true,
+      width = 1,
+      leftPx = 0,
+      widthPx = right,
+      textAlign: "right" | "left" = "right",
+      forceTag = true,
+      marker?: string,
+      stackDir: "up" | "down" = "down",
+    ) => {
       if (price == null || !Number.isFinite(price)) return;
       const yRaw = series.priceToCoordinate(price); if (yRaw == null) return;
       const y = yRaw as unknown as number;
@@ -261,7 +282,7 @@ export function LiveChart({
       tag.style.position = "absolute"; tag.style.padding = "1px 6px"; tag.style.borderRadius = "4px";
       tag.style.background = theme.dark ? "#0b1512f0" : "#fffffff0"; tag.style.border = `1px solid ${color}`;
       tag.style.color = color; tag.style.fontSize = "9px"; tag.style.fontWeight = "800"; tag.style.whiteSpace = "nowrap";
-      tag.style.pointerEvents = "none"; tag.style.zIndex = "3"; tag.style.top = `${pickTagY(y)}px`;
+      tag.style.pointerEvents = "none"; tag.style.zIndex = "3"; tag.style.top = `${pickTagY(y, stackDir)}px`;
       if (textAlign === "right") tag.style.right = "6px"; else tag.style.left = `${leftPx + 6}px`;
       host.appendChild(tag);
     };
@@ -343,12 +364,25 @@ export function LiveChart({
         drawBox(Math.max(entryP, slP), Math.min(entryP, slP), boxLeft, boxWidth, "rgba(244,63,94,0.18)", "#f43f5e", {});
         const finalTp = Number.isFinite(tp3) ? tp3 : Number.isFinite(tp2) ? tp2 : tp1;
         if (Number.isFinite(finalTp)) drawBox(Math.max(entryP, finalTp), Math.min(entryP, finalTp), boxLeft, boxWidth, "rgba(56,189,248,0.10)", "#0ea5e9", {});
+
+        // v8 fix: entry / SL / TP tags stack away from entry
         const entryLabel = setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT");
-        drawHorizontalLine(entryP, `${entryLabel}${isStop ? " ▶" : ""}`, isLong ? "#0ea5e9" : "#f43f5e", !isStop, 2.5, boxLeft, boxWidth, "left", true, isStop ? "▶" : undefined);
-        if (Number.isFinite(tp1)) drawHorizontalLine(tp1, "TP1", "#10b981", true, 1.5, boxLeft, boxWidth, "left", true);
-        if (Number.isFinite(tp2)) drawHorizontalLine(tp2, "TP2 (2R)", "#34d399", true, 1.2, boxLeft, boxWidth, "left", true);
-        if (Number.isFinite(tp3)) drawHorizontalLine(tp3, "TP3 (3R)", "#6ee7b7", true, 1.0, boxLeft, boxWidth, "left", true);
-        drawHorizontalLine(slP, "SL", "#dc2626", true, 1.5, boxLeft, boxWidth, "left", true);
+        drawHorizontalLine(entryP, `${entryLabel}${isStop ? " ▶" : ""}`, isLong ? "#0ea5e9" : "#f43f5e", !isStop, 2.5, boxLeft, boxWidth, "left", true, isStop ? "▶" : undefined, "down");
+        drawHorizontalLine(slP, "SL", "#dc2626", true, 1.5, boxLeft, boxWidth, "left", true, undefined, "down");
+
+        // v8 fix: TP targets sorted nearest-to-entry first so TP1 sits closest to entry
+        const tps = [
+          { price: tp1, label: "TP1", color: "#10b981", width: 1.5 },
+          { price: tp2, label: "TP2 (2R)", color: "#34d399", width: 1.2 },
+          { price: tp3, label: "TP3 (3R)", color: "#6ee7b7", width: 1.0 },
+        ]
+          .filter((t) => Number.isFinite(t.price))
+          .sort((a, b) => Math.abs(a.price - entryP) - Math.abs(b.price - entryP));
+
+        const tpStackDir: "up" | "down" = isLong ? "down" : "up";
+        for (const t of tps) {
+          drawHorizontalLine(t.price, t.label, t.color, true, t.width, boxLeft, boxWidth, "left", true, undefined, tpStackDir);
+        }
       }
     }
   }, [selectedPair, analysis]);
@@ -570,7 +604,6 @@ export function LiveChart({
 
   return (
     <div className={wrapperClass}>
-      {/* ===== TOP BAR ===== */}
       <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface/60 px-3 py-3 shrink-0">
         <select value={selectedPair} onChange={(e) => { setSelectedPair(e.target.value); onPairChangeRef.current?.(e.target.value); }} className="h-9 rounded-lg border border-border bg-background px-3 text-sm font-semibold text-foreground outline-none focus:ring-2 focus:ring-primary/40">
           {PAIR_GROUPS.map((group) => (
@@ -619,7 +652,6 @@ export function LiveChart({
         </div>
       </div>
 
-      {/* ===== PERSISTENT MTF HEADER STRIP ===== */}
       <div className="flex flex-wrap items-center gap-2 border-b border-border bg-background/40 px-3 py-2 shrink-0">
         <span className="text-[10px] font-bold uppercase tracking-wide text-muted-foreground">MTF Bias:</span>
         {[{ tf: "H4", trend: mtfH4 }, { tf: "H1", trend: mtfH1 }, { tf: "M15", trend: mtfM15 }, { tf: "M5", trend: mtfM5 }].map((row) => (
@@ -644,7 +676,6 @@ export function LiveChart({
         {error && (<div className="absolute inset-0 z-20 flex items-center justify-center bg-card/80 text-sm font-medium text-destructive">{error}</div>)}
       </div>
 
-      {/* ===== BOTTOM BAR ===== */}
       <div className="flex flex-wrap items-center gap-2 border-t border-border bg-surface/60 px-3 py-3 shrink-0">
         <button onClick={handleAnalyze} disabled={!feedFresh || analyzing || loading || !!error || candleCount === 0} className="inline-flex items-center gap-2 rounded-lg bg-brand-gradient px-4 py-2 text-sm font-semibold text-white shadow-glow transition hover:opacity-95 disabled:opacity-60">
           {analyzing ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />}
