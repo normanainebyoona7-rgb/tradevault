@@ -103,6 +103,23 @@ function tierClass(t: string | undefined | null): string {
   return "border-border bg-muted text-muted-foreground";
 }
 
+/**
+ * Normalise the institutional zone rectangle so `top` is always the higher
+ * price and `bottom` the lower. This mirrors what signal.ts writes into
+ * `signalZone` and guarantees LiveChart draws the exact same box that
+ * computeProfessionalSl anchors the stop loss to.
+ */
+function normaliseZone(zone: any): { top: number; bottom: number; type: "demand" | "supply" } | null {
+  if (!zone) return null;
+  const t = Number(zone.top);
+  const b = Number(zone.bottom);
+  if (!Number.isFinite(t) || !Number.isFinite(b)) return null;
+  const top = Math.max(t, b);
+  const bottom = Math.min(t, b);
+  const type: "demand" | "supply" = zone.type === "supply" ? "supply" : "demand";
+  return { top, bottom, type };
+}
+
 export function LiveChart({
   onPairChange,
   onTimeframeChange,
@@ -347,13 +364,29 @@ export function LiveChart({
       const isLong = setup.direction === "long";
       const isStop = setup.orderType === "stop";
 
-      if (setup.zone && Number.isFinite(setup.zone.top) && Number.isFinite(setup.zone.bottom)) {
-        const zoneType = (setup.zone as any).type as string | undefined;
-        const isDemand = zoneType === "demand" || (zoneType == null && isLong);
+      // ===== v12: institutional rectangle uses the SAME normalised zone that
+      // signal.ts anchors the stop loss to (top >= bottom, same type). =====
+      const nz = normaliseZone(setup.zone);
+      if (nz) {
+        const isDemand = nz.type === "demand";
         const obFill = isDemand ? "rgba(16,185,129,0.18)" : "rgba(244,63,94,0.18)";
         const obBorder = isDemand ? "#059669" : "#e11d48";
         const obLabel = isDemand ? "INSTITUTIONAL DEMAND OB" : "INSTITUTIONAL SUPPLY OB";
-        drawBox(setup.zone.top, setup.zone.bottom, 0, right, obFill, obBorder, { dashed: false, label: obLabel });
+        drawBox(nz.top, nz.bottom, 0, right, obFill, obBorder, { dashed: false, label: obLabel });
+
+        // Debug guard: if SL sits INSIDE the rect we log it so we can see any
+        // mismatch between signal.ts and LiveChart immediately.
+        const slP0 = Number(setup.stopLossPrice);
+        if (Number.isFinite(slP0)) {
+          const inside = slP0 > nz.bottom && slP0 < nz.top;
+          if (inside) {
+            // eslint-disable-next-line no-console
+            console.warn(
+              `[LiveChart v12] SL ${slP0} is INSIDE institutional ${nz.type} rect [${nz.bottom}, ${nz.top}] — ` +
+              `entry=${setup.entryPrice} direction=${setup.direction} slBasis=${setup.institutional?.slBasis ?? "?"}`
+            );
+          }
+        }
       }
 
       const entryP = setup.entryPrice; const slP = setup.stopLossPrice;
@@ -366,13 +399,6 @@ export function LiveChart({
         if (Number.isFinite(finalTp)) drawBox(Math.max(entryP, finalTp), Math.min(entryP, finalTp), boxLeft, boxWidth, "rgba(56,189,248,0.10)", "#0ea5e9", {});
 
         // ===== v11 TP TAG FIX =====
-        // Stacking direction is derived from each tag's ACTUAL price side relative
-        // to entry, not from long/short:
-        //   - TP above entry → stack UP   (further from entry as we go up)
-        //   - TP below entry → stack DOWN (further from entry as we go down)
-        //   - Entry + SL     → stack away from the TP side
-        // TP tags are sorted by distance from entry so TP1 (nearest) is always
-        // the innermost tag, TP2 next, TP3 furthest.
         const entryLabel = setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT");
 
         const stopsStackDir: "up" | "down" = isLong ? "down" : "up";

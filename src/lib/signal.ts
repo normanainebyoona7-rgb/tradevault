@@ -1,17 +1,26 @@
 // src/lib/signal.ts
 // VP + SMC + PRICE-ACTION + LIQUIDITY + ORDER-FLOW SNIPER ENGINE
-// v12 — INSTITUTIONAL ZONE RECTANGLE AS PRIMARY SL ANCHOR
+// v12.1 — INSTITUTIONAL ZONE RECTANGLE AS UNCONDITIONAL PRIMARY SL ANCHOR
 //
-// ===== v12 CHANGE =====
-//   computeProfessionalSl now places the SL just OUTSIDE the institutional
-//   zone rectangle that LiveChart draws (setup.zone.top / setup.zone.bottom):
+// ===== v12.1 CHANGE =====
+//   computeProfessionalSl now ALWAYS uses the institutional zone rectangle
+//   that LiveChart draws (candidate.zone.top / candidate.zone.bottom) as the
+//   primary SL anchor whenever candidate.zone is non-null — even when the
+//   pick also carries a liquidity or sniper tag. Previously the anchor was
+//   gated by (!isLiqCand && !isSniperCand), so zone picks tagged as
+//   liquidity/sniper fell through to swing-wick / MTF-liquidity / wedge and
+//   their SL could land inside the red/green rectangle.
+//
 //     SELL LIMIT @ supply → SL = zone.top    + zoneBufferAtr × ATR (above red rect)
 //     BUY  LIMIT @ demand → SL = zone.bottom − zoneBufferAtr × ATR (below green rect)
-//   This becomes the TOP priority anchor for zone picks. The v8 M5 20-candle
-//   swing-wick, v10 MTF liquidity, v7 sniper wedge, v6 liquidity sweep and
-//   v5 priority ladder all remain as fallbacks for non-zone picks.
-//   All v11 per-symbol volatility profiles, v10 MTF liquidity SL, v9 zone-edge
-//   entry, strict filter, route lock, TP ladder, wedge detector unchanged.
+//
+//   Same rounded zone.top / zone.bottom are used for BOTH the SL and the
+//   signalZone payload that LiveChart renders — so the SL tag sits just
+//   outside the visible rectangle with no rounding drift.
+//   All other fallbacks (v8 swing-wick, v10 MTF liquidity, v7 sniper wedge,
+//   v6 liquidity sweep, v5 priority ladder) remain for zone === null picks.
+//   Per-symbol vol profiles, MTF liquidity SL, zone-edge entry, strict filter,
+//   route lock, TP ladder, wedge detector unchanged.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -751,28 +760,32 @@ function computeProfessionalSl(args: { direction: "long" | "short"; entry: numbe
   const isLong = direction === "long";
   const entryR = roundToPair(spec, entry);
 
-  // ===== v12 PRIMARY ANCHOR — INSTITUTIONAL ZONE RECTANGLE =====
-  // For a SELL LIMIT at supply: SL = zone.top + zoneBufferAtr × ATR  → just above the red rect
-  // For a BUY  LIMIT at demand: SL = zone.bottom − zoneBufferAtr × ATR → just below the green rect
-  // Uses the EXACT setup.zone.top / setup.zone.bottom that LiveChart draws as the
-  // institutional OB rectangle, so the SL tag always sits just outside the visible box.
-  const isLiqCand = isLiquidityCandidate(candidate, atrTf, entry);
-  const isSniperCand = isSniperCandidate(candidate);
-  const zonePickNow = !isLiqCand && !isSniperCand && candidate.zone !== null;
-
-  if (zonePickNow && candidate.zone) {
+  // ===== v12.1 PRIMARY ANCHOR — INSTITUTIONAL ZONE RECTANGLE (UNCONDITIONAL) =====
+  // Fires whenever candidate.zone is non-null — regardless of whether the pick
+  // also carries a liquidity or sniper tag — because LiveChart always draws the
+  // rectangle from signalZone (= candidate.zone rounded once here).
+  //
+  //   SELL LIMIT @ supply → SL = zone.top    + zoneBufferAtr × ATR  (above red rect)
+  //   BUY  LIMIT @ demand → SL = zone.bottom − zoneBufferAtr × ATR  (below green rect)
+  //
+  // Uses the SAME rounded zone.top / zone.bottom as signalZone so the SL tag
+  // and the drawn rectangle come from identical values. Type guard falls
+  // through to other anchors if the zone type disagrees with direction.
+  if (candidate.zone) {
     const z = candidate.zone;
+    const zTopR = roundToPair(spec, z.top);
+    const zBotR = roundToPair(spec, z.bottom);
     const zoneBuf = atrTf * profile.zoneBufferAtr;
     let slRaw = NaN;
     let anchorLabel = "";
     let anchorPrice = NaN;
     if (isLong && z.type === "demand") {
-      anchorPrice = z.bottom;
-      slRaw = roundToPair(spec, z.bottom - zoneBuf);
+      anchorPrice = zBotR;
+      slRaw = roundToPair(spec, zBotR - zoneBuf);
       anchorLabel = "zone-bottom";
     } else if (!isLong && z.type === "supply") {
-      anchorPrice = z.top;
-      slRaw = roundToPair(spec, z.top + zoneBuf);
+      anchorPrice = zTopR;
+      slRaw = roundToPair(spec, zTopR + zoneBuf);
       anchorLabel = "zone-top";
     }
     if (Number.isFinite(slRaw)) {
@@ -788,7 +801,7 @@ function computeProfessionalSl(args: { direction: "long" | "short"; entry: numbe
           label: `institutional-zone-${anchorLabel}`,
           price: anchorPrice,
           used: true,
-          reason: `${z.source} ${z.type} ${anchorLabel} @ ${roundToPair(spec, anchorPrice)} ${isLong ? "−" : "+"} ${profile.zoneBufferAtr}× ATR (${spec.cls} profile)`,
+          reason: `${z.source} ${z.type} ${anchorLabel} @ ${anchorPrice} ${isLong ? "−" : "+"} ${profile.zoneBufferAtr}× ATR (${spec.cls} profile)`,
         }],
         capped,
       };
@@ -1021,7 +1034,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     riskPips, rewardPips, riskReward, confidence: finalConfidence,
     score: Math.min(100, 60 + Math.min(candidate.score, 6) * 10),
     notes: [
-      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v12`,
+      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v12.1`,
       `Bias: ${bias.toUpperCase()} · alignment=${biasInfo.alignment} (${biasInfo.source})`,
       `Asset class: ${spec.cls} · vol profile: atrMult=${profile.atrMult} · minStop=${profile.minStopAtr} · maxStop=${profile.maxStopAtr} · slWick=${profile.slWickBufferAtr} · mtfLiqBuf=${profile.mtfLiquidityBufferAtr} · zoneBuf=${profile.zoneBufferAtr}`,
       `MTF detail: H4=${biasInfo.detail.h4} · H1=${biasInfo.detail.h1} · M15=${biasInfo.detail.m15} · M5=${biasInfo.detail.m5}`,
@@ -1047,7 +1060,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     ],
     zone: signalZone, fibonacci: fibData, setupStatus: "ready",
     institutional: {
-      engine: "vp-sniper-mtf-atr-bias-locked-v12",
+      engine: "vp-sniper-mtf-atr-bias-locked-v12.1",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias,
       biasSource: biasInfo.source, directionLock: `bias ${bias} → ${direction}`,
       mtfAlignment: biasInfo.alignment, mtfDetail: biasInfo.detail,
@@ -1137,7 +1150,7 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
     entry: lock.entry, stopLoss: lock.sl, takeProfit1: lock.tp1, takeProfit2: lock.tp2, takeProfit3: lock.tp3, takeProfit4: lock.tp3,
     riskPips, rewardPips, riskReward, confidence: finalConfidence, score: 90,
     notes: [
-      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v12 (LOCKED)`,
+      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v12.1 (LOCKED)`,
       `Asset class: ${spec.cls} · vol profile atrMult=${profile.atrMult}`,
       `Locked from previous analyze — order level held stable (tier=${lock.tier})`,
       `Bias: ${biasInfo.bias.toUpperCase()} · alignment=${biasInfo.alignment}`,
@@ -1147,7 +1160,7 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
     ],
     zone: signalZone, fibonacci: fibData, setupStatus: "locked",
     institutional: {
-      engine: "vp-sniper-mtf-atr-bias-locked-v12-locked",
+      engine: "vp-sniper-mtf-atr-bias-locked-v12.1-locked",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias: biasInfo.bias,
       biasSource: biasInfo.source, directionLock: `bias ${biasInfo.bias} → ${direction}`,
       mtfAlignment: biasInfo.alignment, mtfDetail: biasInfo.detail,
@@ -1197,7 +1210,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   if (isLockStillValid(lock, biasInfo.bias, currentPrice)) {
     const lockedSig = buildLockedSignal({ lock: lock!, input, spec, atrTf, m15Atr, tfCandles: candles, biasInfo, profile });
     const setups: TradingSignal[] = [lockedSig];
-    return { setup: lockedSig, reason: `${timeframe} MTF VP SNIPER v12 [LOCKED ${lockedSig.signalLabel} @ ${lockedSig.entry} · SL ${lockedSig.stopLoss} · TP1 ${lockedSig.takeProfit1}]`, notes: lockedSig.notes, setups, demandSignal: lockedSig.direction === "long" ? lockedSig : null, supplySignal: lockedSig.direction === "short" ? lockedSig : null };
+    return { setup: lockedSig, reason: `${timeframe} MTF VP SNIPER v12.1 [LOCKED ${lockedSig.signalLabel} @ ${lockedSig.entry} · SL ${lockedSig.stopLoss} · TP1 ${lockedSig.takeProfit1}]`, notes: lockedSig.notes, setups, demandSignal: lockedSig.direction === "long" ? lockedSig : null, supplySignal: lockedSig.direction === "short" ? lockedSig : null };
   }
 
   const rawCandidates = buildCandidates({ input, currentPrice, candles, spec, bias: biasInfo.bias, atrTf, profile });
@@ -1210,7 +1223,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   const strictCheck = shouldSkipInStrictMode({ mode, biasInfo, pickMode: pick.mode, slCapped: (signal.institutional as any)?.slCapped ?? "exact", finalConfidence: signal.confidence });
   if (strictCheck.skip) return { setup: null, reason: `strict mode — skipped: ${strictCheck.reasons.join(", ")}`, notes: signal.notes, setups: [], demandSignal: null, supplySignal: null };
   const setups: TradingSignal[] = [signal];
-  return { setup: signal, reason: `${timeframe} MTF VP SNIPER v12 [${spec.cls} profile · bias-locked ${biasInfo.bias.toUpperCase()} · align=${biasInfo.alignment} · mode=${mode} · pick=${pick.mode} · tier=${(signal.institutional as any)?.entryTier ?? "?"} · ${signal.signalLabel} @ ${signal.entry} · SL ${signal.stopLoss} · TP1 ${signal.takeProfit1} · TP2 ${signal.takeProfit2} · TP3 ${signal.takeProfit3}]`, notes: signal.notes, setups, demandSignal: signal.direction === "long" ? signal : null, supplySignal: signal.direction === "short" ? signal : null };
+  return { setup: signal, reason: `${timeframe} MTF VP SNIPER v12.1 [${spec.cls} profile · bias-locked ${biasInfo.bias.toUpperCase()} · align=${biasInfo.alignment} · mode=${mode} · pick=${pick.mode} · tier=${(signal.institutional as any)?.entryTier ?? "?"} · ${signal.signalLabel} @ ${signal.entry} · SL ${signal.stopLoss} · TP1 ${signal.takeProfit1} · TP2 ${signal.takeProfit2} · TP3 ${signal.takeProfit3}]`, notes: signal.notes, setups, demandSignal: signal.direction === "long" ? signal : null, supplySignal: signal.direction === "short" ? signal : null };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
