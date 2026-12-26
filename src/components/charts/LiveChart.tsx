@@ -365,24 +365,34 @@ export function LiveChart({
         const finalTp = Number.isFinite(tp3) ? tp3 : Number.isFinite(tp2) ? tp2 : tp1;
         if (Number.isFinite(finalTp)) drawBox(Math.max(entryP, finalTp), Math.min(entryP, finalTp), boxLeft, boxWidth, "rgba(56,189,248,0.10)", "#0ea5e9", {});
 
-        // v8 fix: entry / SL / TP tags stack away from entry
+        // ===== v11 TP TAG FIX =====
+        // Stacking direction is derived from each tag's ACTUAL price side relative
+        // to entry, not from long/short:
+        //   - TP above entry → stack UP   (further from entry as we go up)
+        //   - TP below entry → stack DOWN (further from entry as we go down)
+        //   - Entry + SL     → stack away from the TP side
+        // TP tags are sorted by distance from entry so TP1 (nearest) is always
+        // the innermost tag, TP2 next, TP3 furthest.
         const entryLabel = setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT");
-        drawHorizontalLine(entryP, `${entryLabel}${isStop ? " ▶" : ""}`, isLong ? "#0ea5e9" : "#f43f5e", !isStop, 2.5, boxLeft, boxWidth, "left", true, isStop ? "▶" : undefined, "down");
-        drawHorizontalLine(slP, "SL", "#dc2626", true, 1.5, boxLeft, boxWidth, "left", true, undefined, "down");
 
-        // v8 fix: TP targets sorted nearest-to-entry first so TP1 sits closest to entry
-        const tps = [
-          { price: tp1, label: "TP1", color: "#10b981", width: 1.5 },
-          { price: tp2, label: "TP2 (2R)", color: "#34d399", width: 1.2 },
+        const stopsStackDir: "up" | "down" = isLong ? "down" : "up";
+        drawHorizontalLine(entryP, `${entryLabel}${isStop ? " ▶" : ""}`, isLong ? "#0ea5e9" : "#f43f5e", !isStop, 2.5, boxLeft, boxWidth, "left", true, isStop ? "▶" : undefined, stopsStackDir);
+        drawHorizontalLine(slP, "SL", "#dc2626", true, 1.5, boxLeft, boxWidth, "left", true, undefined, stopsStackDir);
+
+        const tpList = [
+          { price: tp1, label: "TP1", color: "#10b981", width: 1.6 },
+          { price: tp2, label: "TP2 (2R)", color: "#34d399", width: 1.3 },
           { price: tp3, label: "TP3 (3R)", color: "#6ee7b7", width: 1.0 },
         ]
           .filter((t) => Number.isFinite(t.price))
           .sort((a, b) => Math.abs(a.price - entryP) - Math.abs(b.price - entryP));
 
-        const tpStackDir: "up" | "down" = isLong ? "down" : "up";
-        for (const t of tps) {
+        for (const t of tpList) {
+          const tpAboveEntry = t.price > entryP;
+          const tpStackDir: "up" | "down" = tpAboveEntry ? "up" : "down";
           drawHorizontalLine(t.price, t.label, t.color, true, t.width, boxLeft, boxWidth, "left", true, undefined, tpStackDir);
         }
+        // ===== END v11 TP TAG FIX =====
       }
     }
   }, [selectedPair, analysis]);
