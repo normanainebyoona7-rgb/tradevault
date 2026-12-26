@@ -1,16 +1,17 @@
 // src/lib/signal.ts
 // VP + SMC + PRICE-ACTION + LIQUIDITY + ORDER-FLOW SNIPER ENGINE
-// v11 — PER-SYMBOL VOLATILITY PROFILES
+// v12 — INSTITUTIONAL ZONE RECTANGLE AS PRIMARY SL ANCHOR
 //
-// ===== v11 CHANGE =====
-//   Added SymbolVolProfile per asset class (fx/jpy/gold/silver/oil/index/
-//   crypto/unknown). Every ATR-based sizing constant now comes from the
-//   profile: SL wick buffer, min/max stop, TP ladder multiples, zone entry
-//   buffer, and MTF-liquidity SL buffer. Each pair class now behaves
-//   according to its own volatility character instead of sharing one
-//   global set of multipliers.
-//   All v10 logic (MTF liquidity SL, zone-edge entry, swing-wick SL,
-//   strict filter, route lock, TP ladder, wedge detector) unchanged.
+// ===== v12 CHANGE =====
+//   computeProfessionalSl now places the SL just OUTSIDE the institutional
+//   zone rectangle that LiveChart draws (setup.zone.top / setup.zone.bottom):
+//     SELL LIMIT @ supply → SL = zone.top    + zoneBufferAtr × ATR (above red rect)
+//     BUY  LIMIT @ demand → SL = zone.bottom − zoneBufferAtr × ATR (below green rect)
+//   This becomes the TOP priority anchor for zone picks. The v8 M5 20-candle
+//   swing-wick, v10 MTF liquidity, v7 sniper wedge, v6 liquidity sweep and
+//   v5 priority ladder all remain as fallbacks for non-zone picks.
+//   All v11 per-symbol volatility profiles, v10 MTF liquidity SL, v9 zone-edge
+//   entry, strict filter, route lock, TP ladder, wedge detector unchanged.
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -135,26 +136,25 @@ function getVolProfile(spec: PairSpec): SymbolVolProfile {
 
 // ===== ATR SIZING — v11 ===================================================
 const ENTRY_BUFFER_ATR = 3.0;
-const ZONE_ENTRY_BUFFER_ATR = 0.25;   // base; overridden by profile.zoneBufferAtr
+const ZONE_ENTRY_BUFFER_ATR = 0.25;
 const LIQUIDITY_ENTRY_BUFFER_ATR = 0.5;
 const SL_EXTRA_ATR = 1.0;
-const MIN_STOP_ATR = 0.3;             // base; overridden by profile.minStopAtr
-const MAX_STOP_ATR = 3.0;             // base; overridden by profile.maxStopAtr
-const SL_LIQUIDITY_ATR_MULT = 1.0;    // base; overridden by profile.mtfLiquidityBufferAtr
+const MIN_STOP_ATR = 0.3;
+const MAX_STOP_ATR = 3.0;
+const SL_LIQUIDITY_ATR_MULT = 1.0;
 const SL_OB_ATR_MULT = 1.0;
 const SL_FVG_ATR_MULT = 1.0;
 const SL_ZONE_ATR_MULT = 1.0;
 const SL_SWING_ATR_MULT = 1.0;
 const LONG_SL_EXTRA_BUFFER_ATR = 0.0;
 
-// v8: M5 recent swing-wick SL (kept in v11, scaled by profile.atrMult)
 const SWING_WICK_LOOKBACK = 20;
-const SL_WICK_BUFFER_ATR = 0.5;       // base; overridden by profile.slWickBufferAtr
+const SL_WICK_BUFFER_ATR = 0.5;
 
-const TP1_RISK_MULTIPLIER = 1.5;      // base; overridden by profile.tpLadder[0]
+const TP1_RISK_MULTIPLIER = 1.5;
 const TP1_RISK_UPPER_BOUND = 2.0;
-const TP2_RISK_MULTIPLIER = 2.0;      // base; overridden by profile.tpLadder[1]
-const TP3_RISK_MULTIPLIER = 3.0;      // base; overridden by profile.tpLadder[2]
+const TP2_RISK_MULTIPLIER = 2.0;
+const TP3_RISK_MULTIPLIER = 3.0;
 const WEDGE_LOOKBACK_MIN = 15;
 const WEDGE_LOOKBACK_MAX = 35;
 const SNIPER_MIN_RR = 3.0;
@@ -751,6 +751,50 @@ function computeProfessionalSl(args: { direction: "long" | "short"; entry: numbe
   const isLong = direction === "long";
   const entryR = roundToPair(spec, entry);
 
+  // ===== v12 PRIMARY ANCHOR — INSTITUTIONAL ZONE RECTANGLE =====
+  // For a SELL LIMIT at supply: SL = zone.top + zoneBufferAtr × ATR  → just above the red rect
+  // For a BUY  LIMIT at demand: SL = zone.bottom − zoneBufferAtr × ATR → just below the green rect
+  // Uses the EXACT setup.zone.top / setup.zone.bottom that LiveChart draws as the
+  // institutional OB rectangle, so the SL tag always sits just outside the visible box.
+  const isLiqCand = isLiquidityCandidate(candidate, atrTf, entry);
+  const isSniperCand = isSniperCandidate(candidate);
+  const zonePickNow = !isLiqCand && !isSniperCand && candidate.zone !== null;
+
+  if (zonePickNow && candidate.zone) {
+    const z = candidate.zone;
+    const zoneBuf = atrTf * profile.zoneBufferAtr;
+    let slRaw = NaN;
+    let anchorLabel = "";
+    let anchorPrice = NaN;
+    if (isLong && z.type === "demand") {
+      anchorPrice = z.bottom;
+      slRaw = roundToPair(spec, z.bottom - zoneBuf);
+      anchorLabel = "zone-bottom";
+    } else if (!isLong && z.type === "supply") {
+      anchorPrice = z.top;
+      slRaw = roundToPair(spec, z.top + zoneBuf);
+      anchorLabel = "zone-top";
+    }
+    if (Number.isFinite(slRaw)) {
+      let sl = slRaw;
+      let capped: ProSlResult["capped"] = "exact";
+      const dist = Math.abs(entryR - sl);
+      if (dist < minStop) { sl = roundToPair(spec, isLong ? entryR - minStop : entryR + minStop); capped = "minStop floor applied"; }
+      else if (dist > maxStop) { sl = roundToPair(spec, isLong ? entryR - maxStop : entryR + maxStop); capped = "maxStop cap applied"; }
+      return {
+        sl,
+        basis: `institutional-zone-${anchorLabel}`,
+        levelsUsed: [{
+          label: `institutional-zone-${anchorLabel}`,
+          price: anchorPrice,
+          used: true,
+          reason: `${z.source} ${z.type} ${anchorLabel} @ ${roundToPair(spec, anchorPrice)} ${isLong ? "−" : "+"} ${profile.zoneBufferAtr}× ATR (${spec.cls} profile)`,
+        }],
+        capped,
+      };
+    }
+  }
+
   // ===== v8 PRIMARY ANCHOR — M5 20-CANDLE SWING WICK (v11: scaled by profile) =====
   const lookback = candles.slice(-SWING_WICK_LOOKBACK);
   if (lookback.length >= 5) {
@@ -977,9 +1021,9 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     riskPips, rewardPips, riskReward, confidence: finalConfidence,
     score: Math.min(100, 60 + Math.min(candidate.score, 6) * 10),
     notes: [
-      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v11`,
+      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v12`,
       `Bias: ${bias.toUpperCase()} · alignment=${biasInfo.alignment} (${biasInfo.source})`,
-      `Asset class: ${spec.cls} · vol profile: atrMult=${profile.atrMult} · minStop=${profile.minStopAtr} · maxStop=${profile.maxStopAtr} · slWick=${profile.slWickBufferAtr} · mtfLiqBuf=${profile.mtfLiquidityBufferAtr}`,
+      `Asset class: ${spec.cls} · vol profile: atrMult=${profile.atrMult} · minStop=${profile.minStopAtr} · maxStop=${profile.maxStopAtr} · slWick=${profile.slWickBufferAtr} · mtfLiqBuf=${profile.mtfLiquidityBufferAtr} · zoneBuf=${profile.zoneBufferAtr}`,
       `MTF detail: H4=${biasInfo.detail.h4} · H1=${biasInfo.detail.h1} · M15=${biasInfo.detail.m15} · M5=${biasInfo.detail.m5}`,
       `SMC alignment: swing=${biasInfo.swingAlignment ?? "n/a"} · internal=${biasInfo.internalAlignment ?? "n/a"}`,
       `Entry tier: ${isSniperPick ? "SNIPER WEDGE" : isLiqPick ? "LIQUIDITY-SWEEP" : isZonePick ? "ZONE" : "OTHER"}`,
@@ -1003,7 +1047,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     ],
     zone: signalZone, fibonacci: fibData, setupStatus: "ready",
     institutional: {
-      engine: "vp-sniper-mtf-atr-bias-locked-v11",
+      engine: "vp-sniper-mtf-atr-bias-locked-v12",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias,
       biasSource: biasInfo.source, directionLock: `bias ${bias} → ${direction}`,
       mtfAlignment: biasInfo.alignment, mtfDetail: biasInfo.detail,
@@ -1027,6 +1071,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
       baseBuffer: roundToPair(spec, baseBuffer),
       slBasis: proSl.basis, slCapped: proSl.capped, slExact: stopLossE, slLevelsUsed: proSl.levelsUsed,
       slZoneSource: realZone?.source ?? null, slZoneTop: realZone ? roundToPair(spec, realZone.top) : null, slZoneBottom: realZone ? roundToPair(spec, realZone.bottom) : null,
+      slAnchor: proSl.basis.startsWith("institutional-zone-") ? { mode: proSl.basis, zoneTop: realZone ? roundToPair(spec, realZone.top) : null, zoneBottom: realZone ? roundToPair(spec, realZone.bottom) : null, bufferAtr: profile.zoneBufferAtr } : null,
       tpMethod: isSniperPick ? "structural-previous-major-highlow" : "unmitigated-area-with-ratio-gates",
       tp1Source: ladder.tp1Source, tp2Source: ladder.tp2Source, tp3Source: ladder.tp3Source,
       tpMultiplier: profile.tpLadder[0],
@@ -1092,7 +1137,7 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
     entry: lock.entry, stopLoss: lock.sl, takeProfit1: lock.tp1, takeProfit2: lock.tp2, takeProfit3: lock.tp3, takeProfit4: lock.tp3,
     riskPips, rewardPips, riskReward, confidence: finalConfidence, score: 90,
     notes: [
-      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v11 (LOCKED)`,
+      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v12 (LOCKED)`,
       `Asset class: ${spec.cls} · vol profile atrMult=${profile.atrMult}`,
       `Locked from previous analyze — order level held stable (tier=${lock.tier})`,
       `Bias: ${biasInfo.bias.toUpperCase()} · alignment=${biasInfo.alignment}`,
@@ -1102,7 +1147,7 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
     ],
     zone: signalZone, fibonacci: fibData, setupStatus: "locked",
     institutional: {
-      engine: "vp-sniper-mtf-atr-bias-locked-v11-locked",
+      engine: "vp-sniper-mtf-atr-bias-locked-v12-locked",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias: biasInfo.bias,
       biasSource: biasInfo.source, directionLock: `bias ${biasInfo.bias} → ${direction}`,
       mtfAlignment: biasInfo.alignment, mtfDetail: biasInfo.detail,
@@ -1122,6 +1167,7 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
       mtfLiquidityPoolCount: 0,
       baseBuffer: 0, slBasis: "locked", slCapped: "exact", slExact: lock.sl, slLevelsUsed: [],
       slZoneSource: null, slZoneTop: null, slZoneBottom: null,
+      slAnchor: null,
       tpMethod: "locked", tp1Source: "locked", tp2Source: "locked", tp3Source: "locked",
       tpMultiplier: profile.tpLadder[0], tpMultiples: [profile.tpLadder[0], profile.tpLadder[1], profile.tpLadder[2], profile.tpLadder[2]],
       tp1UpperBound: TP1_RISK_UPPER_BOUND, sniperMinRR: SNIPER_MIN_RR,
@@ -1151,7 +1197,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   if (isLockStillValid(lock, biasInfo.bias, currentPrice)) {
     const lockedSig = buildLockedSignal({ lock: lock!, input, spec, atrTf, m15Atr, tfCandles: candles, biasInfo, profile });
     const setups: TradingSignal[] = [lockedSig];
-    return { setup: lockedSig, reason: `${timeframe} MTF VP SNIPER v11 [LOCKED ${lockedSig.signalLabel} @ ${lockedSig.entry} · SL ${lockedSig.stopLoss} · TP1 ${lockedSig.takeProfit1}]`, notes: lockedSig.notes, setups, demandSignal: lockedSig.direction === "long" ? lockedSig : null, supplySignal: lockedSig.direction === "short" ? lockedSig : null };
+    return { setup: lockedSig, reason: `${timeframe} MTF VP SNIPER v12 [LOCKED ${lockedSig.signalLabel} @ ${lockedSig.entry} · SL ${lockedSig.stopLoss} · TP1 ${lockedSig.takeProfit1}]`, notes: lockedSig.notes, setups, demandSignal: lockedSig.direction === "long" ? lockedSig : null, supplySignal: lockedSig.direction === "short" ? lockedSig : null };
   }
 
   const rawCandidates = buildCandidates({ input, currentPrice, candles, spec, bias: biasInfo.bias, atrTf, profile });
@@ -1164,7 +1210,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
   const strictCheck = shouldSkipInStrictMode({ mode, biasInfo, pickMode: pick.mode, slCapped: (signal.institutional as any)?.slCapped ?? "exact", finalConfidence: signal.confidence });
   if (strictCheck.skip) return { setup: null, reason: `strict mode — skipped: ${strictCheck.reasons.join(", ")}`, notes: signal.notes, setups: [], demandSignal: null, supplySignal: null };
   const setups: TradingSignal[] = [signal];
-  return { setup: signal, reason: `${timeframe} MTF VP SNIPER v11 [${spec.cls} profile · bias-locked ${biasInfo.bias.toUpperCase()} · align=${biasInfo.alignment} · mode=${mode} · pick=${pick.mode} · tier=${(signal.institutional as any)?.entryTier ?? "?"} · ${signal.signalLabel} @ ${signal.entry} · SL ${signal.stopLoss} · TP1 ${signal.takeProfit1} · TP2 ${signal.takeProfit2} · TP3 ${signal.takeProfit3}]`, notes: signal.notes, setups, demandSignal: signal.direction === "long" ? signal : null, supplySignal: signal.direction === "short" ? signal : null };
+  return { setup: signal, reason: `${timeframe} MTF VP SNIPER v12 [${spec.cls} profile · bias-locked ${biasInfo.bias.toUpperCase()} · align=${biasInfo.alignment} · mode=${mode} · pick=${pick.mode} · tier=${(signal.institutional as any)?.entryTier ?? "?"} · ${signal.signalLabel} @ ${signal.entry} · SL ${signal.stopLoss} · TP1 ${signal.takeProfit1} · TP2 ${signal.takeProfit2} · TP3 ${signal.takeProfit3}]`, notes: signal.notes, setups, demandSignal: signal.direction === "long" ? signal : null, supplySignal: signal.direction === "short" ? signal : null };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
