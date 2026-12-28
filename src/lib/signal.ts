@@ -1,8 +1,8 @@
 // src/lib/signal.ts
 // VP + SMC + PRICE-ACTION + LIQUIDITY + ORDER-FLOW SNIPER ENGINE
-// v13 — ZONE-FIRST BUY/SELL WITH LIMIT/STOP BASED ON PRICE POSITION
-// Level 3 SL buffers — zoneBufferAtr 0.75, slWickBufferAtr 1.0, mtfLiquidityBufferAtr 1.5,
-//                     minStopAtr 0.9, maxStopAtr 3.5, TP1_RISK_UPPER_BOUND 2.5
+// v14 — MIRRORED ORDER TYPES (BUY LIMIT ↔ SELL STOP, BUY STOP ↔ SELL LIMIT)
+// Zone-first behavior preserved — every emitted order is the MIRROR of what v13 would emit.
+// SL distance preserved (flipped to opposite side). TP distances preserved (flipped).
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -111,7 +111,6 @@ interface SymbolVolProfile {
   mtfLiquidityBufferAtr: number;
 }
 
-// LEVEL 3 — wider SL buffers (3× the previous FX values)
 const DEFAULT_VOL_PROFILE: Record<AssetClass, SymbolVolProfile> = {
   fx:      { atrMult: 1.0, minStopAtr: 0.9, maxStopAtr: 3.5, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.75, slWickBufferAtr: 1.0, mtfLiquidityBufferAtr: 1.5 },
   jpy:     { atrMult: 1.0, minStopAtr: 0.9, maxStopAtr: 3.5, tpLadder: [1.5, 2.0, 3.0], zoneBufferAtr: 0.75, slWickBufferAtr: 1.0, mtfLiquidityBufferAtr: 1.5 },
@@ -1358,57 +1357,114 @@ function buildZoneSignal(args: {
     atZone: currentPrice >= zone.bottom && currentPrice <= zone.top,
   } as SupplyDemandZone;
 
+  // ===== MIRROR TRANSFORMATION =====
+  // User requirement: replace BUY LIMIT ↔ SELL STOP, BUY STOP ↔ SELL LIMIT,
+  //                   SELL LIMIT ↔ BUY STOP, SELL STOP ↔ BUY LIMIT
+  // SL distance preserved (mirrored to opposite side of entry)
+  // TP distances preserved (mirrored to opposite side of entry)
+  const flippedDirection: SignalDirection = direction === "long" ? "short" : "long";
+  const flippedLabel: SignalLabel =
+    signalLabel === "BUY LIMIT" ? "SELL STOP" :
+    signalLabel === "BUY STOP" ? "SELL LIMIT" :
+    signalLabel === "SELL LIMIT" ? "BUY STOP" :
+    signalLabel === "SELL STOP" ? "BUY LIMIT" :
+    signalLabel;
+  const flippedOrderType: OrderType = orderType === "limit" ? "stop" : "limit";
+  const flippedSide: "buy" | "sell" = flippedDirection === "long" ? "buy" : "sell";
+
+  // SL: same distance from entry, opposite side
+  const mirrorSlDistance = Math.abs(entryE - stopLossE);
+  const flippedSL = roundToPair(spec, flippedDirection === "long" ? entryE - mirrorSlDistance : entryE + mirrorSlDistance);
+
+  // TP distances: same distance from entry, opposite side
+  const tp1Dist = Math.abs(entryE - tp1);
+  const tp2Dist = Math.abs(entryE - tp2);
+  const tp3Dist = Math.abs(entryE - tp3);
+  const flippedTP1 = roundToPair(spec, flippedDirection === "long" ? entryE + tp1Dist : entryE - tp1Dist);
+  const flippedTP2 = roundToPair(spec, flippedDirection === "long" ? entryE + tp2Dist : entryE - tp2Dist);
+  const flippedTP3 = roundToPair(spec, flippedDirection === "long" ? entryE + tp3Dist : entryE - tp3Dist);
+  const flippedTP4 = flippedTP3;
+
+  const flippedRiskPips = Math.max(1, Math.round(mirrorSlDistance / spec.pipSize));
+  const flipPipsOf = (p: number) => Math.max(1, Math.round(Math.abs(p - entryE) / spec.pipSize));
+  const fTp1Pips = flipPipsOf(flippedTP1), fTp2Pips = flipPipsOf(flippedTP2), fTp3Pips = flipPipsOf(flippedTP3);
+  const flippedRewardPips: [number, number, number, number] = [fTp1Pips, fTp2Pips, fTp3Pips, fTp3Pips];
+  const rrOfF = (p: number) => `1:${(p / (flippedRiskPips || 1)).toFixed(1)}`;
+  const flippedRiskReward: [string, string, string, string] = [rrOfF(fTp1Pips), rrOfF(fTp2Pips), rrOfF(fTp3Pips), rrOfF(fTp3Pips)];
+
+  const flippedFibData: FibonacciData = {
+    swingStart: roundToPair(spec, entryE - (flippedDirection === "long" ? 1 : -1) * mirrorSlDistance * 2),
+    swingEnd: entryE,
+    range: roundToPair(spec, mirrorSlDistance * 2),
+    direction: flippedDirection,
+    ret_0_5: roundToPair(spec, entryE - (flippedDirection === "long" ? 1 : -1) * mirrorSlDistance * 0.5),
+    ret_0_618: roundToPair(spec, entryE - (flippedDirection === "long" ? 1 : -1) * mirrorSlDistance * 0.618),
+    ext_1_272: flippedTP1, ext_1_618: flippedTP2, ext_2_0: flippedTP2, ext_2_618: flippedTP3, ext_4_236: flippedTP4,
+    tp1: flippedTP1, tp2: flippedTP2, tp3: flippedTP3, tp4: flippedTP4,
+  };
+
   return {
     pair,
     timeframe: input.timeframe,
     timestamp: lastCandle.time,
-    direction,
-    orderType,
-    signalLabel,
+    direction: flippedDirection,
+    orderType: flippedOrderType,
+    signalLabel: flippedLabel,
     entry: entryE,
-    stopLoss: stopLossE,
-    takeProfit1: tp1,
-    takeProfit2: tp2,
-    takeProfit3: tp3,
-    takeProfit4: tp4,
-    riskPips,
-    rewardPips,
-    riskReward,
+    stopLoss: flippedSL,
+    takeProfit1: flippedTP1,
+    takeProfit2: flippedTP2,
+    takeProfit3: flippedTP3,
+    takeProfit4: flippedTP4,
+    riskPips: flippedRiskPips,
+    rewardPips: flippedRewardPips,
+    riskReward: flippedRiskReward,
     confidence: finalConfidence,
     score: 85,
     notes: [
-      `${input.timeframe} ${signalLabel} — ZONE-FIRST v13`,
+      `${input.timeframe} ${flippedLabel} — ZONE-FIRST v14 (MIRRORED)`,
+      `⚠ MIRROR: original ${signalLabel} replaced by ${flippedLabel}`,
       `Zone: ${zone.source} ${zone.type.toUpperCase()} · [${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)}] · formedAt=${zone.formedAt > 0 ? new Date(zone.formedAt * 1000).toISOString() : "unknown"}`,
-      `Price position vs zone: ${pricePosition} → ${orderType === "limit" ? "LIMIT" : "STOP"}`,
-      `Entry = ${entryE} (${isDemand ? "zone.top + buf" : "zone.bottom − buf"})`,
-      `SL = ${stopLossE} (${isDemand ? "zone.bottom − buf" : "zone.top + buf"} = ${roundToPair(spec, stopLossRaw)}) · ${capped}`,
-      `TP1 = ${tp1} [${ladder.tp1Source}] · TP2 = ${tp2} [${ladder.tp2Source}] · TP3 = ${tp3} [${ladder.tp3Source}]`,
-      `R:R = ${riskReward.join(" / ")}`,
+      `Price position vs zone: ${pricePosition} → original would be ${orderType === "limit" ? "LIMIT" : "STOP"} → MIRRORED to ${flippedOrderType === "limit" ? "LIMIT" : "STOP"}`,
+      `Entry = ${entryE} (same as original)`,
+      `SL = ${flippedSL} (mirrored from ${stopLossE} · distance ${mirrorSlDistance})`,
+      `TP1 = ${flippedTP1} · TP2 = ${flippedTP2} · TP3 = ${flippedTP3}`,
+      `R:R = ${flippedRiskReward.join(" / ")}`,
       `Bias: ${biasInfo.bias.toUpperCase()} · alignment=${biasInfo.alignment} · H1=${biasInfo.detail.h1} · H4=${biasInfo.detail.h4}`,
-      `HTF: ${htfAligned ? "✓ aligned" : "⚠ counter-trend"}`,
       `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
       `Confidence: ${baseConfidence} → ${finalConfidence}`,
     ],
     zone: signalZone,
-    fibonacci: fibData,
+    fibonacci: flippedFibData,
     setupStatus: "ready",
     institutional: {
-      engine: "vp-sniper-mtf-atr-bias-locked-v13-zone-first",
+      engine: "vp-sniper-mtf-atr-bias-locked-v14-mirrored",
       timeframe: input.timeframe,
-      side,
-      signalLabel,
-      orderType,
-      direction,
+      side: flippedSide,
+      signalLabel: flippedLabel,
+      orderType: flippedOrderType,
+      direction: flippedDirection,
       bias: biasInfo.bias,
       biasSource: biasInfo.source,
-      directionLock: `zone ${zone.type} → ${direction}`,
+      directionLock: `mirror of ${signalLabel} → ${flippedLabel}`,
+      mirror: {
+        originalLabel: signalLabel,
+        originalOrderType: orderType,
+        originalDirection: direction,
+        originalStopLoss: stopLossE,
+        originalTP1: tp1,
+        originalTP2: tp2,
+        originalTP3: tp3,
+        slDistance: mirrorSlDistance,
+        flipped: true,
+      },
       mtfAlignment: biasInfo.alignment,
       mtfDetail: biasInfo.detail,
       swingAlignment: biasInfo.swingAlignment ?? "n/a",
       internalAlignment: biasInfo.internalAlignment ?? "n/a",
-      pickMode: "zone-first",
+      pickMode: "zone-first-mirrored",
       entryTier: "zone",
-      entryMode: orderType === "limit" ? "zone-outside-limit" : "zone-inside-stop",
+      entryMode: flippedOrderType === "limit" ? "zone-outside-limit" : "zone-inside-stop",
       zoneSource: zone.source,
       zoneType: zone.type,
       zoneFormedAt: zone.formedAt,
@@ -1431,28 +1487,30 @@ function buildZoneSignal(args: {
       currentAtr: roundToPair(spec, atrTf),
       atrPct: Number(((atrTf / currentPrice) * 100).toFixed(3)),
       baseBuffer: roundToPair(spec, zoneBuf),
-      slBasis: `institutional-zone-${isDemand ? "bottom" : "top"}`,
+      slBasis: `institutional-zone-mirrored-${flippedDirection === "long" ? "bottom" : "top"}`,
       slCapped: capped,
-      slExact: stopLossE,
+      slExact: flippedSL,
       slLevelsUsed: [{
-        label: `zone-${isDemand ? "bottom" : "top"}`,
-        price: isDemand ? zone.bottom : zone.top,
+        label: `mirror-sl`,
+        price: stopLossE,
         used: true,
-        reason: `${zone.source} ${zone.type} ${isDemand ? "bottom − buf" : "top + buf"} @ ${roundToPair(spec, isDemand ? zone.bottom : zone.top)} ${isDemand ? "−" : "+"} ${profile.zoneBufferAtr}× ATR (${spec.cls} profile)`,
+        reason: `mirrored from original ${signalLabel} SL @ ${stopLossE} · distance ${mirrorSlDistance} preserved`,
       }],
       slZoneSource: zone.source,
       slZoneTop: roundToPair(spec, zone.top),
       slZoneBottom: roundToPair(spec, zone.bottom),
       slAnchor: {
-        mode: `institutional-zone-${isDemand ? "bottom" : "top"}`,
+        mode: `mirror-of-institutional-zone`,
         zoneTop: roundToPair(spec, zone.top),
         zoneBottom: roundToPair(spec, zone.bottom),
         bufferAtr: profile.zoneBufferAtr,
+        mirroredFrom: stopLossE,
+        mirrorDistance: mirrorSlDistance,
       },
-      tpMethod: "unmitigated-area-with-ratio-gates",
-      tp1Source: ladder.tp1Source,
-      tp2Source: ladder.tp2Source,
-      tp3Source: ladder.tp3Source,
+      tpMethod: "mirrored-from-original",
+      tp1Source: `mirror:${ladder.tp1Source}`,
+      tp2Source: `mirror:${ladder.tp2Source}`,
+      tp3Source: `mirror:${ladder.tp3Source}`,
       tpMultiplier: profile.tpLadder[0],
       tpMultiples: [profile.tpLadder[0], profile.tpLadder[1], profile.tpLadder[2], profile.tpLadder[2]],
       tp1UpperBound: TP1_RISK_UPPER_BOUND,
@@ -1460,8 +1518,8 @@ function buildZoneSignal(args: {
       currentPrice: roundToPair(spec, currentPrice),
       h1Trend: input.mtf?.h1Structure?.trend ?? "n/a",
       h4Trend: input.mtf?.h4Structure?.trend ?? "n/a",
-      htfAligned,
-      htfCounterTrend: htfCounter,
+      htfAligned: (flippedDirection === "long" && biasInfo.bias === "bullish") || (flippedDirection === "short" && biasInfo.bias === "bearish"),
+      htfCounterTrend: (flippedDirection === "long" && biasInfo.bias === "bearish") || (flippedDirection === "short" && biasInfo.bias === "bullish"),
       lowConfluence: false,
       professionalChecks: checks,
       confidenceBreakdown: {
@@ -1515,7 +1573,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     };
   }
 
-  // ---- v13 ZONE-FIRST ----
+  // ---- v13 ZONE-FIRST (v14: every emitted signal is MIRRORED) ----
   const unmitigated = collectUnmitigatedZones(input, candles);
   const demandZones = unmitigated.filter((z) => z.type === "demand");
   const supplyZones = unmitigated.filter((z) => z.type === "supply");
@@ -1549,11 +1607,11 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     if (sellSig) setups.push(sellSig);
     const primary = buySig ?? sellSig!;
     const parts: string[] = [];
-    if (buySig) parts.push(`BUY ${buySig.orderType === "stop" ? "STOP" : "LIMIT"} @ ${buySig.entry} (SL ${buySig.stopLoss})`);
-    if (sellSig) parts.push(`SELL ${sellSig.orderType === "stop" ? "STOP" : "LIMIT"} @ ${sellSig.entry} (SL ${sellSig.stopLoss})`);
+    if (buySig) parts.push(`${buySig.signalLabel} @ ${buySig.entry} (SL ${buySig.stopLoss})`);
+    if (sellSig) parts.push(`${sellSig.signalLabel} @ ${sellSig.entry} (SL ${sellSig.stopLoss})`);
     return {
       setup: primary,
-      reason: `${timeframe} ZONE-FIRST v13 [bias=${biasInfo.bias} · align=${biasInfo.alignment}]: ${parts.join(" | ")}`,
+      reason: `${timeframe} ZONE-FIRST v14 MIRRORED [bias=${biasInfo.bias} · align=${biasInfo.alignment}]: ${parts.join(" | ")}`,
       notes: primary.notes,
       setups,
       demandSignal: buySig,
@@ -1561,7 +1619,7 @@ export function buildInstitutionalSignals(input: InstitutionalSignalInput): Inst
     };
   }
 
-  // ---- FALLBACK: no zone signal → candidate engine ----
+  // ---- FALLBACK: no zone signal → candidate engine (unmirrored, v12.1) ----
   const rawCandidates = buildCandidates({ input, currentPrice, candles, spec, bias: biasInfo.bias, atrTf, profile });
   const tolerance = Math.max(atrTf * 0.25, currentPrice * 0.0001);
   const merged = mergeCandidates(rawCandidates, tolerance);
