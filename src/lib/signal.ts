@@ -1083,12 +1083,15 @@ function computeProfessionalSl(args: { direction: "long" | "short"; entry: numbe
   return { sl, basis: `nearest-safe:${chosen.label}`, levelsUsed, capped };
 }
 
+// ===== FIXED v15.1: ORDER TYPE DERIVED FROM FINAL ENTRY PRICE =====
 function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: InstitutionalSignalInput; spec: PairSpec; atrTf: number; m15Atr: number; tfCandles: Candle[]; biasInfo: MtfBiasResult; mode: "sniper" | "nearest" | "counter-stop-fallback" | "hard-fallback"; profile: SymbolVolProfile }): TradingSignal {
   const { candidate, input, spec, atrTf, tfCandles, biasInfo, mode, profile } = args;
   const { currentPrice, pair } = input; const bias = biasInfo.bias;
   const direction: SignalDirection = bias === "bullish" ? "long" : "short";
-  const oType = orderTypeFor(direction, candidate.price, currentPrice);
-  const orderType: OrderType = oType.type; const signalLabel: SignalLabel = oType.label; const side: "buy" | "sell" = oType.side;
+
+  // side comes from direction; order TYPE is computed from the FINAL entry below
+  const side: "buy" | "sell" = direction === "long" ? "buy" : "sell";
+  const provisionalType: OrderType = orderTypeFor(direction, candidate.price, currentPrice).type;
 
   const isLiqPick = isLiquidityCandidate(candidate, atrTf, currentPrice);
   const isSniperPick = isSniperCandidate(candidate);
@@ -1101,11 +1104,16 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
   const pickedZone = candidate.zone;
   const isSupplyZoneShort = pickedZone && direction === "short" && pickedZone.type === "supply";
   const isDemandZoneLong = pickedZone && direction === "long" && pickedZone.type === "demand";
+
   if (isZonePick && isSupplyZoneShort) {
     entryRaw = pickedZone.bottom + atrTf * zoneBuf;
+    // SELL LIMIT must sit ABOVE price; if it crossed, it becomes a SELL STOP level
+    if (entryRaw <= currentPrice) entryRaw = currentPrice + atrTf * profile.minStopAtr;
   } else if (isZonePick && isDemandZoneLong) {
     entryRaw = pickedZone.top - atrTf * zoneBuf;
-  } else if (orderType === "limit") {
+    // BUY LIMIT must sit BELOW price; if it crossed, it becomes a BUY STOP level
+    if (entryRaw >= currentPrice) entryRaw = currentPrice - atrTf * profile.minStopAtr;
+  } else if (provisionalType === "limit") {
     if (direction === "long") { entryRaw = candidate.price + baseBuffer; if (entryRaw >= currentPrice) entryRaw = Math.max(candidate.price, currentPrice - atrTf * profile.minStopAtr); }
     else { entryRaw = candidate.price - baseBuffer; if (entryRaw <= currentPrice) entryRaw = Math.min(candidate.price, currentPrice + atrTf * profile.minStopAtr); }
   } else {
@@ -1114,6 +1122,11 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
   }
 
   const entryE = roundToPair(spec, entryRaw);
+
+  // FINAL order type — derived from the ACTUAL entry price, not candidate.price
+  const oType = orderTypeFor(direction, entryE, currentPrice);
+  const orderType: OrderType = oType.type;
+  const signalLabel: SignalLabel = oType.label;
 
   const mtfLiquidity = collectAllTimeframeLiquidity({ input, currentPrice });
   const proSl = computeProfessionalSl({ direction, entry: entryE, atrTf, candidate, overlays: input.overlays, candles: tfCandles, spec, mtfLiquidity, profile, input });
