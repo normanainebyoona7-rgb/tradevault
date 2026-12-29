@@ -1,6 +1,6 @@
 // src/lib/signal.ts
 // VP + SMC + PRICE-ACTION + LIQUIDITY + ORDER-FLOW SNIPER ENGINE
-// v15.1 — MIRRORED ORDER TYPES + FIXED 1R/2R/3R TP + LEVEL 5 SL BUFFERS
+// v15.1 — MIRRORED ORDER TYPES + FIXED 1.6R/2.5R/4R TP + LEVEL 5 SL BUFFERS
 //       + DEEPEST-LIQUIDITY SL ANCHOR BEHIND THE ZONE
 
 import type { Candle } from "@/lib/data/candles";
@@ -158,10 +158,10 @@ const SWEEP_LOOKBACK_CANDLES = 30;
 const BOS_LOOKBACK_EVENTS = 3;
 const ORDER_FLOW_CANDLES = 5;
 
-// ===== FIXED TP LADDER — 1R / 2R / 3R =====================================
-const FIXED_TP1_RISK_MULT = 1.0;
-const FIXED_TP2_RISK_MULT = 2.0;
-const FIXED_TP3_RISK_MULT = 3.0;
+// ===== FIXED TP LADDER — 1.6R / 2.5R / 4R =================================
+const FIXED_TP1_RISK_MULT = 1.6;
+const FIXED_TP2_RISK_MULT = 2.5;
+const FIXED_TP3_RISK_MULT = 4.0;
 
 // ===== LIQUIDITY DEPTH SCAN — LEVEL 5 =====================================
 const LIQUIDITY_DEPTH_SCAN = true;
@@ -625,7 +625,7 @@ function collectUnmitigatedTargets(args: { input: InstitutionalSignalInput; cand
 
 interface TpLadder { tp1: number; tp2: number; tp3: number; tp4: number; tp1Source: string; tp2Source: string; tp3Source: string; }
 
-// FIXED TP LADDER — 1R / 2R / 3R
+// FIXED TP LADDER — 1.6R / 2.5R / 4R
 function buildTpLadder(args: { input: InstitutionalSignalInput; candles: Candle[]; side: "buy" | "sell"; entry: number; risk: number; spec: PairSpec; preferStructural?: boolean; profile: SymbolVolProfile }): TpLadder {
   const { side, entry, risk, spec } = args;
   const dirSign = side === "buy" ? 1 : -1;
@@ -1229,7 +1229,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
       slBasis: proSl.basis, slCapped: proSl.capped, slExact: stopLossE, slLevelsUsed: proSl.levelsUsed,
       slZoneSource: realZone?.source ?? null, slZoneTop: realZone ? roundToPair(spec, realZone.top) : null, slZoneBottom: realZone ? roundToPair(spec, realZone.bottom) : null,
       slAnchor: proSl.basis.startsWith("institutional-zone-") ? { mode: proSl.basis, zoneTop: realZone ? roundToPair(spec, realZone.top) : null, zoneBottom: realZone ? roundToPair(spec, realZone.bottom) : null, bufferAtr: profile.zoneBufferAtr } : null,
-      tpMethod: "fixed-risk-multiples-1-2-3",
+      tpMethod: "fixed-risk-multiples-1.6-2.5-4",
       tp1Source: ladder.tp1Source, tp2Source: ladder.tp2Source, tp3Source: ladder.tp3Source,
       tpMultiplier: FIXED_TP1_RISK_MULT,
       tpMultiples: [FIXED_TP1_RISK_MULT, FIXED_TP2_RISK_MULT, FIXED_TP3_RISK_MULT, FIXED_TP3_RISK_MULT],
@@ -1592,14 +1592,14 @@ function buildZoneSignal(args: {
     confidence: finalConfidence,
     score: 85,
     notes: [
-      `${input.timeframe} ${flippedLabel} — ZONE-FIRST v15.1 (MIRRORED, FIXED 1R/2R/3R TP, DEEPEST-LIQUIDITY SL)`,
+      `${input.timeframe} ${flippedLabel} — ZONE-FIRST v15.1 (MIRRORED, FIXED 1.6R/2.5R/4R TP, DEEPEST-LIQUIDITY SL)`,
       `⚠ MIRROR: original ${signalLabel} replaced by ${flippedLabel}`,
       `Zone: ${zone.source} ${zone.type.toUpperCase()} · [${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)}] · formedAt=${zone.formedAt > 0 ? new Date(zone.formedAt * 1000).toISOString() : "unknown"}`,
       `Price position vs zone: ${pricePosition} → original would be ${orderType === "limit" ? "LIMIT" : "STOP"} → MIRRORED to ${flippedOrderType === "limit" ? "LIMIT" : "STOP"}`,
       `Entry = ${entryE} (same as original)`,
       `SL = ${flippedSL} (mirrored from ${stopLossE} · distance ${mirrorSlDistance})`,
-      `TP1 = ${flippedTP1} [1× risk = ${mirrorSlDistance}] · TP2 = ${flippedTP2} [2× risk] · TP3 = ${flippedTP3} [3× risk]`,
-      `R:R = ${flippedRiskReward.join(" / ")} (fixed 1:1 / 1:2 / 1:3)`,
+      `TP1 = ${flippedTP1} [1.6× risk = ${mirrorSlDistance}] · TP2 = ${flippedTP2} [2.5× risk] · TP3 = ${flippedTP3} [4× risk]`,
+      `R:R = ${flippedRiskReward.join(" / ")} (fixed 1:1.6 / 1:2.5 / 1:4)`,
       `Bias: ${biasInfo.bias.toUpperCase()} · alignment=${biasInfo.alignment} · H1=${biasInfo.detail.h1} · H4=${biasInfo.detail.h4}`,
       `Session: ${session}${sessionGood ? " ✓" : " ✗"}`,
       `Confidence: ${baseConfidence} → ${finalConfidence}`,
@@ -1677,7 +1677,7 @@ function buildZoneSignal(args: {
         mirroredFrom: stopLossE,
         mirrorDistance: mirrorSlDistance,
       },
-      tpMethod: "fixed-risk-multiples-1-2-3",
+      tpMethod: "fixed-risk-multiples-1.6-2.5-4",
       tp1Source: ladder.tp1Source,
       tp2Source: ladder.tp2Source,
       tp3Source: ladder.tp3Source,
