@@ -2,13 +2,13 @@
 // VP + SMC + PRICE-ACTION + LIQUIDITY + ORDER-FLOW SNIPER ENGINE
 // v17 — POC-FIRST SNIPER + VP-PRIORITY DIRECTIONAL RETEST
 //   · LIMIT ORDERS ONLY (BUY LIMIT / SELL LIMIT)
-//   · FIXED TP LADDER 1.5R / 3R / 5R
+//   · FIXED TP LADDER 1.8R / 3.2R / 4.0R
 //   · POC VIRTUAL ZONES: POC_SUPPORT (price > POC) / POC_RESISTANCE (price < POC)
 //   · VP CANDIDATES: VAL below market → BUY retest · VAH above → SELL retest · POC either side (tier 0)
-//   · SL = JUST BEYOND THE INVALIDATION EDGE + PER-PAIR BUFFER:
+//   · SL = JUST BEYOND THE INVALIDATION EDGE + PER-PAIR ATR BUFFER:
 //       demand → SL = zone.bottom − slBufferAtr × ATR
 //       supply → SL = zone.top    + slBufferAtr × ATR
-//     slBufferAtr: FX/JPY 2.0 · gold/silver 2.5 · oil/index 2.5 · crypto 3.0 · unknown 2.0
+//     slBufferAtr: FX/JPY 2.0 · gold/silver/oil/index 2.5 · crypto 3.0 · unknown 2.0
 //     (no H4 / M15 / deepest-liquidity scan — invalidation edge + buffer only)
 //   · MTF SNIPER CASCADE: H4/H1 trend → H1/M15 sweep → displacement → MSS → retracement limit
 //   · SCALE-IN LADDER: 3 stacked limit levels (VP-aware: VAL/POC/VAH when present)
@@ -131,14 +131,14 @@ interface SymbolVolProfile {
 }
 
 const DEFAULT_VOL_PROFILE: Record<AssetClass, SymbolVolProfile> = {
-  fx:      { atrMult: 1.0, minStopAtr: 2.0, maxStopAtr: 7.0, tpLadder: [1.5, 3.0, 5.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.0, slBufferAtr: 2.0 },
-  jpy:     { atrMult: 1.0, minStopAtr: 2.0, maxStopAtr: 7.0, tpLadder: [1.5, 3.0, 5.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.0, slBufferAtr: 2.0 },
-  gold:    { atrMult: 1.3, minStopAtr: 2.0, maxStopAtr: 9.0, tpLadder: [1.5, 3.0, 5.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.5, slBufferAtr: 2.5 },
-  silver:  { atrMult: 1.3, minStopAtr: 2.0, maxStopAtr: 9.0, tpLadder: [1.5, 3.0, 5.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.5, slBufferAtr: 2.5 },
-  oil:     { atrMult: 1.2, minStopAtr: 2.0, maxStopAtr: 8.0, tpLadder: [1.5, 3.0, 5.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.5, slBufferAtr: 2.5 },
-  index:   { atrMult: 1.2, minStopAtr: 2.0, maxStopAtr: 8.0, tpLadder: [1.5, 3.0, 5.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.5, slBufferAtr: 2.5 },
-  crypto:  { atrMult: 1.5, minStopAtr: 2.5, maxStopAtr: 10.0, tpLadder: [1.5, 3.0, 5.0], zoneBufferAtr: 2.0, slWickBufferAtr: 3.0, mtfLiquidityBufferAtr: 4.5, slBufferAtr: 3.0 },
-  unknown: { atrMult: 1.0, minStopAtr: 2.0, maxStopAtr: 7.0, tpLadder: [1.5, 3.0, 5.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.0, slBufferAtr: 2.0 },
+  fx:      { atrMult: 1.0, minStopAtr: 2.0, maxStopAtr: 7.0, tpLadder: [1.8, 3.2, 4.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.0, slBufferAtr: 2.0 },
+  jpy:     { atrMult: 1.0, minStopAtr: 2.0, maxStopAtr: 7.0, tpLadder: [1.8, 3.2, 4.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.0, slBufferAtr: 2.0 },
+  gold:    { atrMult: 1.3, minStopAtr: 2.0, maxStopAtr: 9.0, tpLadder: [1.8, 3.2, 4.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.5, slBufferAtr: 2.5 },
+  silver:  { atrMult: 1.3, minStopAtr: 2.0, maxStopAtr: 9.0, tpLadder: [1.8, 3.2, 4.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.5, slBufferAtr: 2.5 },
+  oil:     { atrMult: 1.2, minStopAtr: 2.0, maxStopAtr: 8.0, tpLadder: [1.8, 3.2, 4.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.5, slBufferAtr: 2.5 },
+  index:   { atrMult: 1.2, minStopAtr: 2.0, maxStopAtr: 8.0, tpLadder: [1.8, 3.2, 4.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.5, slBufferAtr: 2.5 },
+  crypto:  { atrMult: 1.5, minStopAtr: 2.5, maxStopAtr: 10.0, tpLadder: [1.8, 3.2, 4.0], zoneBufferAtr: 2.0, slWickBufferAtr: 3.0, mtfLiquidityBufferAtr: 4.5, slBufferAtr: 3.0 },
+  unknown: { atrMult: 1.0, minStopAtr: 2.0, maxStopAtr: 7.0, tpLadder: [1.8, 3.2, 4.0], zoneBufferAtr: 1.5, slWickBufferAtr: 2.5, mtfLiquidityBufferAtr: 3.0, slBufferAtr: 2.0 },
 };
 
 function getVolProfile(spec: PairSpec): SymbolVolProfile {
@@ -160,10 +160,10 @@ const LONG_SL_EXTRA_BUFFER_ATR = 0.0;
 
 const SWING_WICK_LOOKBACK = 20;
 
-const TP1_RISK_MULTIPLIER = 1.5;
+const TP1_RISK_MULTIPLIER = 1.8;
 const TP1_RISK_UPPER_BOUND = 2.5;
-const TP2_RISK_MULTIPLIER = 3.0;
-const TP3_RISK_MULTIPLIER = 5.0;
+const TP2_RISK_MULTIPLIER = 3.2;
+const TP3_RISK_MULTIPLIER = 4.0;
 const WEDGE_LOOKBACK_MIN = 15;
 const WEDGE_LOOKBACK_MAX = 35;
 const SNIPER_MIN_RR = 3.0;
@@ -174,10 +174,10 @@ const SWEEP_LOOKBACK_CANDLES = 30;
 const BOS_LOOKBACK_EVENTS = 3;
 const ORDER_FLOW_CANDLES = 5;
 
-// ===== FIXED TP LADDER — 1.5R / 3R / 5R ==================================
-const FIXED_TP1_RISK_MULT = 1.5;
-const FIXED_TP2_RISK_MULT = 3.0;
-const FIXED_TP3_RISK_MULT = 5.0;
+// ===== FIXED TP LADDER — 1.8R / 3.2R / 4.0R ===============================
+const FIXED_TP1_RISK_MULT = 1.8;
+const FIXED_TP2_RISK_MULT = 3.2;
+const FIXED_TP3_RISK_MULT = 4.0;
 
 // ===== LIQUIDITY DEPTH SCAN — v16.2 ======================================
 const LIQUIDITY_MAX_TF_LOOKBACK = 300;
@@ -675,7 +675,7 @@ function collectUnmitigatedTargets(args: { input: InstitutionalSignalInput; cand
 
 interface TpLadder { tp1: number; tp2: number; tp3: number; tp4: number; tp1Source: string; tp2Source: string; tp3Source: string; }
 
-// ===== FIXED TP LADDER — 1.5R / 3R / 5R ==================================
+// ===== FIXED TP LADDER — 1.8R / 3.2R / 4.0R ===============================
 function buildTpLadder(args: { input: InstitutionalSignalInput; candles: Candle[]; side: "buy" | "sell"; entry: number; risk: number; spec: PairSpec; preferStructural?: boolean; profile: SymbolVolProfile }): TpLadder {
   const { side, entry, risk, spec } = args;
   const dirSign = side === "buy" ? 1 : -1;
@@ -861,20 +861,15 @@ function computeProfessionalSl(args: { direction: "long" | "short"; entry: numbe
   const isLong = direction === "long";
   const entryR = roundToPair(spec, entry);
 
-  // ===== SL = JUST BEYOND THE INVALIDATION EDGE + PER-PAIR BUFFER =====
+  // ===== SL = JUST BEYOND THE INVALIDATION EDGE + PER-PAIR ATR BUFFER =====
   // demand zone → invalidation = zone.bottom → SL = zone.bottom − slBufferAtr × ATR
   // supply zone → invalidation = zone.top    → SL = zone.top    + slBufferAtr × ATR
-  // slBufferAtr comes from profile.slBufferAtr (per asset class — see DEFAULT_VOL_PROFILE):
-  //   FX/JPY 2.0 · gold/silver 2.5 · oil/index 2.5 · crypto 3.0 · unknown 2.0
   if (candidate.zone) {
     const z = candidate.zone;
     const slBufferAtr = profile.slBufferAtr;
     const zoneBuf = atrTf * slBufferAtr;
 
-    const invalidation = isLong
-      ? z.bottom
-      : z.top;
-
+    const invalidation = isLong ? z.bottom : z.top;
     const slRaw = isLong ? invalidation - zoneBuf : invalidation + zoneBuf;
 
     let sl = roundToPair(spec, slRaw);
@@ -900,7 +895,7 @@ function computeProfessionalSl(args: { direction: "long" | "short"; entry: numbe
     };
   }
 
-  // ===== NON-ZONE FALLBACKS (rare — candidates without a zone attached) =====
+  // ===== NON-ZONE FALLBACKS =====
   const lookback = candles.slice(-SWING_WICK_LOOKBACK);
   if (lookback.length >= 5) {
     if (isLong) {
@@ -950,7 +945,6 @@ function computeProfessionalSl(args: { direction: "long" | "short"; entry: numbe
     return { sl, basis, levelsUsed: [{ label: basis, price: anchor, used: true, reason: `retail stop-hunt pool @ ${roundToPair(spec, anchor)} ± ${SL_LIQUIDITY_ATR_MULT}× ATR` }], capped };
   }
 
-  // Final fallback: nearest safe level from candidate.price
   const fallbackSlRaw = isLong ? candidate.price - atrTf * 1.0 : candidate.price + atrTf * 1.0;
   let sl = roundToPair(spec, fallbackSlRaw);
   let capped: ProSlResult["capped"] = "exact";
@@ -1155,7 +1149,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     score: Math.min(100, 60 + Math.min(candidate.score, 6) * 10),
     scaleEntries,
     notes: [
-      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v17 (SL = invalidation edge, LIMIT ONLY)`,
+      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v17 (TP 1.8R/3.2R/4.0R · SL invalidation edge + ATR buffer)`,
       `Bias: ${bias.toUpperCase()} · alignment=${biasInfo.alignment} (${biasInfo.source})`,
       `Asset class: ${spec.cls} · vol profile: atrMult=${profile.atrMult} · minStop=${profile.minStopAtr} · maxStop=${profile.maxStopAtr} · slBuffer=${profile.slBufferAtr} · zoneBuf=${profile.zoneBufferAtr}`,
       `MTF detail: H4=${biasInfo.detail.h4} · H1=${biasInfo.detail.h1} · M15=${biasInfo.detail.m15} · M5=${biasInfo.detail.m5}`,
@@ -1211,7 +1205,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
       slAnchor: { mode: proSl.basis, zoneTop: realZone ? roundToPair(spec, realZone.top) : null, zoneBottom: realZone ? roundToPair(spec, realZone.bottom) : null, bufferAtr: profile.slBufferAtr },
       scaleEntries,
       mtfCascade,
-      tpMethod: "fixed-risk-multiples-1.5-3-5",
+      tpMethod: "fixed-risk-multiples-1.8-3.2-4.0",
       tp1Source: ladder.tp1Source, tp2Source: ladder.tp2Source, tp3Source: ladder.tp3Source,
       tpMultiplier: FIXED_TP1_RISK_MULT,
       tpMultiples: [FIXED_TP1_RISK_MULT, FIXED_TP2_RISK_MULT, FIXED_TP3_RISK_MULT, FIXED_TP3_RISK_MULT],
@@ -1478,7 +1472,7 @@ function buildZoneSignal(args: {
     score: gate.confirmed ? 85 : 70,
     scaleEntries,
     notes: [
-      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v17 (ZONE-FIRST + POC RETEST, LIMIT ONLY)`,
+      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v17 (ZONE-FIRST + POC RETEST · TP 1.8R/3.2R/4.0R)`,
       `Bias: ${biasInfo.bias.toUpperCase()} · alignment=${biasInfo.alignment} (${biasInfo.source})`,
       `Zone: ${zone.type} [${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)}] · source=${zone.source}${isPocZone ? " ← POC retest (mitigation bypassed)" : ""}`,
       `Asset class: ${spec.cls} · vol profile: atrMult=${profile.atrMult} · minStop=${profile.minStopAtr} · maxStop=${profile.maxStopAtr} · slBuffer=${profile.slBufferAtr} · zoneBuf=${profile.zoneBufferAtr}`,
@@ -1524,7 +1518,7 @@ function buildZoneSignal(args: {
       sniperMSS: gate.structureShifted ? { direction: gate.structureShiftDirection, brokenLevel: gate.structureBrokenLevel } : null,
       mtfCascade,
       scaleEntries,
-      tpMethod: "fixed-risk-multiples-1.5-3-5",
+      tpMethod: "fixed-risk-multiples-1.8-3.2-4.0",
       tp1Source: ladder.tp1Source, tp2Source: ladder.tp2Source, tp3Source: ladder.tp3Source,
       tpMultiplier: FIXED_TP1_RISK_MULT,
       tpMultiples: [FIXED_TP1_RISK_MULT, FIXED_TP2_RISK_MULT, FIXED_TP3_RISK_MULT, FIXED_TP3_RISK_MULT],
