@@ -1101,8 +1101,10 @@ function computeProfessionalSl(args: { direction: "long" | "short"; entry: numbe
     const liqCandidates = collectDeepestLiquidityBehindZone({ direction, zone: z, input, atrTf });
 
     if (liqCandidates.length > 0) {
-      const sorted = liqCandidates.slice().sort((a, b) => (isLong ? a.price - b.price : b.price - a.price));
-      const deepest = sorted[0];
+     const nonH4 = liqCandidates.filter((c) => c.tf !== "H4");
+const pool = nonH4.length ? nonH4 : liqCandidates;
+const sorted = pool.slice().sort((a, b) => (isLong ? a.price - b.price : b.price - a.price));
+const deepest = sorted[0];
 
       let slRaw: number;
       if (deepest.kind === "zone-edge") {
@@ -1709,7 +1711,7 @@ function buildZoneSignal(args: {
     price: isDemand ? zone.top : zone.bottom,
     side, concepts: new Set<ConceptTag>(["sd"]),
     sources: [zone.source], score: 0, freshnessPenalty: 0,
-    zone: { type: zone.type, top: zone.top, bottom: zone.bottom, formedAt: zone.formedAt, source: "sdZones" },
+       zone: { type: zone.type, top: zone.top, bottom: zone.bottom, formedAt: zone.formedAt, source: (zone.source === "POC_SUPPORT" || zone.source === "POC_RESISTANCE" ? zone.source : "sdZones") as RealZoneSource },
     liquiditySide: null, sniperWedge: null, vpKind: null,
   };
 
