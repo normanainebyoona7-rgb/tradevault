@@ -5,9 +5,11 @@
 //   · FIXED TP LADDER 1.5R / 3R / 5R (stretches to HTF liquidity)
 //   · POC VIRTUAL ZONES: POC_SUPPORT (price > POC) / POC_RESISTANCE (price < POC)
 //   · VP CANDIDATES: VAL below market → BUY retest · VAH above → SELL retest · POC either side (tier 0)
+//   · POC/VP SL: tight M5-local anchor (nearest M5 swing / nearest M5 liquidity / POC-HVN band edge / last M5 wick)
+//                — NOT the 300-bar deepest liquidity (that stays for wide S&D zones only)
 //   · MTF SNIPER CASCADE: H4/H1 trend → H1/M15 sweep → displacement → MSS → retracement limit
 //   · SCALE-IN LADDER: 3 stacked limit levels (VP-aware: VAL/POC/VAH when present)
-//   · DEEP-LIQUIDITY SL ANCHOR across TF/M5/M15/H1/H4 + overlays + pools (+ 3.0× ATR buffer)
+//   · DEEP-LIQUIDITY SL ANCHOR for zone entries across TF/M5/M15/H1/H4 + overlays + pools (+ 3.0× ATR buffer)
 //   · minStopAtr 2.0 (FX/gold), 2.5 (crypto); maxStopAtr 8.0–10.0
 
 import type { Candle } from "@/lib/data/candles";
@@ -186,7 +188,7 @@ const SNIPER_STRUCTURE_LOOKBACK = 10;
 // ===== SCALE-IN LADDER ====================================================
 const SCALE_ENTRY_COUNT = 3;
 
-type RealZoneSource = "sdZones" | "smcSupplyDemand" | "internalOB" | "swingOB";
+type RealZoneSource = "sdZones" | "smcSupplyDemand" | "internalOB" | "swingOB" | "POC_SUPPORT" | "POC_RESISTANCE";
 interface RealZone { type: "demand" | "supply"; top: number; bottom: number; formedAt: number; source: RealZoneSource; obTier?: "internal" | "swing"; }
 
 type ConceptTag =
@@ -596,7 +598,6 @@ function pickSniperLevel(args: { candidates: CandidateLevel[]; currentPrice: num
   const sorter = (a: CandidateLevel, b: CandidateLevel) => {
     const at = candidateTier(a, currentAtr, currentPrice); const bt = candidateTier(b, currentAtr, currentPrice);
     if (at !== bt) return at - bt;
-    // Prefer VAL (long) / VAH (short) over bare POC; prefer M15 VP sources
     const vpRank = (x: CandidateLevel) => {
       let r = 0;
       if (x.vpKind === "val" || x.vpKind === "vah") r += 3;
@@ -1022,7 +1023,77 @@ function computeProfessionalSl(args: { direction: "long" | "short"; entry: numbe
   const isLong = direction === "long";
   const entryR = roundToPair(spec, entry);
 
-  // ===== v16.2 PRIMARY ANCHOR — DEEPEST LIQUIDITY BEHIND ZONE =====
+  // ===== v17: POC / VP retest — TIGHT M5-LOCAL SL (NOT deepest-liquidity) =====
+  // POC/VP entries sit ON the level on M5. The deepest-liquidity scan is for wide
+  // S&D zones only — for POC/VP we anchor to the NEAREST M5 structure/liquidity
+  // behind the entry so the stop is tight (not a 300-bar-ago swing).
+  const isPocOrVpEntry =
+    (candidate.zone && (candidate.zone.source === "POC_SUPPORT" || candidate.zone.source === "POC_RESISTANCE")) ||
+    isVpCandidate(candidate);
+
+  if (isPocOrVpEntry) {
+    const wantPoolSide = isLong ? "sell_side" : "buy_side";
+    const localBehind = (price: number) => (isLong ? price < entry : price > entry);
+
+    const bandAnchor: number | null = candidate.zone
+      ? (isLong
+          ? (candidate.zone.type === "demand" ? candidate.zone.bottom : candidate.zone.top)
+          : (candidate.zone.type === "supply" ? candidate.zone.top : candidate.zone.bottom))
+      : null;
+
+    const m5 = (input?.candles ?? candles).slice(-SWING_WICK_LOOKBACK);
+    let swingAnchor: number | null = null;
+    if (m5.length >= 3) {
+      if (isLong) {
+        const lows = m5.map((c) => c.low).filter((p) => p < entry);
+        if (lows.length) swingAnchor = Math.max(...lows);
+      } else {
+        const highs = m5.map((c) => c.high).filter((p) => p > entry);
+        if (highs.length) swingAnchor = Math.min(...highs);
+      }
+    }
+
+    let poolAnchor: number | null = null;
+    if (mtfLiquidity && mtfLiquidity.length) {
+      const near = mtfLiquidity
+        .filter((p) => p.side === wantPoolSide && localBehind(p.price))
+        .map((p) => p.price)
+        .sort((a, b) => Math.abs(a - entry) - Math.abs(b - entry));
+      if (near.length) poolAnchor = near[0];
+    }
+
+    const lastCandle = (input?.candles ?? candles).slice(-1)[0];
+    const wickAnchor: number | null = lastCandle ? (isLong ? lastCandle.low : lastCandle.high) : null;
+
+    type AnchorPick = { label: string; price: number; reason: string; buffer: number };
+    const picks: AnchorPick[] = [];
+    if (swingAnchor != null && localBehind(swingAnchor)) picks.push({ label: "m5-nearest-swing", price: swingAnchor, reason: `nearest M5 swing ${isLong ? "low" : "high"} behind entry`, buffer: profile.slWickBufferAtr });
+    if (poolAnchor != null && localBehind(poolAnchor)) picks.push({ label: "m5-nearest-liquidity", price: poolAnchor, reason: `nearest ${wantPoolSide} liquidity pool behind entry`, buffer: 0.5 });
+    if (bandAnchor != null && localBehind(bandAnchor)) picks.push({ label: "poc-hvn-band-edge", price: bandAnchor, reason: `POC/HVN band edge (${candidate.zone?.type})`, buffer: profile.zoneBufferAtr });
+    if (wickAnchor != null && localBehind(wickAnchor)) picks.push({ label: "m5-last-candle-wick", price: wickAnchor, reason: `last M5 candle ${isLong ? "low" : "high"}`, buffer: 0.5 });
+
+    const computed = picks.map((p) => {
+      const stopRaw = roundToPair(spec, isLong ? p.price - atrTf * p.buffer : p.price + atrTf * p.buffer);
+      return { ...p, stopRaw, dist: Math.abs(entryR - stopRaw) };
+    }).filter((c) => c.dist > 0);
+
+    let chosen = computed.filter((c) => c.dist >= minStop).sort((a, b) => a.dist - b.dist)[0];
+    if (!chosen && computed.length) chosen = computed.sort((a, b) => b.dist - a.dist)[0];
+
+    if (chosen) {
+      let sl = chosen.stopRaw; let capped: ProSlResult["capped"] = "exact";
+      const dist = Math.abs(entryR - sl);
+      if (dist < minStop) { sl = roundToPair(spec, isLong ? entryR - minStop : entryR + minStop); capped = "minStop floor applied"; }
+      else if (dist > maxStop) { sl = roundToPair(spec, isLong ? entryR - maxStop : entryR + maxStop); capped = "maxStop cap applied"; }
+      const levelsUsed = computed.map((c) => ({
+        label: c.label, price: roundToPair(spec, c.price), stopAfterBuffer: c.stopRaw,
+        used: c === chosen, reason: `${c.reason} — dist=${roundToPair(spec, c.dist)}${c === chosen ? " ← USED" : ""}`,
+      }));
+      return { sl, basis: `poc-vp-${chosen.label}`, levelsUsed, capped };
+    }
+  }
+
+  // ===== v16.2 PRIMARY ANCHOR — DEEPEST LIQUIDITY BEHIND ZONE (for S&D zones) =====
   if (candidate.zone && input) {
     const z = candidate.zone;
     const zoneBuf = atrTf * profile.zoneBufferAtr;
