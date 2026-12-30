@@ -1,7 +1,9 @@
 // src/lib/signal.ts
 // VP + SMC + PRICE-ACTION + LIQUIDITY + ORDER-FLOW SNIPER ENGINE
-// v18 — STRUCTURAL TP LADDER + STRUCTURAL INVALIDATION SL
-//   · LIMIT ORDERS ONLY (BUY LIMIT / SELL LIMIT)
+// v18.1 — STRUCTURAL TP LADDER + STRUCTURAL INVALIDATION SL + ORDER-TYPE FIX
+//   · LIMIT or STOP chosen from ENTRY price vs market:
+//       long  + entry below price → BUY LIMIT · long  + entry above → BUY STOP
+//       short + entry above price → SELL LIMIT · short + entry below → SELL STOP
 //   · STRUCTURAL TP LADDER:
 //       TP1 = nearest opposing M5/M15 structure (S&D / SMC-S&D / FVG / OB / M15-M5 swing)
 //       TP2 = M15 liquidity or swing level beyond TP1
@@ -14,8 +16,8 @@
 //       final SL = anchor ± per-pair slBufferAtr × ATR, capped by minStopAtr / maxStopAtr
 //   · POC VIRTUAL ZONES: POC_SUPPORT (price > POC) / POC_RESISTANCE (price < POC)
 //   · VP CANDIDATES: VAL below market → BUY retest · VAH above → SELL retest · POC either side (tier 0)
-//   · MTF SNIPER CASCADE: H4/H1 trend → H1/M15 sweep → displacement → MSS → retracement limit
-//   · SCALE-IN LADDER: 3 stacked limit levels (VP-aware: VAL/POC/VAH when present)
+//   · MTF SNIPER CASCADE: H4/H1 trend → H1/M15 sweep → displacement → MSS → retracement
+//   · SCALE-IN LADDER: 3 stacked levels (VP-aware: VAL/POC/VAH when present)
 //   · minStopAtr 2.0 (FX/gold), 2.5 (crypto); maxStopAtr 7.0–10.0
 
 import type { Candle } from "@/lib/data/candles";
@@ -287,10 +289,19 @@ function candidateTier(c: CandidateLevel, currentAtr: number, currentPrice: numb
   return 3;
 }
 
-// ===== LIMIT ORDERS ONLY ==================================================
-function orderTypeFor(direction: "long" | "short", _candidatePrice: number, _currentPrice: number): { type: OrderType; label: SignalLabel; side: "buy" | "sell" } {
-  if (direction === "long") return { type: "limit", label: "BUY LIMIT", side: "buy" };
-  return { type: "limit", label: "SELL LIMIT", side: "sell" };
+// ===== ORDER TYPE — LIMIT vs STOP based on entry side of market ===========
+// long  + entry below price → BUY LIMIT
+// long  + entry above price → BUY STOP
+// short + entry above price → SELL LIMIT
+// short + entry below price → SELL STOP
+function orderTypeFor(direction: "long" | "short", candidatePrice: number, currentPrice: number): { type: OrderType; label: SignalLabel; side: "buy" | "sell" } {
+  const EPS = 1e-9;
+  if (direction === "long") {
+    if (candidatePrice < currentPrice - EPS) return { type: "limit", label: "BUY LIMIT", side: "buy" };
+    return { type: "stop", label: "BUY STOP", side: "buy" };
+  }
+  if (candidatePrice > currentPrice + EPS) return { type: "limit", label: "SELL LIMIT", side: "sell" };
+  return { type: "stop", label: "SELL STOP", side: "sell" };
 }
 
 function pushCandidate(cands: CandidateLevel[], currentPrice: number, price: number, concept: ConceptTag, source: string, zone: RealZone | null = null, liquiditySide: "buy_side" | "sell_side" | null = null, sniperWedge: WedgeInfo | null = null, vpKind: "poc" | "vah" | "val" | null = null): void {
@@ -1212,7 +1223,7 @@ function computeProfessionalSl(args: {
       label: anchorLabel || anchorBasis,
       price: roundToPair(spec, anchor!),
       used: true,
-      reason: `${isLong ? "BUY" : "SELL"} LIMIT — invalidation anchor (${anchorBasis}) ± ${profile.slBufferAtr}× ATR (${spec.cls} profile)${m5Refined ? " · M5 refined" : ""}`,
+      reason: `${isLong ? "BUY" : "SELL"} ${"LIMIT/STOP"} — invalidation anchor (${anchorBasis}) ± ${profile.slBufferAtr}× ATR (${spec.cls} profile)${m5Refined ? " · M5 refined" : ""}`,
     },
     ...contextLevels,
   ];
@@ -1332,9 +1343,8 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
   const { candidate, input, spec, atrTf, tfCandles, biasInfo, mode, profile } = args;
   const { currentPrice, pair } = input; const bias = biasInfo.bias;
   const direction: SignalDirection = bias === "bullish" ? "long" : "short";
-  const oType = orderTypeFor(direction, candidate.price, currentPrice);
-  const orderType: OrderType = oType.type; const signalLabel: SignalLabel = oType.label; const side: "buy" | "sell" = oType.side;
 
+  // Classify candidate tier
   const isLiqPick = isLiquidityCandidate(candidate, atrTf, currentPrice);
   const isSniperPick = isSniperCandidate(candidate);
   const isVpPick = isVpCandidate(candidate);
@@ -1343,6 +1353,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
   const entryBufferAtr = isVpPick ? 0.05 : isSniperPick ? zoneBuf : isLiqPick ? LIQUIDITY_ENTRY_BUFFER_ATR : isZonePick ? zoneBuf : ENTRY_BUFFER_ATR;
   const baseBuffer = atrTf * entryBufferAtr;
 
+  // --- compute entry FIRST ---
   let entryRaw: number;
   const pickedZone = candidate.zone;
   const isSupplyZoneShort = pickedZone && direction === "short" && pickedZone.type === "supply";
@@ -1355,8 +1366,13 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     if (direction === "long") { entryRaw = candidate.price + baseBuffer; }
     else { entryRaw = candidate.price - baseBuffer; }
   }
-
   const entryE = roundToPair(spec, entryRaw);
+
+  // --- decide order type from ACTUAL entry price vs market ---
+  const oType = orderTypeFor(direction, entryE, currentPrice);
+  const orderType: OrderType = oType.type;
+  const signalLabel: SignalLabel = oType.label;
+  const side: "buy" | "sell" = oType.side;
 
   const mtfLiquidity = collectAllTimeframeLiquidity({ input, currentPrice });
   const proSl = computeProfessionalSl({ direction, entry: entryE, atrTf, candidate, overlays: input.overlays, candles: tfCandles, spec, mtfLiquidity, profile, input });
@@ -1404,10 +1420,10 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
   const conceptList = Array.from(candidate.concepts).join(", ") || "none";
   const lowConfluenceWarning = candidate.score < 2 ? "⚠ LOW CONFLUENCE — using nearest available level" : null;
   const entryModeNote = isVpPick
-    ? `Entry mode: VP RETEST LIMIT (vpKind=${candidate.vpKind ?? "vp"} · ${entryBufferAtr}× ATR buffer — sits ON the level)`
+    ? `Entry mode: VP RETEST ${orderType.toUpperCase()} (vpKind=${candidate.vpKind ?? "vp"} · ${entryBufferAtr}× ATR buffer — sits ON the level)`
     : isZonePick && (isSupplyZoneShort || isDemandZoneLong)
-      ? `Entry mode: ZONE-EDGE v18 LIMIT (inside ${pickedZone!.type} @ ${isSupplyZoneShort ? "bottom+" : "top−"}${zoneBuf}× ATR · ${spec.cls} profile)`
-      : `Entry mode: ${isLiqPick ? "LIQUIDITY" : isSniperPick ? "SNIPER-WEDGE" : "GENERIC"} LIMIT @ ${entryBufferAtr}× ATR from candidate`;
+      ? `Entry mode: ZONE-EDGE ${orderType.toUpperCase()} (inside ${pickedZone!.type} @ ${isSupplyZoneShort ? "bottom+" : "top−"}${zoneBuf}× ATR · ${spec.cls} profile)`
+      : `Entry mode: ${isLiqPick ? "LIQUIDITY" : isSniperPick ? "SNIPER-WEDGE" : "GENERIC"} ${orderType.toUpperCase()} @ ${entryBufferAtr}× ATR from candidate`;
 
   return {
     pair, timeframe: input.timeframe, timestamp: lastCandle.time, direction, orderType, signalLabel,
@@ -1416,7 +1432,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     score: Math.min(100, 60 + Math.min(candidate.score, 6) * 10),
     scaleEntries,
     notes: [
-      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v18 (Structural TP: M5/M15 → M15 liq/swing → H1 liq/swing · Structural Invalidation SL)`,
+      `${input.timeframe} ${signalLabel} — MTF VP SNIPER ENGINE v18.1 (Structural TP: M5/M15 → M15 liq/swing → H1 liq/swing · Structural Invalidation SL · Order type from entry side of market)`,
       `Bias: ${bias.toUpperCase()} · alignment=${biasInfo.alignment} (${biasInfo.source})`,
       `Asset class: ${spec.cls} · vol profile: atrMult=${profile.atrMult} · minStop=${profile.minStopAtr} · maxStop=${profile.maxStopAtr} · slBuffer=${profile.slBufferAtr} · zoneBuf=${profile.zoneBufferAtr}`,
       `MTF detail: H4=${biasInfo.detail.h4} · H1=${biasInfo.detail.h1} · M15=${biasInfo.detail.m15} · M5=${biasInfo.detail.m5}`,
@@ -1427,7 +1443,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
       `Confluence score: ${candidate.score} (capped at 6) · concepts: [${conceptList}]`,
       `Sources: ${candidate.sources.join(" | ")}`,
       `ATR(${input.timeframe}) = ${roundToPair(spec, atrTf)} · ATR% = ${(atrTf / currentPrice * 100).toFixed(3)}%`,
-      `Entry = ${entryE} (buffer ${entryBufferAtr}× ATR = ${roundToPair(spec, baseBuffer)})`,
+      `Entry = ${entryE} (buffer ${entryBufferAtr}× ATR = ${roundToPair(spec, baseBuffer)}) · ${orderType.toUpperCase()} (entry ${entryE < currentPrice ? "below" : "above"} currentPrice ${roundToPair(spec, currentPrice)})`,
       `SL = ${stopLossE} · basis=${proSl.basis} · ${proSl.capped}`,
       `SL anchor: ${proSl.levelsUsed.filter((l) => l.used).map((l) => `${l.label}@${l.price}`).join(" | ") || "zone-edge"}`,
       `Scale entries: ${scaleEntries.map((e) => `${e.price}@${e.allocationPct}%`).join(" | ")}`,
@@ -1443,7 +1459,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     ],
     zone: signalZone, fibonacci: fibData, setupStatus: "ready",
     institutional: {
-      engine: "vp-sniper-mtf-atr-bias-locked-v18-structural-tp-sl",
+      engine: "vp-sniper-mtf-atr-bias-locked-v18.1-structural-tp-sl-orderfix",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias,
       biasSource: biasInfo.source, directionLock: `bias ${bias} → ${direction}`,
       mtfAlignment: biasInfo.alignment, mtfDetail: biasInfo.detail,
@@ -1501,10 +1517,15 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
   const { lock, input, spec, atrTf, m15Atr, tfCandles, biasInfo, profile } = args;
   const { currentPrice, pair } = input;
   const direction = lock.direction;
-  const side: "buy" | "sell" = direction === "long" ? "buy" : "sell";
-  const signalLabel: SignalLabel = direction === "long" ? "BUY LIMIT" : "SELL LIMIT";
   const entryE = roundToPair(spec, lock.entry);
   const stopLossE = roundToPair(spec, lock.sl);
+
+  // Decide order type from ACTUAL entry price vs market (in case price moved past the lock)
+  const oType = orderTypeFor(direction, entryE, currentPrice);
+  const orderType: OrderType = oType.type;
+  const signalLabel: SignalLabel = oType.label;
+  const side: "buy" | "sell" = oType.side;
+
   const tp1 = roundToPair(spec, lock.tp1), tp2 = roundToPair(spec, lock.tp2), tp3 = roundToPair(spec, lock.tp3), tp4 = tp3;
   const risk = Math.abs(entryE - stopLossE);
   const riskPips = Math.max(1, Math.round(risk / spec.pipSize));
@@ -1522,20 +1543,20 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
   const lastCandle = tfCandles[tfCandles.length - 1];
   const scaleEntries = buildScaleEntries({ direction, entry: entryE, zone: null, spec, atrTf });
   return {
-    pair, timeframe: input.timeframe, timestamp: lastCandle.time, direction, orderType: "limit", signalLabel,
+    pair, timeframe: input.timeframe, timestamp: lastCandle.time, direction, orderType, signalLabel,
     entry: entryE, stopLoss: stopLossE, takeProfit1: tp1, takeProfit2: tp2, takeProfit3: tp3, takeProfit4: tp4,
     riskPips, rewardPips, riskReward, confidence: "MEDIUM", score: 70, scaleEntries,
     notes: [
       `${input.timeframe} ${signalLabel} — LOCKED from previous signal (tier=${lock.tier})`,
       `Bias: ${biasInfo.bias.toUpperCase()} · alignment=${biasInfo.alignment}`,
-      `Entry = ${entryE} · SL = ${stopLossE} · risk = ${roundToPair(spec, risk)}`,
+      `Entry = ${entryE} · SL = ${stopLossE} · risk = ${roundToPair(spec, risk)} · order=${orderType.toUpperCase()}`,
       `TP1 = ${tp1} · TP2 = ${tp2} · TP3 = ${tp3}`,
       `R:R = ${riskReward.join(" / ")}`,
     ],
     zone: null, fibonacci: fibData, setupStatus: "locked",
     institutional: {
-      engine: "vp-sniper-mtf-atr-bias-locked-v18-structural-tp-sl",
-      timeframe: input.timeframe, side, signalLabel, orderType: "limit", direction, bias: biasInfo.bias,
+      engine: "vp-sniper-mtf-atr-bias-locked-v18.1-structural-tp-sl-orderfix",
+      timeframe: input.timeframe, side, signalLabel, orderType, direction, bias: biasInfo.bias,
       biasSource: biasInfo.source, mtfAlignment: biasInfo.alignment,
       pickMode: "previous-signal-lock", entryTier: lock.tier,
       lock, atrTf: roundToPair(spec, atrTf), m15Atr: roundToPair(spec, m15Atr),
@@ -1636,16 +1657,18 @@ function buildZoneSignal(args: {
   const zoneBuf = atrTf * profile.zoneBufferAtr;
   const isDemand = zone.type === "demand";
   const direction: SignalDirection = isDemand ? "long" : "short";
-  const side: "buy" | "sell" = isDemand ? "buy" : "sell";
 
   const entryRaw = isDemand ? zone.top - zoneBuf : zone.bottom + zoneBuf;
   const entryE = roundToPair(spec, entryRaw);
 
-  const orderType: OrderType = "limit";
-  const signalLabel: SignalLabel = isDemand ? "BUY LIMIT" : "SELL LIMIT";
-
+  // Zone signals are retest-only: skip if entry is on the wrong side
   if (isDemand && entryE >= currentPrice) return null;
   if (!isDemand && entryE <= currentPrice) return null;
+
+  const oType = orderTypeFor(direction, entryE, currentPrice);
+  const orderType: OrderType = oType.type;
+  const signalLabel: SignalLabel = oType.label;
+  const side: "buy" | "sell" = oType.side;
 
   const zoneSource: RealZoneSource =
     zone.source === "POC_SUPPORT" || zone.source === "POC_RESISTANCE"
@@ -1706,10 +1729,10 @@ function buildZoneSignal(args: {
     entry: entryE, stopLoss: stopLossE, takeProfit1: tp1, takeProfit2: tp2, takeProfit3: tp3, takeProfit4: tp4,
     riskPips, rewardPips, riskReward, confidence: "MEDIUM", score: 70, scaleEntries,
     notes: [
-      `${input.timeframe} ${signalLabel} — v18 ZONE SIGNAL (${zone.source})`,
+      `${input.timeframe} ${signalLabel} — v18.1 ZONE SIGNAL (${zone.source})`,
       `Bias: ${biasInfo.bias.toUpperCase()} · alignment=${biasInfo.alignment}`,
       `Zone: ${zone.type} [${roundToPair(spec, zone.bottom)} – ${roundToPair(spec, zone.top)}]`,
-      `Entry = ${entryE} · SL = ${stopLossE} (basis=${proSl.basis} · ${proSl.capped})`,
+      `Entry = ${entryE} · SL = ${stopLossE} (basis=${proSl.basis} · ${proSl.capped}) · order=${orderType.toUpperCase()}`,
       `TP1 = ${tp1} [${ladder.tp1Source}]`,
       `TP2 = ${tp2} [${ladder.tp2Source}]`,
       `TP3 = ${tp3} [${ladder.tp3Source}]`,
@@ -1717,7 +1740,7 @@ function buildZoneSignal(args: {
     ],
     zone: signalZone, fibonacci: fibData, setupStatus: "ready",
     institutional: {
-      engine: "vp-sniper-mtf-atr-bias-locked-v18-structural-tp-sl",
+      engine: "vp-sniper-mtf-atr-bias-locked-v18.1-structural-tp-sl-orderfix",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias: biasInfo.bias,
       biasSource: biasInfo.source, mtfAlignment: biasInfo.alignment,
       pickMode: "zone-scan", entryTier: zone.source,
