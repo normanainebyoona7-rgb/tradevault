@@ -1,14 +1,15 @@
 // src/app/api/analyze-chart/route.ts
 // POST /api/analyze-chart
 //
-// v7 — adds a per-(pair:timeframe:bias) signal lock so the order level does
-// not move on re-analyze within the same setup.
-//   • lock is stored in memory (per server process)
-//   • lock TTL = 15 min
-//   • lock is invalidated when bias flips, price crosses SL, or TTL expires
-//   • when lock is valid, previousSignal is forwarded to the engine and the
-//     locked signal is returned with the same entry/SL/TP1/TP2/TP3
-//   • when lock is invalid, the engine recomputes and a new lock is stored
+// v19.2.1 — sticky signal lock:
+//   · lock stored in memory per (pair:timeframe:bias)
+//   · lock TTL 60 min (v19.2's internal isLockStillValid has no age expiry;
+//     this TTL is a sanity ceiling to prevent orphaned entries on bias flip)
+//   · lock is replayed as previousSignal on next call
+//   · lock cleared only on forceRefresh, bias flip, or price crossing SL
+//   · candidate identity (kind/price/source/mode) stored in lock for traceability
+//   · response.locked reflects whether the returned signal came FROM the lock
+//   · response.lockedAt reflects the lock's original lockedAt timestamp
 
 import { NextResponse } from "next/server";
 import { getCandles } from "@/lib/data/candles";
@@ -21,8 +22,6 @@ import {
   type PreviousSignalLock,
 } from "@/lib/signal";
 import { detectMarketStructure } from "@/lib/market-structure";
-
-// ===== FETCH HELPERS =======================================================
 
 async function safeCandles(pair: string, tf: string, limit: number) {
   try {
@@ -43,16 +42,9 @@ async function safeOverlays(pair: string, candles: any[]) {
 }
 
 // ===== SIGNAL LOCK CACHE ==================================================
-// Keyed by pair:timeframe:bias. TTL 15 min. Per server process — fine for a
-// single-instance deployment. If you scale horizontally, replace with Redis
-// or a DB table; the interface (get/set/clear) stays the same.
+const LOCK_TTL_MS = 60 * 60 * 1000;
 
-const LOCK_TTL_MS = 15 * 60 * 1000;
-
-type LockEntry = {
-  lock: PreviousSignalLock;
-  createdAt: number;
-};
+type LockEntry = { lock: PreviousSignalLock; createdAt: number };
 
 const lockStore: Map<string, LockEntry> = (globalThis as any).__signalLocks ?? new Map();
 (globalThis as any).__signalLocks = lockStore;
@@ -85,34 +77,23 @@ function clearLock(pair: string, timeframe: string, bias: "bullish" | "bearish")
 
 export async function POST(req: Request) {
   let body: any = {};
-  try {
-    body = await req.json();
-  } catch {
-    body = {};
-  }
+  try { body = await req.json(); } catch { body = {}; }
 
   const pair = String(body?.pair ?? "EUR/USD");
   const timeframe: AnalysisTimeframe = (body?.timeframe ?? "5m") as AnalysisTimeframe;
   const sniperMode: SniperMode = body?.sniperMode === "strict" ? "strict" : "scoring";
   const forceRefresh: boolean = body?.forceRefresh === true;
 
-  // ---- Current TF candles first ----
   const candles = await safeCandles(pair, timeframe, 400);
   if (candles.length < 20) {
     return NextResponse.json(
-      {
-        status: "neutral",
-        message: `Not enough candle data for ${pair} ${timeframe}.`,
-        pair,
-        timeframe,
-      },
+      { status: "neutral", message: `Not enough candle data for ${pair} ${timeframe}.`, pair, timeframe },
       { status: 200 },
     );
   }
 
   const currentPrice = candles[candles.length - 1].close;
 
-  // ---- Parallel fetch the 3 higher-TF candle arrays + current-TF overlays ----
   const [h1Candles, m15Candles, h4Candles, overlays] = await Promise.all([
     safeCandles(pair, "1H", 300),
     safeCandles(pair, "15m", 200),
@@ -129,9 +110,7 @@ export async function POST(req: Request) {
   const h4Structure = h4Candles.length >= 20 ? detectMarketStructure(h4Candles) : undefined;
 
   const mtf: MTFContext = {
-    h4Structure,
-    h1Structure,
-    m15Structure,
+    h4Structure, h1Structure, m15Structure,
     m15StructureFull: m15Structure,
     m15Zones: m15Overlays?.sdZones ?? [],
     fvgs: m15Overlays?.fvgs ?? overlays?.fvgs ?? [],
@@ -143,21 +122,12 @@ export async function POST(req: Request) {
     m15LiquidityZones: (m15Overlays as any)?.liquidityZones ?? [],
   };
 
-  // ---- v7: check the lock for this pair/tf/bias ----
-  // We need the bias before we know which lock key to use. Run a fast bias
-  // resolve by calling the engine once without a lock, then see if a valid
-  // lock already exists for that bias.
+  // ---- First pass: no lock, to resolve bias + a fallback signal ----
   const firstPass = buildInstitutionalSignal({
-    pair,
-    timeframe,
-    candles,
+    pair, timeframe, candles,
     overlays: overlays ?? ({} as any),
-    currentPrice,
-    mtf,
-    h4Candles,
-    h1Candles,
-    m15Candles,
-    m5Candles,
+    currentPrice, mtf,
+    h4Candles, h1Candles, m15Candles, m5Candles,
     m15Overlays: m15Overlays ?? undefined,
     m5Overlays: m5Overlays ?? undefined,
     sniperMode,
@@ -165,37 +135,24 @@ export async function POST(req: Request) {
   });
 
   const bias = (firstPass.setup?.institutional as any)?.bias as "bullish" | "bearish" | undefined;
-  if (!bias) {
-    // No valid bias at all — return whatever the engine said
-    if (!firstPass.setup) {
-      return NextResponse.json(
-        {
-          status: "neutral",
-          message: firstPass.reason || "No valid OB setup.",
-          notes: firstPass.notes ?? [],
-          pair,
-          timeframe,
-        },
-        { status: 200 },
-      );
-    }
+
+  if (!firstPass.setup && !bias) {
+    return NextResponse.json(
+      { status: "neutral", message: firstPass.reason || "No valid OB setup.", notes: firstPass.notes ?? [], pair, timeframe },
+      { status: 200 },
+    );
   }
 
+  // ---- Look up existing lock (unless forceRefresh) ----
   const existingLock = bias && !forceRefresh ? getLock(pair, timeframe, bias) : null;
 
-  // ---- If a lock exists, run the engine with the lock — it will return the locked signal ----
+  // ---- Second pass with lock (if any) — engine returns locked signal ----
   const result = existingLock
     ? buildInstitutionalSignal({
-        pair,
-        timeframe,
-        candles,
+        pair, timeframe, candles,
         overlays: overlays ?? ({} as any),
-        currentPrice,
-        mtf,
-        h4Candles,
-        h1Candles,
-        m15Candles,
-        m5Candles,
+        currentPrice, mtf,
+        h4Candles, h1Candles, m15Candles, m5Candles,
         m15Overlays: m15Overlays ?? undefined,
         m5Overlays: m5Overlays ?? undefined,
         sniperMode,
@@ -203,8 +160,12 @@ export async function POST(req: Request) {
       })
     : firstPass;
 
-  // ---- If we got a fresh signal (not locked), store the lock ----
-  if (result.setup && !(result.setup.institutional as any)?.locked && bias) {
+  // ---- Detect whether the returned signal came FROM the lock ----
+  const inst: any = result.setup?.institutional ?? {};
+  const isFromLock = !!(inst.lock || inst.locked === true || inst.sticky === true);
+
+  // ---- Store a fresh lock ONLY when the signal was NOT from the lock ----
+  if (result.setup && !isFromLock && bias) {
     const s = result.setup;
     const freshLock: PreviousSignalLock = {
       entry: s.entry,
@@ -214,61 +175,45 @@ export async function POST(req: Request) {
       tp3: s.takeProfit3,
       direction: s.direction,
       bias,
-      tier: String((s.institutional as any)?.entryTier ?? "other"),
+      tier: String(inst.candidateKind ?? inst.entryTier ?? "other"),
       lockedAt: Date.now(),
+      candidateKind: inst.candidateKind,
+      candidatePrice: inst.candidateLevel ?? inst.candidatePrice,
+      candidateSource: inst.candidateSource,
+      pickMode: inst.pickMode,
     };
     setLock(pair, timeframe, freshLock);
   }
 
-  // ---- If price crossed SL on the locked signal, clear the lock so next call recomputes ----
+  // ---- If price crossed SL on the locked signal, clear the lock ----
   if (existingLock) {
-    if (
+    const slHit =
       (existingLock.direction === "long" && currentPrice <= existingLock.sl) ||
-      (existingLock.direction === "short" && currentPrice >= existingLock.sl)
-    ) {
+      (existingLock.direction === "short" && currentPrice >= existingLock.sl);
+    if (slHit) {
       clearLock(pair, timeframe, existingLock.bias);
+      console.warn(`[analyze-chart] lock cleared — price ${currentPrice} crossed SL ${existingLock.sl} (${existingLock.direction})`);
     }
   }
 
   if (!result.setup) {
     return NextResponse.json(
-      {
-        status: "neutral",
-        message: result.reason || "No valid OB setup.",
-        notes: result.notes ?? [],
-        pair,
-        timeframe,
-      },
+      { status: "neutral", message: result.reason || "No valid OB setup.", notes: result.notes ?? [], pair, timeframe },
       { status: 200 },
     );
   }
 
-  // ---- Response mapper (same field names the chart reads) ----
   const mapSignal = (s: any) => ({
     setupId: `${pair}-${timeframe}-${s.direction}-${s.timestamp}`,
-    pair: s.pair,
-    timeframe: s.timeframe,
-    timestamp: s.timestamp,
-    direction: s.direction,
-    orderType: s.orderType,
-    signalLabel: s.signalLabel,
-    entryPrice: s.entry,
-    stopLossPrice: s.stopLoss,
-    takeProfit1Price: s.takeProfit1,
-    takeProfit2Price: s.takeProfit2,
-    takeProfit3Price: s.takeProfit3,
-    takeProfit4Price: s.takeProfit4,
-    riskPips: s.riskPips,
-    rewardPips: s.rewardPips,
-    riskReward: s.riskReward,
-    confidence: s.confidence,
-    confidenceScore: s.score,
-    score: s.score,
-    notes: s.notes,
-    zone: s.zone,
-    fibonacci: s.fibonacci,
-    institutional: s.institutional,
-    setupStatus: s.setupStatus,
+    pair: s.pair, timeframe: s.timeframe, timestamp: s.timestamp,
+    direction: s.direction, orderType: s.orderType, signalLabel: s.signalLabel,
+    entryPrice: s.entry, stopLossPrice: s.stopLoss,
+    takeProfit1Price: s.takeProfit1, takeProfit2Price: s.takeProfit2,
+    takeProfit3Price: s.takeProfit3, takeProfit4Price: s.takeProfit4,
+    riskPips: s.riskPips, rewardPips: s.rewardPips, riskReward: s.riskReward,
+    confidence: s.confidence, confidenceScore: s.score, score: s.score,
+    notes: s.notes, zone: s.zone, fibonacci: s.fibonacci,
+    institutional: s.institutional, setupStatus: s.setupStatus,
   });
 
   const allSetups: any[] = Array.isArray((result as any).setups) ? (result as any).setups : [result.setup];
@@ -286,8 +231,8 @@ export async function POST(req: Request) {
       signals: mappedSignals,
       demandSignal: buySetup ? mapSignal(buySetup) : null,
       supplySignal: sellSetup ? mapSignal(sellSetup) : null,
-      locked: !!(result.setup?.institutional as any)?.locked,
-      lockedAt: (result.setup?.institutional as any)?.lockedAt ?? null,
+      locked: isFromLock,
+      lockedAt: isFromLock ? (inst.lock?.lockedAt ?? inst.lockedAt ?? null) : null,
       mtf: {
         m15Zones: mtf.m15Zones,
         m15PremiumDiscount: mtf.m15PremiumDiscount,
@@ -303,8 +248,7 @@ export async function POST(req: Request) {
         h4Trend: (mtf.h4Structure as any)?.trend ?? "neutral",
         m15Trend: (mtf.m15Structure as any)?.trend ?? "neutral",
       },
-      pair,
-      timeframe,
+      pair, timeframe,
     },
     { status: 200 },
   );
