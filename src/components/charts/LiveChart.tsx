@@ -87,28 +87,28 @@ function trendDot(t: string | undefined | null): string {
   return "bg-slate-500";
 }
 
-// v19 — pure PA + VP tier labels
 function tierLabel(t: string | undefined | null): string {
   const v = String(t ?? "other").toLowerCase();
-  if (v.includes("liquidity")) return "LIQUIDITY SWEEP";
-  if (v.includes("vp_poc") || v.includes("vp-poc")) return "VP POC";
-  if (v.includes("vp_vah") || v.includes("vp-vah")) return "VP VAH";
-  if (v.includes("vp_val") || v.includes("vp-val")) return "VP VAL";
-  if (v.includes("vp_") || v.includes("vp-")) return "VP";
-  if (v.includes("swing")) return "SWING";
-  if (v.includes("sniper")) return "SNIPER";
+  if (v === "sniper-wedge") return "SNIPER WEDGE";
+  if (v === "liquidity-sweep") return "LIQUIDITY SWEEP";
+  if (v === "zone") return "ZONE";
   return "OTHER";
 }
 
 function tierClass(t: string | undefined | null): string {
   const v = String(t ?? "other").toLowerCase();
-  if (v.includes("liquidity")) return "border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300";
-  if (v.includes("vp_") || v.includes("vp-")) return "border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300";
-  if (v.includes("swing")) return "border-indigo-500/50 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300";
-  if (v.includes("sniper")) return "border-violet-500/50 bg-violet-500/10 text-violet-700 dark:text-violet-300";
+  if (v === "sniper-wedge") return "border-violet-500/50 bg-violet-500/10 text-violet-700 dark:text-violet-300";
+  if (v === "liquidity-sweep") return "border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300";
+  if (v === "zone") return "border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
   return "border-border bg-muted text-muted-foreground";
 }
 
+/**
+ * Normalise the institutional zone rectangle so `top` is always the higher
+ * price and `bottom` the lower. This mirrors what signal.ts writes into
+ * `signalZone` and guarantees LiveChart draws the exact same box that
+ * computeProfessionalSl anchors the stop loss to.
+ */
 function normaliseZone(zone: any): { top: number; bottom: number; type: "demand" | "supply" } | null {
   if (!zone) return null;
   const t = Number(zone.top);
@@ -252,6 +252,7 @@ export function LiveChart({
     const theme = palette();
     const pairForLabels = activeSetupRef.current[0]?.pair || selectedPair;
 
+    // v8 fix: tag stacking direction — away from entry, so TP tags never cross SL/entry tags
     const placedTags: number[] = [];
     const pickTagY = (yCenter: number, stackDir: "up" | "down", minGap = 14): number => {
       let y = yCenter - 9;
@@ -340,22 +341,7 @@ export function LiveChart({
             bar.style.pointerEvents = "none"; host.appendChild(bar);
           }
         }
-
-        const hvnBands: any[] = Array.isArray(vp.hvnBands) ? vp.hvnBands : [];
-        const lvnBands: any[] = Array.isArray(vp.lvnBands) ? vp.lvnBands : [];
-        for (const hb of hvnBands) {
-          const t = Number(hb?.top), b = Number(hb?.bottom);
-          if (!Number.isFinite(t) || !Number.isFinite(b) || t <= b) continue;
-          drawBox(t, b, 0, Math.max(40, right * 0.06), "rgba(16,185,129,0.10)", "rgba(16,185,129,0.55)", { dashed: true, label: "HVN", labelColor: "#059669" });
-        }
-        for (const lb of lvnBands) {
-          const t = Number(lb?.top), b = Number(lb?.bottom);
-          if (!Number.isFinite(t) || !Number.isFinite(b) || t <= b) continue;
-          drawBox(t, b, 0, Math.max(40, right * 0.06), "rgba(245,158,11,0.10)", "rgba(245,158,11,0.55)", { dashed: true, label: "LVN", labelColor: "#b45309" });
-        }
-        const pocSide: "above" | "below" | undefined = vp.pocSide;
-        const pocArrow = pocSide === "above" ? "▲ above" : pocSide === "below" ? "▼ below" : "";
-        drawHorizontalLine(vp.poc, `POC${pocArrow ? " " + pocArrow : ""}`, "#eab308", false, 2);
+        drawHorizontalLine(vp.poc, "POC", "#eab308", false, 2);
         drawHorizontalLine(vp.vah, "VAH", "#eab308", true, 1);
         drawHorizontalLine(vp.val, "VAL", "#eab308", true, 1);
       }
@@ -373,22 +359,13 @@ export function LiveChart({
       }
     }
 
-    const tfCandles = candlesRef.current;
-    let atrProxy = 0;
-    if (tfCandles.length >= 15) {
-      const s = tfCandles.slice(-15); let t = 0;
-      for (let i = 1; i < s.length; i++) t += Math.max(s[i].high - s[i].low, Math.abs(s[i].high - s[i - 1].close), Math.abs(s[i].low - s[i - 1].close));
-      atrProxy = t / (s.length - 1);
-    }
-    const vpPoc = Number((ov as any)?.volumeProfile?.poc);
-    const pocRetestBand = Number.isFinite(vpPoc) && atrProxy > 0 ? atrProxy * 0.35 : 0;
-
     for (const setup of activeSetupRef.current) {
       if (!Number.isFinite(setup.entryPrice)) continue;
       const isLong = setup.direction === "long";
       const isStop = setup.orderType === "stop";
 
-      // v19: zone is always null — this block is a no-op but kept for future re-adds
+      // ===== v12: institutional rectangle uses the SAME normalised zone that
+      // signal.ts anchors the stop loss to (top >= bottom, same type). =====
       const nz = normaliseZone(setup.zone);
       if (nz) {
         const isDemand = nz.type === "demand";
@@ -396,6 +373,20 @@ export function LiveChart({
         const obBorder = isDemand ? "#059669" : "#e11d48";
         const obLabel = isDemand ? "INSTITUTIONAL DEMAND OB" : "INSTITUTIONAL SUPPLY OB";
         drawBox(nz.top, nz.bottom, 0, right, obFill, obBorder, { dashed: false, label: obLabel });
+
+        // Debug guard: if SL sits INSIDE the rect we log it so we can see any
+        // mismatch between signal.ts and LiveChart immediately.
+        const slP0 = Number(setup.stopLossPrice);
+        if (Number.isFinite(slP0)) {
+          const inside = slP0 > nz.bottom && slP0 < nz.top;
+          if (inside) {
+            // eslint-disable-next-line no-console
+            console.warn(
+              `[LiveChart v12] SL ${slP0} is INSIDE institutional ${nz.type} rect [${nz.bottom}, ${nz.top}] — ` +
+              `entry=${setup.entryPrice} direction=${setup.direction} slBasis=${setup.institutional?.slBasis ?? "?"}`
+            );
+          }
+        }
       }
 
       const entryP = setup.entryPrice; const slP = setup.stopLossPrice;
@@ -407,20 +398,17 @@ export function LiveChart({
         const finalTp = Number.isFinite(tp3) ? tp3 : Number.isFinite(tp2) ? tp2 : tp1;
         if (Number.isFinite(finalTp)) drawBox(Math.max(entryP, finalTp), Math.min(entryP, finalTp), boxLeft, boxWidth, "rgba(56,189,248,0.10)", "#0ea5e9", {});
 
+        // ===== v11 TP TAG FIX =====
         const entryLabel = setup.signalLabel ?? (isLong ? "BUY LIMIT" : "SELL LIMIT");
+
         const stopsStackDir: "up" | "down" = isLong ? "down" : "up";
         drawHorizontalLine(entryP, `${entryLabel}${isStop ? " ▶" : ""}`, isLong ? "#0ea5e9" : "#f43f5e", !isStop, 2.5, boxLeft, boxWidth, "left", true, isStop ? "▶" : undefined, stopsStackDir);
         drawHorizontalLine(slP, "SL", "#dc2626", true, 1.5, boxLeft, boxWidth, "left", true, undefined, stopsStackDir);
 
-        if (Number.isFinite(vpPoc) && pocRetestBand > 0 && Math.abs(entryP - vpPoc) <= pocRetestBand) {
-          drawHorizontalLine(entryP, "POC RETEST", "#eab308", true, 1.0, boxLeft, boxWidth, "left", true, undefined, stopsStackDir);
-        }
-
-        // v19 — TP labels without misleading "2R"/"3R"
         const tpList = [
           { price: tp1, label: "TP1", color: "#10b981", width: 1.6 },
-          { price: tp2, label: "TP2", color: "#34d399", width: 1.3 },
-          { price: tp3, label: "TP3", color: "#6ee7b7", width: 1.0 },
+          { price: tp2, label: "TP2 (2R)", color: "#34d399", width: 1.3 },
+          { price: tp3, label: "TP3 (3R)", color: "#6ee7b7", width: 1.0 },
         ]
           .filter((t) => Number.isFinite(t.price))
           .sort((a, b) => Math.abs(a.price - entryP) - Math.abs(b.price - entryP));
@@ -430,6 +418,7 @@ export function LiveChart({
           const tpStackDir: "up" | "down" = tpAboveEntry ? "up" : "down";
           drawHorizontalLine(t.price, t.label, t.color, true, t.width, boxLeft, boxWidth, "left", true, undefined, tpStackDir);
         }
+        // ===== END v11 TP TAG FIX =====
       }
     }
   }, [selectedPair, analysis]);
@@ -700,19 +689,16 @@ export function LiveChart({
       </div>
 
       <div className="flex flex-wrap items-center gap-2 border-b border-border bg-background/40 px-3 py-2 shrink-0">
-        <span className="text-[10px] font-bold uppercase tracking-wide text-muted-foreground">Bias:</span>
-        {firstSignalInst?.bias && (
-          <span className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2 py-1 text-[10px] font-bold uppercase" title={String(firstSignalInst?.biasSource ?? "")}>
-            <span className={`h-1.5 w-1.5 rounded-full ${trendDot(firstSignalInst.bias)}`} />
-            <span style={{ color: trendColor(firstSignalInst.bias) }}>{String(firstSignalInst.bias ?? "neutral").toUpperCase()}</span>
-            <span className="text-muted-foreground normal-case">· {String(firstSignalInst?.biasSource ?? "").slice(0, 50)}</span>
+        <span className="text-[10px] font-bold uppercase tracking-wide text-muted-foreground">MTF Bias:</span>
+        {[{ tf: "H4", trend: mtfH4 }, { tf: "H1", trend: mtfH1 }, { tf: "M15", trend: mtfM15 }, { tf: "M5", trend: mtfM5 }].map((row) => (
+          <span key={row.tf} className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2 py-1 text-[10px] font-bold uppercase" title={`${row.tf} trend: ${row.trend}`}>
+            <span className={`h-1.5 w-1.5 rounded-full ${trendDot(row.trend)}`} />
+            <span className="text-muted-foreground">{row.tf}</span>
+            <span style={{ color: trendColor(row.trend) }}>{row.trend}</span>
           </span>
-        )}
+        ))}
+        {mtfAlign && (<span className="ml-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-bold uppercase text-muted-foreground">Alignment: {mtfAlign}</span>)}
         {!analysis && (<span className="text-[10px] text-muted-foreground">· analyze to refresh</span>)}
-        {analysis?.locked && (
-          <span className="ml-1 rounded-full border border-violet-500/50 bg-violet-500/10 px-2 py-0.5 text-[10px] font-bold uppercase text-violet-700 dark:text-violet-300" title="Signal held from previous analyze — click Force refresh to recompute">LOCKED</span>
-        )}
-        {mtfAlign && (<span className="ml-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-bold uppercase text-muted-foreground">MTF: {mtfAlign}</span>)}
       </div>
 
       <div className={`relative ${isFullscreen ? "flex-1 min-h-0" : ""}`}>
@@ -729,16 +715,16 @@ export function LiveChart({
       <div className="flex flex-wrap items-center gap-2 border-t border-border bg-surface/60 px-3 py-3 shrink-0">
         <button onClick={handleAnalyze} disabled={!feedFresh || analyzing || loading || !!error || candleCount === 0} className="inline-flex items-center gap-2 rounded-lg bg-brand-gradient px-4 py-2 text-sm font-semibold text-white shadow-glow transition hover:opacity-95 disabled:opacity-60">
           {analyzing ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />}
-          {analyzing ? `Analyzing ${timeframe.toUpperCase()}…` : `Analyze ${timeframe.toUpperCase()} Setup`}
+          {analyzing ? `Analyzing ${timeframe.toUpperCase()}…` : `Analyze ${timeframe.toUpperCase()} OB Setup`}
         </button>
 
-        <button onClick={handleForceRefresh} disabled={!feedFresh || analyzing || loading || !!error || candleCount === 0} title="Force a fresh recompute — bypasses the signal lock" className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-2 text-xs font-semibold text-muted-foreground hover:text-foreground disabled:opacity-50">
+        <button onClick={handleForceRefresh} disabled={!feedFresh || analyzing || loading || !!error || candleCount === 0} title="Force a fresh recompute — bypasses the 15-minute signal lock" className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-2 text-xs font-semibold text-muted-foreground hover:text-foreground disabled:opacity-50">
           <RefreshCw className={`h-3.5 w-3.5 ${analyzing ? "animate-spin" : ""}`} />
           Force refresh
         </button>
 
         <span className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2 py-1.5 text-[11px] font-semibold text-muted-foreground">
-          Entry: {timeframe.toUpperCase()} · Pure PA + VP · Mode: {sniperMode.toUpperCase()}
+          Entry: {timeframe.toUpperCase()} · Trend: MTF (H4/H1/M15/M5) · Mode: {sniperMode.toUpperCase()}
         </span>
 
         {lastUpdate && (
@@ -756,7 +742,7 @@ export function LiveChart({
         <div className="max-h-[600px] overflow-y-auto border-t border-border bg-background px-4 py-4">
           <div className="mb-3 flex items-start justify-between gap-2">
             <div>
-              <h3 className="text-sm font-bold text-foreground">{analysis.pair} · {analysis.timeframe} · PA + VP v19</h3>
+              <h3 className="text-sm font-bold text-foreground">{analysis.pair} · {analysis.timeframe} · MTF VP SNIPER v7</h3>
               <p className="text-xs text-muted-foreground">{analysis.message || "Signal"}</p>
             </div>
             <button onClick={() => { activeSetupRef.current = []; setAnalysis(null); drawBoxesRef.current(); }} className="rounded-md p-1 text-muted-foreground hover:bg-muted"><X className="h-4 w-4" /></button>
@@ -768,6 +754,14 @@ export function LiveChart({
               const conf = String(sig.confidence || "MEDIUM").toUpperCase();
               const confClass = conf === "HIGH" ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : conf === "WEAK" ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300" : "border-border bg-muted text-muted-foreground";
               const inst = sig.institutional || {};
+              const sigMtfAlign = inst.mtfAlignment as string | undefined;
+              const sigMtfDetail = inst.mtfDetail as { h4?: string; h1?: string; m15?: string; m5?: string } | undefined;
+              const htfAligned = inst.htfAligned;
+              const htfCounter = inst.htfCounterTrend;
+              const h1Trend = String(inst.h1Trend || "neutral").toUpperCase();
+              const h4Trend = String(inst.h4Trend || "neutral").toUpperCase();
+              const m15Trend = String(sigMtfDetail?.m15 || (analysis as any)?.mtf?.m15Trend || "neutral").toUpperCase();
+              const m5Trend = String(sigMtfDetail?.m5 || sig.direction || "neutral").toUpperCase();
               const isStop = sig.orderType === "stop";
               const directionLock = inst.directionLock as string | undefined;
               const slBasis = inst.slBasis as string | undefined;
@@ -777,10 +771,8 @@ export function LiveChart({
               const tp3Source = inst.tp3Source as string | undefined;
               const cb = inst.confidenceBreakdown;
               const slLevelsUsed: any[] = Array.isArray(inst.slLevelsUsed) ? inst.slLevelsUsed : [];
-              const entryTier = String(inst.entryTier ?? inst.candidateKind ?? "other");
+              const entryTier = String(inst.entryTier ?? "other");
               const locked = Boolean(inst.locked) || analysis.locked === true;
-              const biasBadge = String(inst.bias ?? "").toUpperCase();
-              const biasSource = String(inst.biasSource ?? "");
 
               return (
                 <div key={`${sig.setupId ?? sig.direction ?? "sig"}-${idx}`} className={`rounded-xl border p-3 ${isLong ? "border-emerald-500/40 bg-emerald-500/5" : "border-rose-500/40 bg-rose-500/5"}`}>
@@ -788,15 +780,21 @@ export function LiveChart({
                     <span className={`text-sm font-extrabold ${isLong ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"}`}>{isLong ? "▲" : "▼"} {sig.signalLabel}</span>
                     <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${isStop ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300" : "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"}`}>{isStop ? "STOP" : "LIMIT"}</span>
                     <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${confClass}`}>{conf}</span>
-                    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${tierClass(entryTier)}`} title={`Candidate kind: ${entryTier}`}>{tierLabel(entryTier)}</span>
+                    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${tierClass(entryTier)}`} title="Entry tier — sniper wedge > liquidity sweep > zone > other">{tierLabel(entryTier)}</span>
                     {locked && (
                       <span className="rounded-full border border-violet-500/50 bg-violet-500/10 px-2 py-0.5 text-[10px] font-bold uppercase text-violet-700 dark:text-violet-300" title="Level held from previous analyze — click Force refresh to recompute">LOCKED</span>
                     )}
-                    {biasBadge && (
-                      <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-bold uppercase text-muted-foreground" title={biasSource}>
-                        Bias: {biasBadge}
-                      </span>
-                    )}
+                    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${htfAligned ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : htfCounter ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300" : "border-border bg-muted text-muted-foreground"}`}>H1: {h1Trend} {htfAligned ? "✓" : htfCounter ? "⚠" : ""}</span>
+                    {sigMtfAlign && (<span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-bold uppercase text-muted-foreground">MTF: {sigMtfAlign}</span>)}
+                  </div>
+
+                  <div className="mb-2 grid grid-cols-4 gap-1.5 rounded-lg border border-border bg-background/60 px-2 py-1.5">
+                    {[{ tf: "H4", trend: h4Trend }, { tf: "H1", trend: h1Trend }, { tf: "M15", trend: m15Trend }, { tf: "M5", trend: m5Trend }].map((row) => (
+                      <div key={row.tf} className="flex flex-col items-center">
+                        <span className="text-[9px] font-semibold uppercase text-muted-foreground">{row.tf}</span>
+                        <span className="text-[11px] font-bold uppercase" style={{ color: trendColor(row.trend) }}>{row.trend}</span>
+                      </div>
+                    ))}
                   </div>
 
                   {directionLock && (<div className="mb-2 text-[10px] font-semibold text-muted-foreground">{directionLock}</div>)}
@@ -804,9 +802,9 @@ export function LiveChart({
                   <div className="grid grid-cols-3 gap-2">
                     <div className="rounded-lg border border-border bg-background px-3 py-2"><div className="text-[10px] font-semibold uppercase text-muted-foreground">Entry</div><div className="text-sm font-bold tabular-nums">{formatPrice(analysis.pair, sig.entryPrice)}</div></div>
                     <div className="rounded-lg border border-border bg-background px-3 py-2"><div className="text-[10px] font-semibold uppercase text-muted-foreground">Stop Loss</div><div className="text-sm font-bold tabular-nums text-rose-600">{formatPrice(analysis.pair, sig.stopLossPrice)}</div></div>
-                    <div className="rounded-lg border border-border bg-background px-3 py-2"><div className="text-[10px] font-semibold uppercase text-muted-foreground">TP1 · M5/M15 structure</div><div className="text-sm font-bold tabular-nums text-emerald-600">{formatPrice(analysis.pair, sig.takeProfit1Price)}</div></div>
-                    <div className="rounded-lg border border-border bg-background px-3 py-2"><div className="text-[10px] font-semibold uppercase text-muted-foreground">TP2 · M15 liq/swing</div><div className="text-sm font-bold tabular-nums text-emerald-500">{sig.takeProfit2Price != null ? formatPrice(analysis.pair, sig.takeProfit2Price) : "—"}</div></div>
-                    <div className="rounded-lg border border-border bg-background px-3 py-2"><div className="text-[10px] font-semibold uppercase text-muted-foreground">TP3 · H1 liq/swing</div><div className="text-sm font-bold tabular-nums text-emerald-400">{sig.takeProfit3Price != null ? formatPrice(analysis.pair, sig.takeProfit3Price) : "—"}</div></div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2"><div className="text-[10px] font-semibold uppercase text-muted-foreground">TP1 (1.5R or structural)</div><div className="text-sm font-bold tabular-nums text-emerald-600">{formatPrice(analysis.pair, sig.takeProfit1Price)}</div></div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2"><div className="text-[10px] font-semibold uppercase text-muted-foreground">TP2 (2R)</div><div className="text-sm font-bold tabular-nums text-emerald-500">{sig.takeProfit2Price != null ? formatPrice(analysis.pair, sig.takeProfit2Price) : "—"}</div></div>
+                    <div className="rounded-lg border border-border bg-background px-3 py-2"><div className="text-[10px] font-semibold uppercase text-muted-foreground">TP3 (3R)</div><div className="text-sm font-bold tabular-nums text-emerald-400">{sig.takeProfit3Price != null ? formatPrice(analysis.pair, sig.takeProfit3Price) : "—"}</div></div>
                     <div className="rounded-lg border border-border bg-background px-3 py-2"><div className="text-[10px] font-semibold uppercase text-muted-foreground">R:R</div><div className="text-sm font-bold tabular-nums text-foreground">{Array.isArray(sig.riskReward) && sig.riskReward.length > 0 ? `${sig.riskReward[0]} / ${sig.riskReward[1]} / ${sig.riskReward[2]}` : "—"}</div></div>
                   </div>
 
@@ -815,6 +813,9 @@ export function LiveChart({
                     {tp1Source && (<div><span className="font-semibold">TP1:</span> {tp1Source}</div>)}
                     {tp2Source && (<div><span className="font-semibold">TP2:</span> {tp2Source}</div>)}
                     {tp3Source && (<div><span className="font-semibold">TP3:</span> {tp3Source}</div>)}
+                    {inst.sniperWedge && (
+                      <div><span className="font-semibold">Wedge:</span> {inst.sniperWedge.type} · breakout {formatPrice(analysis.pair, inst.sniperWedge.breakoutLevel)} · sweep={String(inst.sniperWedge.trendlineSwept)} · failed={String(inst.sniperWedge.failedStructure ?? "none")}</div>
+                    )}
                   </div>
 
                   {cb && Array.isArray(cb.adjustments) && cb.adjustments.length > 0 && (

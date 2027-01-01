@@ -1,14 +1,12 @@
 // src/lib/signal.ts
 // PURE PRICE ACTION + VOLUME PROFILE SNIPER ENGINE
-// v19.2.1 — PURE PA + VP (POC GUARANTEED) + STICKY SIGNAL LOCK
+// v19.2 — PURE PA + VP (POC GUARANTEED) + STICKY SIGNAL LOCK
 //
 // · POC is ALWAYS a candidate and ALWAYS fires (mode=vp-always / vp-opposite)
 // · Signals are STABLE across analyses:
-//     - previousSignal lock survives until SL hit or bias flip (no age expiry)
+//     - previousSignal lock survives until SL hit or bias flip (age check removed)
 //     - lock carries candidate identity so re-emitted signal has identical metadata
 //     - locked signal re-emits entry/SL/TP verbatim — never re-picks candidates
-//     - institutional.locked=true on locked signals, false on fresh ones
-//     - institutional.entryTier = candidate.kind for consistent UI tier badges
 // · TPs: structural M5/M15 → M15 → H1 → fallback 1.8R/3.2R/4.0R
 // · SL: structural invalidation (pool / VP extreme / swing) + M5 refine + ATR buffer
 
@@ -428,6 +426,7 @@ function pickCandidate(args: {
     return Math.abs(a.price - currentPrice) - Math.abs(b.price - currentPrice);
   };
 
+  // 1. VP candidates on bias side ALWAYS win — no distance gate
   const vpBiasSide = candidates.filter((c) => c.side === biasSide && (c.kind === "vp_poc" || c.kind === "vp_vah" || c.kind === "vp_val"));
   if (vpBiasSide.length) return { picked: vpBiasSide.slice().sort(sorter)[0], mode: "vp-always" };
 
@@ -798,7 +797,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     score: Math.min(100, 60 + Math.min(candidate.score, 6) * 10),
     scaleEntries,
     notes: [
-      `${input.timeframe} ${signalLabel} — PURE PA + VP ENGINE v19.2.1 (POC GUARANTEED · mode=${mode})`,
+      `${input.timeframe} ${signalLabel} — PURE PA + VP ENGINE v19.2 (POC GUARANTEED · mode=${mode})`,
       `Bias: ${bias.toUpperCase()} · source=${biasSource}`,
       `Asset class: ${spec.cls} · vol profile: atrMult=${profile.atrMult} · minStop=${profile.minStopAtr} · maxStop=${profile.maxStopAtr} · slBuffer=${profile.slBufferAtr}`,
       `Candidate: ${candidate.kind} · ${candidate.source} · @ ${roundToPair(spec, candidate.price)}`,
@@ -821,13 +820,11 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     ],
     zone: null, fibonacci: fibData, setupStatus: "ready",
     institutional: {
-      engine: "pure-pa-vp-v19.2.1-poc-guaranteed-sticky",
+      engine: "pure-pa-vp-v19.2-poc-guaranteed-sticky",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias,
       biasSource, directionLock: `bias ${bias} → ${direction}`,
       pickMode: mode,
-      locked: false,
       candidateKind: candidate.kind, candidateSource: candidate.source,
-      entryTier: candidate.kind,
       candidateLevel: roundToPair(spec, candidate.price),
       candidateDistance: roundToPair(spec, Math.abs(candidate.price - currentPrice)),
       candidateDistanceAtr: Number((Math.abs(candidate.price - currentPrice) / (atrTf || 1)).toFixed(3)),
@@ -863,6 +860,9 @@ function isLockStillValid(lock: PreviousSignalLock | null, currentBias: "bullish
   if (!lock) return false;
   if (lock.bias !== currentBias) return false;
   // v19.2: NO age expiry — signal stays locked until invalidated by price crossing SL.
+  // (Uncomment the next two lines if you want a 60-minute expiry back.)
+  // const ageMs = Date.now() - lock.lockedAt;
+  // if (ageMs > 60 * 60 * 1000) return false;
   if (lock.direction === "long" && currentPrice <= lock.sl) return false;
   if (lock.direction === "short" && currentPrice >= lock.sl) return false;
   return true;
@@ -911,12 +911,12 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
     ],
     zone: null, fibonacci: fibData, setupStatus: "locked",
     institutional: {
-      engine: "pure-pa-vp-v19.2.1-poc-guaranteed-sticky",
+      engine: "pure-pa-vp-v19.2-poc-guaranteed-sticky",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias,
-      biasSource, pickMode: lock.pickMode ?? "previous-signal-lock", entryTier: lock.candidateKind ?? lock.tier,
-      locked: true,
+      biasSource, pickMode: lock.pickMode ?? "previous-signal-lock", entryTier: lock.tier,
       lock, atrTf: roundToPair(spec, atrTf), m15Atr: roundToPair(spec, m15Atr),
       volProfile: profile, currentPrice: roundToPair(spec, currentPrice),
+      // propagate candidate metadata so caller can keep passing the same lock forward
       candidateKind: lock.candidateKind ?? null,
       candidatePrice: lock.candidatePrice ?? null,
       candidateSource: lock.candidateSource ?? null,
