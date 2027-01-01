@@ -1,19 +1,14 @@
 // src/lib/signal.ts
 // PURE PRICE ACTION + VOLUME PROFILE SNIPER ENGINE
-// v19.1 — PURE PA + VP (POC GUARANTEED)
+// v19.2 — PURE PA + VP (POC GUARANTEED) + STICKY SIGNAL LOCK
 //
-// WHAT IT USES
-//   · PRICE ACTION: swings, liquidity sweeps, BOS/CHoCH, displacement, order-flow proxy
-//   · VOLUME PROFILE: POC / VAH / VAL (signal TF + M15), VP bins
-//
-// ENTRIES
-//   · POC is ALWAYS a candidate and ALWAYS fires (mode=vp-always / vp-opposite)
-//   · sweep-anticipation: limit ON the swept level
-//   · order type from ENTRY price vs market (limit vs stop)
-//
-// TPs: structural M5/M15 → M15 → H1 → fallback 1.8R/3.2R/4.0R
-// SL: structural invalidation (pool / VP extreme / swing) + M5 refine + ATR buffer
-// SCALE: entry + VP POC + VP far
+// · POC is ALWAYS a candidate and ALWAYS fires (mode=vp-always / vp-opposite)
+// · Signals are STABLE across analyses:
+//     - previousSignal lock survives until SL hit or bias flip (age check removed)
+//     - lock carries candidate identity so re-emitted signal has identical metadata
+//     - locked signal re-emits entry/SL/TP verbatim — never re-picks candidates
+// · TPs: structural M5/M15 → M15 → H1 → fallback 1.8R/3.2R/4.0R
+// · SL: structural invalidation (pool / VP extreme / swing) + M5 refine + ATR buffer
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -57,6 +52,11 @@ export interface MTFContext {
 export interface PreviousSignalLock {
   entry: number; sl: number; tp1: number; tp2: number; tp3: number;
   direction: SignalDirection; bias: "bullish" | "bearish"; tier: string; lockedAt: number;
+  // candidate identity for reproducibility
+  candidateKind?: string;
+  candidatePrice?: number;
+  candidateSource?: string;
+  pickMode?: string;
 }
 
 export interface InstitutionalSignalInput {
@@ -215,12 +215,8 @@ function detectLiquiditySweeps(candles: Candle[], lookback = SNIPER_SWEEP_LOOKBA
     const priorLows = detectSwingPointsLocal(prior, 1).filter((s) => s.kind === "low").map((s) => s.price);
     const priorHigh = priorHighs.length ? Math.max(...priorHighs) : -Infinity;
     const priorLow = priorLows.length ? Math.min(...priorLows) : Infinity;
-    if (Number.isFinite(priorHigh) && c.high > priorHigh && c.close < priorHigh) {
-      out.push({ side: "buy_side", price: c.high, index: i, reclaimed: true });
-    }
-    if (Number.isFinite(priorLow) && c.low < priorLow && c.close > priorLow) {
-      out.push({ side: "sell_side", price: c.low, index: i, reclaimed: true });
-    }
+    if (Number.isFinite(priorHigh) && c.high > priorHigh && c.close < priorHigh) out.push({ side: "buy_side", price: c.high, index: i, reclaimed: true });
+    if (Number.isFinite(priorLow) && c.low < priorLow && c.close > priorLow) out.push({ side: "sell_side", price: c.low, index: i, reclaimed: true });
   }
   return out;
 }
@@ -233,20 +229,14 @@ function detectBiasFromPriceAction(candles: Candle[], atrTf: number): { bias: "b
   const lastClose = recent[recent.length - 1].close;
   const disp = lastClose - firstClose;
   const dispAtr = disp / atrTf;
-
   const last10 = candles.slice(-10);
   let bullDisp = 0, bearDisp = 0;
   for (const c of last10) {
     const body = Math.abs(c.close - c.open);
-    if (body >= atrTf * SNIPER_DISPLACEMENT_MIN_ATR) {
-      if (c.close > c.open) bullDisp++;
-      else bearDisp++;
-    }
+    if (body >= atrTf * SNIPER_DISPLACEMENT_MIN_ATR) { if (c.close > c.open) bullDisp++; else bearDisp++; }
   }
-
   if (dispAtr >= 1.0 && bullDisp >= bearDisp) return { bias: "bullish", source: `PA displacement +${dispAtr.toFixed(2)}×ATR (bull ${bullDisp}/bear ${bearDisp})` };
   if (dispAtr <= -1.0 && bearDisp >= bullDisp) return { bias: "bearish", source: `PA displacement ${dispAtr.toFixed(2)}×ATR (bull ${bullDisp}/bear ${bearDisp})` };
-
   const lastSwingHigh = lastSwing(candles, "high", 40);
   const lastSwingLow = lastSwing(candles, "low", 40);
   if (lastSwingHigh != null && lastSwingLow != null) {
@@ -284,7 +274,6 @@ function buildCandidates(args: {
   const { input, currentPrice, candles, atrTf, spec } = args;
   const cands: CandidateLevel[] = [];
 
-  // --- Volume Profile (signal TF + M15) ---
   const vpTF = readVp(input.overlays);
   const vpM15 = readVp(input.m15Overlays ?? input.mtf?.m15VolumeProfile ?? null);
 
@@ -299,7 +288,6 @@ function buildCandidates(args: {
       cands.push({ price: vp.vah, side, kind: "vp_vah", source: `${label}.VP.VAH ${roundToPair(spec, vp.vah)}`, score: 3, liquiditySide: null, vpLevel: "vah", vpTimeframe: tf, swingTimeframe: null });
     }
     if (vp.poc != null) {
-      // POC ALWAYS pushed regardless of price side
       const side: "buy" | "sell" = vp.poc < currentPrice ? "buy" : "sell";
       cands.push({ price: vp.poc, side, kind: "vp_poc", source: `${label}.VP.POC ${roundToPair(spec, vp.poc)}`, score: 2, liquiditySide: null, vpLevel: "poc", vpTimeframe: tf, swingTimeframe: null });
     }
@@ -307,7 +295,6 @@ function buildCandidates(args: {
   pushVp(vpTF, "TF");
   pushVp(vpM15, "M15");
 
-  // --- Liquidity pools ---
   const rawLiq: any[] = [
     ...(Array.isArray((input.overlays as any)?.liquidityZones) ? (input.overlays as any).liquidityZones : []),
     ...(Array.isArray((input.m15Overlays as any)?.liquidityZones) ? (input.m15Overlays as any).liquidityZones : []),
@@ -321,24 +308,18 @@ function buildCandidates(args: {
     pushCandidate(cands, currentPrice, p, "liquidity_sweep", `Liquidity pool (${side}) @ ${roundToPair(spec, p)}`, { liquiditySide: side });
   }
 
-  // --- Liquidity sweeps from candles ---
   const sweeps = detectLiquiditySweeps(candles);
   for (const s of sweeps) {
     if (!s.reclaimed) continue;
     pushCandidate(cands, currentPrice, s.price, "liquidity_sweep", `PA sweep ${s.side} wick @ ${roundToPair(spec, s.price)}`, { liquiditySide: s.side });
   }
 
-  // --- Swings ---
   const addSwings = (arr: Candle[], tf: "TF" | "M5" | "M15" | "H1" | "H4") => {
     if (!arr || arr.length < 10) return;
     const highs = detectSwingPointsLocal(arr, 2).filter((s) => s.kind === "high").map((s) => s.price);
     const lows = detectSwingPointsLocal(arr, 2).filter((s) => s.kind === "low").map((s) => s.price);
-    for (const h of highs.slice(-3)) {
-      if (Number.isFinite(h) && h > currentPrice) pushCandidate(cands, currentPrice, h, "swing_high", `${tf} swing high ${roundToPair(spec, h)}`, { swingTimeframe: tf });
-    }
-    for (const l of lows.slice(-3)) {
-      if (Number.isFinite(l) && l < currentPrice) pushCandidate(cands, currentPrice, l, "swing_low", `${tf} swing low ${roundToPair(spec, l)}`, { swingTimeframe: tf });
-    }
+    for (const h of highs.slice(-3)) { if (Number.isFinite(h) && h > currentPrice) pushCandidate(cands, currentPrice, h, "swing_high", `${tf} swing high ${roundToPair(spec, h)}`, { swingTimeframe: tf }); }
+    for (const l of lows.slice(-3)) { if (Number.isFinite(l) && l < currentPrice) pushCandidate(cands, currentPrice, l, "swing_low", `${tf} swing low ${roundToPair(spec, l)}`, { swingTimeframe: tf }); }
   };
   addSwings(candles, "TF");
   if (input.m5Candles) addSwings(input.m5Candles, "M5");
@@ -389,15 +370,12 @@ function mergeCandidates(cands: CandidateLevel[], tolerance: number): CandidateL
     const c = sorted[i];
     if (c.price - cur.price <= tolerance) {
       const p = prio(c);
-      // Always keep higher-priority metadata — but POC metadata is preserved even if merged with a swing
       if (p > curPrio) {
-        // preserve VP info if cur was VP and c is higher-priority non-VP — keep POC metadata for tracking
         const hadVp = cur.vpLevel;
-        cur.kind = c.kind;
-        cur.source = c.source;
+        cur.kind = c.kind; cur.source = c.source;
         if (c.liquiditySide) cur.liquiditySide = c.liquiditySide;
         if (c.vpLevel) { cur.vpLevel = c.vpLevel; cur.vpTimeframe = c.vpTimeframe; }
-        else if (hadVp) { cur.vpLevel = hadVp; cur.vpTimeframe = cur.vpTimeframe; }
+        else if (hadVp) { cur.vpLevel = hadVp; }
         if (c.swingTimeframe) cur.swingTimeframe = c.swingTimeframe;
         curPrio = p;
       }
@@ -452,11 +430,9 @@ function pickCandidate(args: {
   const vpBiasSide = candidates.filter((c) => c.side === biasSide && (c.kind === "vp_poc" || c.kind === "vp_vah" || c.kind === "vp_val"));
   if (vpBiasSide.length) return { picked: vpBiasSide.slice().sort(sorter)[0], mode: "vp-always" };
 
-  // 2. Normal sniper window
   const biasInRange = candidates.filter((c) => c.side === biasSide && Math.abs(c.price - currentPrice) <= maxDist);
   if (biasInRange.length) return { picked: biasInRange.slice().sort(sorter)[0], mode: "sniper" };
 
-  // 3. Bias side anywhere within hard cap
   const biasAnywhere = candidates.filter((c) => c.side === biasSide);
   if (biasAnywhere.length) {
     const sorted = biasAnywhere.slice().sort((a, b) => Math.abs(a.price - currentPrice) - Math.abs(b.price - currentPrice));
@@ -464,15 +440,12 @@ function pickCandidate(args: {
     if (Math.abs(nearest.price - currentPrice) <= hardCap) return { picked: nearest, mode: "nearest" };
   }
 
-  // 4. Any VP candidate regardless of side (guaranteed POC fallback)
   const anyVp = candidates.filter((c) => c.kind === "vp_poc" || c.kind === "vp_vah" || c.kind === "vp_val");
   if (anyVp.length) return { picked: anyVp.slice().sort(sorter)[0], mode: "vp-opposite" };
 
-  // 5. Counter side
   const counterSide = candidates.filter((c) => c.side !== biasSide);
   if (counterSide.length) return { picked: counterSide.slice().sort(sorter)[0], mode: "counter-stop-fallback" };
 
-  // 6. Hard fallback
   const fallback: CandidateLevel = {
     price: currentPrice, side: biasSide, kind: "swing_low", source: "market-anchored fallback (zero candidates)",
     score: 0, liquiditySide: null, vpLevel: null, vpTimeframe: null, swingTimeframe: null,
@@ -488,10 +461,7 @@ function collectStructuralTargets(args: { input: InstitutionalSignalInput; candl
   const { input, candles, side, entry, spec } = args;
   const out: TpTarget[] = [];
   const inDir = (p: number) => (side === "buy" ? p > entry + 1e-9 : p < entry - 1e-9);
-  const push = (p: number, label: string, source: string, tf: TpTimeframe) => {
-    if (!Number.isFinite(p) || !inDir(p)) return;
-    out.push({ price: p, label, source, tf });
-  };
+  const push = (p: number, label: string, source: string, tf: TpTimeframe) => { if (!Number.isFinite(p) || !inDir(p)) return; out.push({ price: p, label, source, tf }); };
 
   const vpTF = readVp(input.overlays);
   const vpM15 = readVp(input.m15Overlays ?? input.mtf?.m15VolumeProfile ?? null);
@@ -542,24 +512,17 @@ function collectStructuralTargets(args: { input: InstitutionalSignalInput; candl
   const tolerance = Math.max((entry || 1) * 0.00005, (entry || 1) * 0.0001);
   const sorted = out.slice().sort((a, b) => Math.abs(a.price - entry) - Math.abs(b.price - entry));
   const deduped: TpTarget[] = [];
-  for (const t of sorted) {
-    if (deduped.some((d) => Math.abs(d.price - t.price) <= tolerance)) continue;
-    deduped.push(t);
-  }
+  for (const t of sorted) { if (deduped.some((d) => Math.abs(d.price - t.price) <= tolerance)) continue; deduped.push(t); }
   return deduped.sort((a, b) => Math.abs(a.price - entry) - Math.abs(b.price - entry));
 }
 
 interface TpLadder { tp1: number; tp2: number; tp3: number; tp4: number; tp1Source: string; tp2Source: string; tp3Source: string; }
 
-function buildTpLadder(args: {
-  input: InstitutionalSignalInput; candles: Candle[]; side: "buy" | "sell";
-  entry: number; risk: number; spec: PairSpec; profile: SymbolVolProfile;
-}): TpLadder {
+function buildTpLadder(args: { input: InstitutionalSignalInput; candles: Candle[]; side: "buy" | "sell"; entry: number; risk: number; spec: PairSpec; profile: SymbolVolProfile; }): TpLadder {
   const { input, candles, side, entry, risk, spec } = args;
   const dirSign = side === "buy" ? 1 : -1;
   const isLong = side === "buy";
   const minGap = Math.max(risk * 0.25, entry * 0.00002);
-
   const structural = collectStructuralTargets({ input, candles, side, entry, spec });
   const inDir = (p: number) => (isLong ? p > entry + minGap : p < entry - minGap);
   const beyond = (p: number, ref: number) => (isLong ? p > ref + minGap : p < ref - minGap);
@@ -568,43 +531,31 @@ function buildTpLadder(args: {
   const tp1Pool = structural.filter((t) => inDir(t.price) && (t.tf === "M5" || t.tf === "M15")).sort((a, b) => dist(a.price) - dist(b.price));
   let tp1: number | undefined, tp1Source: string;
   if (tp1Pool.length) { tp1 = tp1Pool[0].price; tp1Source = `${tp1Pool[0].tf} · ${tp1Pool[0].label}`; }
-  else {
-    const anyStruct = structural.filter((t) => inDir(t.price)).sort((a, b) => dist(a.price) - dist(b.price))[0];
+  else { const anyStruct = structural.filter((t) => inDir(t.price)).sort((a, b) => dist(a.price) - dist(b.price))[0];
     if (anyStruct) { tp1 = anyStruct.price; tp1Source = `${anyStruct.tf} · ${anyStruct.label} (fallback: no M5/M15)`; }
-    else { tp1 = entry + dirSign * risk * FIXED_TP1_RISK_MULT; tp1Source = `${FIXED_TP1_RISK_MULT}× risk (fallback: no structure)`; }
-  }
+    else { tp1 = entry + dirSign * risk * FIXED_TP1_RISK_MULT; tp1Source = `${FIXED_TP1_RISK_MULT}× risk (fallback: no structure)`; } }
 
   const tp2Pool = structural.filter((t) => inDir(t.price) && beyond(t.price, tp1!) && t.tf === "M15").sort((a, b) => dist(a.price) - dist(b.price));
   let tp2: number, tp2Source: string;
   if (tp2Pool.length) { tp2 = tp2Pool[0].price; tp2Source = `M15 · ${tp2Pool[0].label}`; }
-  else {
-    const anyBeyond = structural.filter((t) => inDir(t.price) && beyond(t.price, tp1!)).sort((a, b) => dist(a.price) - dist(b.price))[0];
+  else { const anyBeyond = structural.filter((t) => inDir(t.price) && beyond(t.price, tp1!)).sort((a, b) => dist(a.price) - dist(b.price))[0];
     if (anyBeyond) { tp2 = anyBeyond.price; tp2Source = `${anyBeyond.tf} · ${anyBeyond.label} (fallback: no M15)`; }
-    else { tp2 = entry + dirSign * risk * FIXED_TP2_RISK_MULT; tp2Source = `${FIXED_TP2_RISK_MULT}× risk (fallback)`; }
-  }
+    else { tp2 = entry + dirSign * risk * FIXED_TP2_RISK_MULT; tp2Source = `${FIXED_TP2_RISK_MULT}× risk (fallback)`; } }
 
   const tp3Pool = structural.filter((t) => inDir(t.price) && beyond(t.price, tp2) && (t.tf === "H1" || t.tf === "H4")).sort((a, b) => dist(a.price) - dist(b.price));
   let tp3: number, tp3Source: string;
   if (tp3Pool.length) { tp3 = tp3Pool[0].price; tp3Source = `${tp3Pool[0].tf} · ${tp3Pool[0].label}`; }
-  else {
-    const anyBeyond = structural.filter((t) => inDir(t.price) && beyond(t.price, tp2)).sort((a, b) => dist(a.price) - dist(b.price))[0];
+  else { const anyBeyond = structural.filter((t) => inDir(t.price) && beyond(t.price, tp2)).sort((a, b) => dist(a.price) - dist(b.price))[0];
     if (anyBeyond) { tp3 = anyBeyond.price; tp3Source = `${anyBeyond.tf} · ${anyBeyond.label} (fallback: no H1)`; }
-    else { tp3 = entry + dirSign * risk * FIXED_TP3_RISK_MULT; tp3Source = `${FIXED_TP3_RISK_MULT}× risk (fallback)`; }
-  }
+    else { tp3 = entry + dirSign * risk * FIXED_TP3_RISK_MULT; tp3Source = `${FIXED_TP3_RISK_MULT}× risk (fallback)`; } }
 
   const ordered = isLong ? [tp1!, tp2, tp3].sort((a, b) => a - b) : [tp1!, tp2, tp3].sort((a, b) => b - a);
   tp1 = ordered[0]; tp2 = ordered[1]; tp3 = ordered[2];
-
   return { tp1: roundToPair(spec, tp1), tp2: roundToPair(spec, tp2), tp3: roundToPair(spec, tp3), tp4: roundToPair(spec, tp3), tp1Source, tp2Source, tp3Source };
 }
 
 // ===== SNIPER GATE =========================================================
-interface SniperGateResult {
-  sweepDetected: boolean; sweepSide: "buy_side" | "sell_side" | null; sweepPrice: number | null; reclaimed: boolean;
-  displacementDetected: boolean; displacementDirection: "bullish" | "bearish" | null; displacementAtrRatio: number;
-  structureShifted: boolean; structureShiftDirection: "bullish" | "bearish" | null; structureBrokenLevel: number | null;
-  confirmed: boolean;
-}
+interface SniperGateResult { sweepDetected: boolean; sweepSide: "buy_side" | "sell_side" | null; sweepPrice: number | null; reclaimed: boolean; displacementDetected: boolean; displacementDirection: "bullish" | "bearish" | null; displacementAtrRatio: number; structureShifted: boolean; structureShiftDirection: "bullish" | "bearish" | null; structureBrokenLevel: number | null; confirmed: boolean; }
 
 function runSniperGate(candles: Candle[], atrTf: number, direction: "long" | "short"): SniperGateResult {
   const empty: SniperGateResult = { sweepDetected: false, sweepSide: null, sweepPrice: null, reclaimed: false, displacementDetected: false, displacementDirection: null, displacementAtrRatio: 0, structureShifted: false, structureShiftDirection: null, structureBrokenLevel: null, confirmed: false };
@@ -636,29 +587,21 @@ function runSniperGate(candles: Candle[], atrTf: number, direction: "long" | "sh
 // ===== STRUCTURAL SL =======================================================
 interface ProSlResult { sl: number; basis: string; levelsUsed: { label: string; price: number; used: boolean; reason: string }[]; capped: "exact" | "maxStop cap applied" | "minStop floor applied"; }
 
-function computeProfessionalSl(args: {
-  direction: "long" | "short"; entry: number; atrTf: number; candidate: CandidateLevel;
-  overlays: any; candles: Candle[]; spec: PairSpec; profile: SymbolVolProfile; input?: InstitutionalSignalInput;
-}): ProSlResult {
+function computeProfessionalSl(args: { direction: "long" | "short"; entry: number; atrTf: number; candidate: CandidateLevel; overlays: any; candles: Candle[]; spec: PairSpec; profile: SymbolVolProfile; input?: InstitutionalSignalInput; }): ProSlResult {
   const { direction, entry, atrTf, candidate, spec, profile, input } = args;
   const minStop = atrTf * profile.minStopAtr; const maxStop = atrTf * profile.maxStopAtr;
   const isLong = direction === "long"; const entryR = roundToPair(spec, entry); const slBuffer = atrTf * profile.slBufferAtr;
 
   let anchor: number | null = null; let anchorBasis = ""; let anchorLabel = "";
 
-  if (candidate.kind === "liquidity_sweep") {
-    anchor = candidate.price;
-    anchorBasis = candidate.liquiditySide === "sell_side" ? "liq-sell-side" : "liq-buy-side";
-    anchorLabel = `liquidity pool`;
-  } else if (candidate.vpLevel) {
+  if (candidate.kind === "liquidity_sweep") { anchor = candidate.price; anchorBasis = candidate.liquiditySide === "sell_side" ? "liq-sell-side" : "liq-buy-side"; anchorLabel = `liquidity pool`; }
+  else if (candidate.vpLevel) {
     const vp = readVp(input?.overlays);
     if (isLong) anchor = vp.val != null ? Math.min(vp.val, candidate.price) : candidate.price - atrTf;
     else anchor = vp.vah != null ? Math.max(vp.vah, candidate.price) : candidate.price + atrTf;
-    anchorBasis = `vp-${isLong ? "val" : "vah"}`;
-    anchorLabel = `VP ${isLong ? "VAL" : "VAH"}`;
+    anchorBasis = `vp-${isLong ? "val" : "vah"}`; anchorLabel = `VP ${isLong ? "VAL" : "VAH"}`;
   } else if (candidate.kind === "swing_high" || candidate.kind === "swing_low") {
-    anchor = candidate.price;
-    anchorBasis = candidate.kind;
+    anchor = candidate.price; anchorBasis = candidate.kind;
     anchorLabel = `${candidate.swingTimeframe ?? "TF"} swing ${candidate.kind === "swing_high" ? "high" : "low"}`;
   } else {
     const h1 = lastSwing(input?.h1Candles ?? [], isLong ? "low" : "high", 60);
@@ -670,7 +613,6 @@ function computeProfessionalSl(args: {
     else { anchor = isLong ? candidate.price - atrTf : candidate.price + atrTf; anchorBasis = "candidate-price-fallback"; anchorLabel = "candidate price ± 1×ATR"; }
   }
 
-  // M5 refinement
   const m5 = input?.m5Candles ?? [];
   const win = m5.length >= 8 ? m5.slice(-M5_REFINE_LOOKBACK) : args.candles.slice(-M5_REFINE_LOOKBACK);
   let m5Refined = false;
@@ -788,12 +730,7 @@ function runProfessionalChecks(args: { direction: "long" | "short"; entry: numbe
 function valueToConfidence(v: number): Confidence { if (v >= 2) return "HIGH"; if (v >= 1) return "MEDIUM"; return "WEAK"; }
 
 // ===== BUILD SIGNAL ========================================================
-function buildSignalFromCandidate(args: {
-  candidate: CandidateLevel; input: InstitutionalSignalInput; spec: PairSpec;
-  atrTf: number; m15Atr: number; tfCandles: Candle[];
-  bias: "bullish" | "bearish"; biasSource: string;
-  mode: PickMode; profile: SymbolVolProfile;
-}): TradingSignal {
+function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: InstitutionalSignalInput; spec: PairSpec; atrTf: number; m15Atr: number; tfCandles: Candle[]; bias: "bullish" | "bearish"; biasSource: string; mode: PickMode; profile: SymbolVolProfile; }): TradingSignal {
   const { candidate, input, spec, atrTf, tfCandles, bias, biasSource, mode, profile } = args;
   const { currentPrice, pair } = input;
   const direction: SignalDirection = bias === "bullish" ? "long" : "short";
@@ -806,11 +743,8 @@ function buildSignalFromCandidate(args: {
   const baseBuffer = atrTf * entryBufferAtr;
 
   let entryRaw: number;
-  if (isVpPick && VP_ENTRY_BUFFER_ATR > 0) {
-    entryRaw = direction === "long" ? candidate.price + baseBuffer : candidate.price - baseBuffer;
-  } else {
-    entryRaw = candidate.price;
-  }
+  if (isVpPick && VP_ENTRY_BUFFER_ATR > 0) entryRaw = direction === "long" ? candidate.price + baseBuffer : candidate.price - baseBuffer;
+  else entryRaw = candidate.price;
   const entryE = roundToPair(spec, entryRaw);
 
   const oType = orderTypeFor(direction, entryE, currentPrice);
@@ -854,7 +788,6 @@ function buildSignalFromCandidate(args: {
   let confValue = baseConfidenceValue; for (const a of adjustments) confValue += a.delta;
   confValue = Math.max(0, Math.min(2, confValue));
   const finalConfidence = valueToConfidence(confValue);
-
   const lowConfluenceWarning = candidate.score < 2 ? "⚠ LOW CONFLUENCE — using nearest available level" : null;
 
   return {
@@ -864,7 +797,7 @@ function buildSignalFromCandidate(args: {
     score: Math.min(100, 60 + Math.min(candidate.score, 6) * 10),
     scaleEntries,
     notes: [
-      `${input.timeframe} ${signalLabel} — PURE PA + VP ENGINE v19.1 (POC GUARANTEED · mode=${mode})`,
+      `${input.timeframe} ${signalLabel} — PURE PA + VP ENGINE v19.2 (POC GUARANTEED · mode=${mode})`,
       `Bias: ${bias.toUpperCase()} · source=${biasSource}`,
       `Asset class: ${spec.cls} · vol profile: atrMult=${profile.atrMult} · minStop=${profile.minStopAtr} · maxStop=${profile.maxStopAtr} · slBuffer=${profile.slBufferAtr}`,
       `Candidate: ${candidate.kind} · ${candidate.source} · @ ${roundToPair(spec, candidate.price)}`,
@@ -887,7 +820,7 @@ function buildSignalFromCandidate(args: {
     ],
     zone: null, fibonacci: fibData, setupStatus: "ready",
     institutional: {
-      engine: "pure-pa-vp-v19.1-poc-guaranteed",
+      engine: "pure-pa-vp-v19.2-poc-guaranteed-sticky",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias,
       biasSource, directionLock: `bias ${bias} → ${direction}`,
       pickMode: mode,
@@ -922,18 +855,20 @@ function buildSignalFromCandidate(args: {
   };
 }
 
-// ===== LOCK ================================================================
+// ===== STICKY LOCK ========================================================
 function isLockStillValid(lock: PreviousSignalLock | null, currentBias: "bullish" | "bearish", currentPrice: number): boolean {
   if (!lock) return false;
   if (lock.bias !== currentBias) return false;
-  const ageMs = Date.now() - lock.lockedAt;
-  if (ageMs > 60 * 60 * 1000) return false;
+  // v19.2: NO age expiry — signal stays locked until invalidated by price crossing SL.
+  // (Uncomment the next two lines if you want a 60-minute expiry back.)
+  // const ageMs = Date.now() - lock.lockedAt;
+  // if (ageMs > 60 * 60 * 1000) return false;
   if (lock.direction === "long" && currentPrice <= lock.sl) return false;
   if (lock.direction === "short" && currentPrice >= lock.sl) return false;
   return true;
 }
 
-function buildLockedSignal(args: { lock: PreviousSignalLock; input: InstitutionalSignalInput; spec: PairSpec; atrTf: number; m15Atr: number; tfCandles: Candle[]; bias: "bullish" | "bearish"; biasSource: string; profile: SymbolVolProfile }): TradingSignal {
+function buildLockedSignal(args: { lock: PreviousSignalLock; input: InstitutionalSignalInput; spec: PairSpec; atrTf: number; m15Atr: number; tfCandles: Candle[]; bias: "bullish" | "bearish"; biasSource: string; profile: SymbolVolProfile; }): TradingSignal {
   const { lock, input, spec, atrTf, m15Atr, tfCandles, bias, biasSource, profile } = args;
   const { currentPrice, pair } = input;
   const direction = lock.direction;
@@ -961,6 +896,7 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
   };
   const lastCandle = tfCandles[tfCandles.length - 1];
   const scaleEntries = buildScaleEntries({ direction, entry: entryE, zone: null, spec, atrTf });
+
   return {
     pair, timeframe: input.timeframe, timestamp: lastCandle.time, direction, orderType, signalLabel,
     entry: entryE, stopLoss: stopLossE, takeProfit1: tp1, takeProfit2: tp2, takeProfit3: tp3, takeProfit4: tp4,
@@ -971,16 +907,23 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
       `Entry = ${entryE} · SL = ${stopLossE} · risk = ${roundToPair(spec, risk)} · order=${orderType.toUpperCase()}`,
       `TP1 = ${tp1} · TP2 = ${tp2} · TP3 = ${tp3}`,
       `R:R = ${riskReward.join(" / ")}`,
+      `Lock: candidateKind=${lock.candidateKind ?? "n/a"} · candidatePrice=${lock.candidatePrice ?? "n/a"} · pickMode=${lock.pickMode ?? "n/a"}`,
     ],
     zone: null, fibonacci: fibData, setupStatus: "locked",
     institutional: {
-      engine: "pure-pa-vp-v19.1-poc-guaranteed",
+      engine: "pure-pa-vp-v19.2-poc-guaranteed-sticky",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias,
-      biasSource, pickMode: "previous-signal-lock", entryTier: lock.tier,
+      biasSource, pickMode: lock.pickMode ?? "previous-signal-lock", entryTier: lock.tier,
       lock, atrTf: roundToPair(spec, atrTf), m15Atr: roundToPair(spec, m15Atr),
       volProfile: profile, currentPrice: roundToPair(spec, currentPrice),
+      // propagate candidate metadata so caller can keep passing the same lock forward
+      candidateKind: lock.candidateKind ?? null,
+      candidatePrice: lock.candidatePrice ?? null,
+      candidateSource: lock.candidateSource ?? null,
+      candidateLevel: lock.candidatePrice ?? null,
       htfAligned: (direction === "long" && bias === "bullish") || (direction === "short" && bias === "bearish"),
       htfCounterTrend: false, lowConfluence: false,
+      sticky: true,
     },
   };
 }
