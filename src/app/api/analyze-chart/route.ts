@@ -1,15 +1,16 @@
 // src/app/api/analyze-chart/route.ts
 // POST /api/analyze-chart
 //
-// v19.2.1 — sticky signal lock:
+// v19.4 — sticky signal lock + hysteresis + stale-lock release:
 //   · lock stored in memory per (pair:timeframe:bias)
-//   · lock TTL 60 min (v19.2's internal isLockStillValid has no age expiry;
-//     this TTL is a sanity ceiling to prevent orphaned entries on bias flip)
+//   · NO age TTL — lock expires on zone break, SL cross, bias flip, stale SL, or
+//     when a fresh candidate beats the locked strengthScore by ≥ ADOPT_MARGIN
 //   · lock is replayed as previousSignal on next call
-//   · lock cleared only on forceRefresh, bias flip, or price crossing SL
-//   · candidate identity (kind/price/source/mode) stored in lock for traceability
+//   · lock carries zone pin (zoneTop / zoneBottom / score / anchorPrice)
 //   · response.locked reflects whether the returned signal came FROM the lock
 //   · response.lockedAt reflects the lock's original lockedAt timestamp
+//   · signal.ts v19.4 sets institutional.staleLock=true when the locked SL is
+//     < 0.5×ATR or > 12×ATR from entry at the CURRENT ATR → we release the lock
 
 import { NextResponse } from "next/server";
 import { getCandles } from "@/lib/data/candles";
@@ -42,7 +43,13 @@ async function safeOverlays(pair: string, candles: any[]) {
 }
 
 // ===== SIGNAL LOCK CACHE ==================================================
-const LOCK_TTL_MS = 60 * 60 * 1000;
+// v19.4 — no age expiry. The lock lives until:
+//   · zone break   (isLockStillValid in signal.ts, candle close through zoneBottom/zoneTop)
+//   · SL cross     (price ≤ sl for long / ≥ sl for short)
+//   · bias flip    (lockKey includes bias → different key)
+//   · stale SL     (locked SL distance / currentATR outside [0.5×, 12×])
+//   · stronger fresh zone (freshScore > lockScore + ADOPT_MARGIN)
+//   · forceRefresh=true
 
 type LockEntry = { lock: PreviousSignalLock; createdAt: number };
 
@@ -57,10 +64,6 @@ function getLock(pair: string, timeframe: string, bias: "bullish" | "bearish"): 
   const key = lockKey(pair, timeframe, bias);
   const entry = lockStore.get(key);
   if (!entry) return null;
-  if (Date.now() - entry.createdAt > LOCK_TTL_MS) {
-    lockStore.delete(key);
-    return null;
-  }
   return entry.lock;
 }
 
@@ -72,6 +75,11 @@ function setLock(pair: string, timeframe: string, lock: PreviousSignalLock): voi
 function clearLock(pair: string, timeframe: string, bias: "bullish" | "bearish"): void {
   lockStore.delete(lockKey(pair, timeframe, bias));
 }
+
+// v19.4 — hysteresis: fresh must beat locked strengthScore by ≥ ADOPT_MARGIN
+// to replace the lock. Stops flicker on marginal fresh picks while still
+// adopting a clearly stronger zone.
+const ADOPT_MARGIN = 10;
 
 // ===== HANDLER =============================================================
 
@@ -122,7 +130,7 @@ export async function POST(req: Request) {
     m15LiquidityZones: (m15Overlays as any)?.liquidityZones ?? [],
   };
 
-  // ---- First pass: no lock, to resolve bias + a fallback signal ----
+  // ---- First pass: no lock — resolve bias + a fresh candidate signal ----
   const firstPass = buildInstitutionalSignal({
     pair, timeframe, candles,
     overlays: overlays ?? ({} as any),
@@ -146,8 +154,9 @@ export async function POST(req: Request) {
   // ---- Look up existing lock (unless forceRefresh) ----
   const existingLock = bias && !forceRefresh ? getLock(pair, timeframe, bias) : null;
 
-  // ---- Second pass with lock (if any) — engine returns locked signal ----
-  const result = existingLock
+  // ---- Second pass with the lock — engine returns locked signal verbatim,
+  //      OR falls back to fresh if the lock is invalid ----
+  const lockedPass = existingLock
     ? buildInstitutionalSignal({
         pair, timeframe, candles,
         overlays: overlays ?? ({} as any),
@@ -159,6 +168,32 @@ export async function POST(req: Request) {
         previousSignal: existingLock,
       })
     : firstPass;
+
+  // ---- Decide which pass wins: hysteresis + stale-lock release ----
+  let result = lockedPass;
+  const lockedInst: any = lockedPass.setup?.institutional ?? {};
+  const freshInst: any = firstPass.setup?.institutional ?? {};
+
+  if (existingLock) {
+    const lockStale = lockedInst.staleLock === true;
+    const lockFromPrevious = lockedInst.locked === true || lockedInst.sticky === true;
+    const freshScore = Number(freshInst.strengthScore ?? 0);
+    const lockScore = Number(existingLock.score ?? 0);
+
+    if (lockStale) {
+      console.warn(`[analyze-chart] lock released — staleLock (${lockedInst.lockRiskAtr}× ATR vs current)`);
+      result = firstPass;
+    } else if (!lockFromPrevious) {
+      // isLockStillValid returned false inside signal.ts (bias flip, zone close-through,
+      // price crossed SL) → whatever the second pass returned is what we use
+      result = lockedPass;
+    } else if (freshInst.strengthScore != null && freshScore > lockScore + ADOPT_MARGIN) {
+      console.warn(`[analyze-chart] lock released — fresh stronger (fresh=${freshScore} vs lock=${lockScore})`);
+      result = firstPass;
+    } else {
+      result = lockedPass;
+    }
+  }
 
   // ---- Detect whether the returned signal came FROM the lock ----
   const inst: any = result.setup?.institutional ?? {};
@@ -181,6 +216,11 @@ export async function POST(req: Request) {
       candidatePrice: inst.candidateLevel ?? inst.candidatePrice,
       candidateSource: inst.candidateSource,
       pickMode: inst.pickMode,
+      // v19.4 zone-pin + score
+      zoneTop: inst.zoneTop ?? undefined,
+      zoneBottom: inst.zoneBottom ?? undefined,
+      score: inst.strengthScore ?? inst.score ?? undefined,
+      anchorPrice: inst.anchorPrice ?? inst.candidateLevel ?? inst.candidatePrice ?? undefined,
     };
     setLock(pair, timeframe, freshLock);
   }
