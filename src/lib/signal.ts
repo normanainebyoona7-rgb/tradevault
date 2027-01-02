@@ -1,16 +1,19 @@
 // src/lib/signal.ts
 // PURE PRICE ACTION + VOLUME PROFILE SNIPER ENGINE
-// v19.2.1 — PURE PA + VP (POC GUARANTEED) + STICKY SIGNAL LOCK
+// v19.3 — PURE PA + VP (POC GUARANTEED) + SCORE-FIRST PICK + STICKY ZONE LOCK
 //
-// · POC is ALWAYS a candidate and ALWAYS fires (mode=vp-always / vp-opposite)
-// · Signals are STABLE across analyses:
-//     - previousSignal lock survives until SL hit or bias flip (no age expiry)
-//     - lock carries candidate identity so re-emitted signal has identical metadata
-//     - locked signal re-emits entry/SL/TP verbatim — never re-picks candidates
-//     - institutional.locked=true on locked signals, false on fresh ones
-//     - institutional.entryTier = candidate.kind for consistent UI tier badges
+// · v19.3 fixes signal churn between analyses:
+//     - pickCandidate is SCORE-FIRST (no vp-always short-circuit)
+//     - mergeCandidates keeps the highest-priority candidate's REAL price (no averaging)
+//     - isLockStillValid is ZONE-AWARE (accepts candles, invalidation = candle close through anchor)
+//     - lock carries zoneTop/zoneBottom/score/candidate identity → re-emits verbatim
+//     - bias detection requires 2×ATR displacement or structure — one M5 candle cannot flip it
+// · POC is ALWAYS a candidate; mode=vp-always / vp-opposite when VP is the best pick
 // · TPs: structural M5/M15 → M15 → H1 → fallback 1.8R/3.2R/4.0R
 // · SL: structural invalidation (pool / VP extreme / swing) + M5 refine + ATR buffer
+//
+// · Signals are STABLE across analyses:
+//     - previousSignal lock survives until SL hit, bias flip, or zone invalidation (no age expiry)
 
 import type { Candle } from "@/lib/data/candles";
 import type { Overlays } from "@/lib/overlays";
@@ -54,11 +57,15 @@ export interface MTFContext {
 export interface PreviousSignalLock {
   entry: number; sl: number; tp1: number; tp2: number; tp3: number;
   direction: SignalDirection; bias: "bullish" | "bearish"; tier: string; lockedAt: number;
-  // candidate identity for reproducibility
   candidateKind?: string;
   candidatePrice?: number;
   candidateSource?: string;
   pickMode?: string;
+  // v19.3 zone-pin fields
+  zoneTop?: number;
+  zoneBottom?: number;
+  score?: number;
+  anchorPrice?: number;
 }
 
 export interface InstitutionalSignalInput {
@@ -223,28 +230,37 @@ function detectLiquiditySweeps(candles: Candle[], lookback = SNIPER_SWEEP_LOOKBA
   return out;
 }
 
+// v19.3 — bias detection that does NOT flip on a single M5 candle
 function detectBiasFromPriceAction(candles: Candle[], atrTf: number): { bias: "bullish" | "bearish"; source: string } {
   const n = candles.length;
   if (n < 20 || atrTf <= 0) return { bias: "bullish", source: "default (no data)" };
+
+  // Net displacement over last 20 bars — must clear 1.5×ATR to call a trend
   const recent = candles.slice(-20);
   const firstClose = recent[0].close;
   const lastClose = recent[recent.length - 1].close;
   const disp = lastClose - firstClose;
   const dispAtr = disp / atrTf;
+
+  // Count displacement candles over last 10 — need a majority, not a tie
   const last10 = candles.slice(-10);
   let bullDisp = 0, bearDisp = 0;
   for (const c of last10) {
     const body = Math.abs(c.close - c.open);
     if (body >= atrTf * SNIPER_DISPLACEMENT_MIN_ATR) { if (c.close > c.open) bullDisp++; else bearDisp++; }
   }
-  if (dispAtr >= 1.0 && bullDisp >= bearDisp) return { bias: "bullish", source: `PA displacement +${dispAtr.toFixed(2)}×ATR (bull ${bullDisp}/bear ${bearDisp})` };
-  if (dispAtr <= -1.0 && bearDisp >= bullDisp) return { bias: "bearish", source: `PA displacement ${dispAtr.toFixed(2)}×ATR (bull ${bullDisp}/bear ${bearDisp})` };
+
+  // 2×ATR displacement + majority of disp candles → clear trend (not 1×ATR — single candle can't flip)
+  if (dispAtr >= 2.0 && bullDisp > bearDisp) return { bias: "bullish", source: `PA displacement +${dispAtr.toFixed(2)}×ATR (bull ${bullDisp}/bear ${bearDisp})` };
+  if (dispAtr <= -2.0 && bearDisp > bullDisp) return { bias: "bearish", source: `PA displacement ${dispAtr.toFixed(2)}×ATR (bull ${bullDisp}/bear ${bearDisp})` };
+
+  // Otherwise anchor on the 40-bar structure mid (a single candle can't move this)
   const lastSwingHigh = lastSwing(candles, "high", 40);
   const lastSwingLow = lastSwing(candles, "low", 40);
   if (lastSwingHigh != null && lastSwingLow != null) {
     const mid = (lastSwingHigh + lastSwingLow) / 2;
-    if (lastClose > mid) return { bias: "bullish", source: `PA last close above swing mid (${mid.toFixed(2)})` };
-    return { bias: "bearish", source: `PA last close below swing mid (${mid.toFixed(2)})` };
+    if (lastClose > mid) return { bias: "bullish", source: `PA last close above 40-bar swing mid (${mid.toFixed(2)})` };
+    return { bias: "bearish", source: `PA last close below 40-bar swing mid (${mid.toFixed(2)})` };
   }
   return { bias: lastClose >= firstClose ? "bullish" : "bearish", source: "PA last close vs 20-bar open" };
 }
@@ -356,6 +372,10 @@ function buildCandidates(args: {
   return cands;
 }
 
+// v19.3 — mergeCandidates keeps the highest-priority candidate's REAL price (no averaging).
+// Averaging prices across a cluster made the picked level drift between analyses whenever
+// the cluster's membership changed. Now the cluster keeps the winner's exact price and just
+// accumulates score; the price is a real level that exists on the chart.
 function mergeCandidates(cands: CandidateLevel[], tolerance: number): CandidateLevel[] {
   if (!cands.length) return [];
   const sorted = cands.slice().sort((a, b) => a.price - b.price);
@@ -363,29 +383,37 @@ function mergeCandidates(cands: CandidateLevel[], tolerance: number): CandidateL
   const prio = (x: CandidateLevel) => x.kind === "liquidity_sweep" ? 3 : x.kind.startsWith("vp_") ? 2 : 1;
 
   let cur: CandidateLevel = { ...sorted[0] };
-  let curSum = sorted[0].price, curCount = 1, curScore = sorted[0].score;
   let curPrio = prio(sorted[0]);
+  let curBestScore = sorted[0].score;
+  let curMemberCount = 1;
 
-  const flush = () => { cur.price = curSum / curCount; cur.score = curScore + (curCount - 1); merged.push(cur); };
+  const flush = () => {
+    cur.score = curBestScore + Math.min(curMemberCount - 1, 4); // small confluence bonus, capped
+    merged.push(cur);
+  };
 
   for (let i = 1; i < sorted.length; i++) {
     const c = sorted[i];
     if (c.price - cur.price <= tolerance) {
+      curMemberCount++;
       const p = prio(c);
       if (p > curPrio) {
-        const hadVp = cur.vpLevel;
-        cur.kind = c.kind; cur.source = c.source;
-        if (c.liquiditySide) cur.liquiditySide = c.liquiditySide;
-        if (c.vpLevel) { cur.vpLevel = c.vpLevel; cur.vpTimeframe = c.vpTimeframe; }
-        else if (hadVp) { cur.vpLevel = hadVp; }
-        if (c.swingTimeframe) cur.swingTimeframe = c.swingTimeframe;
+        // higher-priority candidate REPLACES the cluster identity + keeps its own REAL price
+        cur = { ...c };
         curPrio = p;
+        curBestScore = Math.max(curBestScore, c.score);
+      } else if (p === curPrio && c.score > curBestScore) {
+        // same priority, better score → adopt its identity + real price
+        cur = { ...c };
+        curBestScore = c.score;
       }
-      curSum += c.price; curCount++; curScore = Math.max(curScore, c.score);
+      // else: weaker or lower-priority member — just counted, price untouched
     } else {
       flush();
       cur = { ...c };
-      curSum = c.price; curCount = 1; curScore = c.score; curPrio = prio(c);
+      curPrio = prio(c);
+      curBestScore = c.score;
+      curMemberCount = 1;
     }
   }
   flush();
@@ -411,7 +439,12 @@ function orderTypeFor(direction: "long" | "short", entryPrice: number, currentPr
 }
 
 type PickMode = "sniper" | "nearest" | "counter-stop-fallback" | "hard-fallback" | "vp-always" | "vp-opposite";
-
+// v19.3 — SCORE-FIRST picker. No vp-always short-circuit.
+// The single biggest churn source in v19.2.1 was: ANY bias-side VP candidate
+// beat EVERY liquidity sweep, EVERY swing, EVERY other VP level — so as
+// currentPrice ticked, "nearest VP level" flipped between VAH/POC/VAL.
+// Now every candidate is ranked by a strength score; VP gets a kind bonus
+// (not a veto), so a real sweep beats any VP and a nearer VP beats a far one.
 function pickCandidate(args: {
   candidates: CandidateLevel[]; currentPrice: number; currentAtr: number; m15Atr: number;
   bias: "bullish" | "bearish";
@@ -421,32 +454,61 @@ function pickCandidate(args: {
   const hardCap = currentAtr * SNIPER_HARD_ATR_MULT;
   const biasSide: "buy" | "sell" = bias === "bullish" ? "buy" : "sell";
 
-  const sorter = (a: CandidateLevel, b: CandidateLevel) => {
-    const ta = candidateTier(a), tb = candidateTier(b);
-    if (ta !== tb) return ta - tb;
-    if (b.score !== a.score) return b.score - a.score;
-    return Math.abs(a.price - currentPrice) - Math.abs(b.price - currentPrice);
+  // Deterministic strength score. Same candidates → same score → same pick.
+  const strength = (c: CandidateLevel): number => {
+    let s = c.score;
+    if (c.kind === "liquidity_sweep") s += 30;
+    else if (c.kind === "vp_val" || c.kind === "vp_vah") s += 20;
+    else if (c.kind === "vp_poc") s += 15;
+    else if (c.kind === "swing_high" || c.kind === "swing_low") {
+      if (c.swingTimeframe === "M5" || c.swingTimeframe === "M15") s += 12;
+      else if (c.swingTimeframe === "H1") s += 8;
+      else if (c.swingTimeframe === "H4") s += 6;
+      else s += 4;
+    }
+    if (c.vpTimeframe === "M15") s += 5;
+    const distAtr = Math.abs(c.price - currentPrice) / (currentAtr || 1);
+    s += Math.max(0, 10 - distAtr * 2);
+    return s;
   };
 
-  const vpBiasSide = candidates.filter((c) => c.side === biasSide && (c.kind === "vp_poc" || c.kind === "vp_vah" || c.kind === "vp_val"));
-  if (vpBiasSide.length) return { picked: vpBiasSide.slice().sort(sorter)[0], mode: "vp-always" };
+  const ranked = candidates.slice().sort((a, b) => {
+    const sa = strength(a), sb = strength(b);
+    if (sb !== sa) return sb - sa;
+    const ta = candidateTier(a), tb = candidateTier(b);
+    if (ta !== tb) return ta - tb;
+    return Math.abs(a.price - currentPrice) - Math.abs(b.price - currentPrice);
+  });
 
-  const biasInRange = candidates.filter((c) => c.side === biasSide && Math.abs(c.price - currentPrice) <= maxDist);
-  if (biasInRange.length) return { picked: biasInRange.slice().sort(sorter)[0], mode: "sniper" };
-
-  const biasAnywhere = candidates.filter((c) => c.side === biasSide);
-  if (biasAnywhere.length) {
-    const sorted = biasAnywhere.slice().sort((a, b) => Math.abs(a.price - currentPrice) - Math.abs(b.price - currentPrice));
-    const nearest = sorted[0];
-    if (Math.abs(nearest.price - currentPrice) <= hardCap) return { picked: nearest, mode: "nearest" };
+  // 1) best bias-side candidate within sniper range
+  const biasInRange = ranked.filter((c) => c.side === biasSide && Math.abs(c.price - currentPrice) <= maxDist);
+  if (biasInRange.length) {
+    const picked = biasInRange[0];
+    const mode: PickMode = picked.kind.startsWith("vp_") ? "vp-always" : "sniper";
+    return { picked, mode };
   }
 
-  const anyVp = candidates.filter((c) => c.kind === "vp_poc" || c.kind === "vp_vah" || c.kind === "vp_val");
-  if (anyVp.length) return { picked: anyVp.slice().sort(sorter)[0], mode: "vp-opposite" };
+  // 2) best bias-side candidate anywhere within hard cap
+  const biasAnywhere = ranked.filter((c) => c.side === biasSide && Math.abs(c.price - currentPrice) <= hardCap);
+  if (biasAnywhere.length) {
+    const picked = biasAnywhere[0];
+    const mode: PickMode = picked.kind.startsWith("vp_") ? "vp-always" : "nearest";
+    return { picked, mode };
+  }
 
-  const counterSide = candidates.filter((c) => c.side !== biasSide);
-  if (counterSide.length) return { picked: counterSide.slice().sort(sorter)[0], mode: "counter-stop-fallback" };
+  // 3) no bias-side candidate in range → best VP candidate on the counter side
+  const anyVp = ranked.filter((c) => c.kind === "vp_poc" || c.kind === "vp_vah" || c.kind === "vp_val");
+  if (anyVp.length) {
+    return { picked: anyVp[0], mode: "vp-opposite" };
+  }
 
+  // 4) last resort: counter-side ranked
+  const counterSide = ranked.filter((c) => c.side !== biasSide);
+  if (counterSide.length) {
+    return { picked: counterSide[0], mode: "counter-stop-fallback" };
+  }
+
+  // 5) nothing → market-anchored fallback
   const fallback: CandidateLevel = {
     price: currentPrice, side: biasSide, kind: "swing_low", source: "market-anchored fallback (zero candidates)",
     score: 0, liquiditySide: null, vpLevel: null, vpTimeframe: null, swingTimeframe: null,
@@ -729,7 +791,6 @@ function runProfessionalChecks(args: { direction: "long" | "short"; entry: numbe
 }
 
 function valueToConfidence(v: number): Confidence { if (v >= 2) return "HIGH"; if (v >= 1) return "MEDIUM"; return "WEAK"; }
-
 // ===== BUILD SIGNAL ========================================================
 function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: InstitutionalSignalInput; spec: PairSpec; atrTf: number; m15Atr: number; tfCandles: Candle[]; bias: "bullish" | "bearish"; biasSource: string; mode: PickMode; profile: SymbolVolProfile; }): TradingSignal {
   const { candidate, input, spec, atrTf, tfCandles, bias, biasSource, mode, profile } = args;
@@ -798,7 +859,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     score: Math.min(100, 60 + Math.min(candidate.score, 6) * 10),
     scaleEntries,
     notes: [
-      `${input.timeframe} ${signalLabel} — PURE PA + VP ENGINE v19.2.1 (POC GUARANTEED · mode=${mode})`,
+      `${input.timeframe} ${signalLabel} — PURE PA + VP ENGINE v19.3 (SCORE-FIRST PICK · mode=${mode})`,
       `Bias: ${bias.toUpperCase()} · source=${biasSource}`,
       `Asset class: ${spec.cls} · vol profile: atrMult=${profile.atrMult} · minStop=${profile.minStopAtr} · maxStop=${profile.maxStopAtr} · slBuffer=${profile.slBufferAtr}`,
       `Candidate: ${candidate.kind} · ${candidate.source} · @ ${roundToPair(spec, candidate.price)}`,
@@ -821,7 +882,7 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
     ],
     zone: null, fibonacci: fibData, setupStatus: "ready",
     institutional: {
-      engine: "pure-pa-vp-v19.2.1-poc-guaranteed-sticky",
+      engine: "pure-pa-vp-v19.3-score-first-sticky-zone",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias,
       biasSource, directionLock: `bias ${bias} → ${direction}`,
       pickMode: mode,
@@ -854,17 +915,40 @@ function buildSignalFromCandidate(args: { candidate: CandidateLevel; input: Inst
       htfAligned, htfCounterTrend: !htfAligned, lowConfluence: candidate.score < 2,
       professionalChecks: checks,
       confidenceBreakdown: { start: baseConfidence, startValue: baseConfidenceValue, baseSource: `pickMode=${mode} → ${baseConfidence}`, adjustments, finalValue: confValue, final: finalConfidence },
+      // v19.3 — zone-pin fields for the sticky lock to carry
+      zoneTop: candidate.kind === "swing_high" ? candidate.price : (candidate.kind === "vp_vah" ? candidate.price : null),
+      zoneBottom: candidate.kind === "swing_low" ? candidate.price : (candidate.kind === "vp_val" ? candidate.price : null),
+      anchorPrice: candidate.price,
+      strengthScore: (candidate.score || 0) + (isLiqPick ? 30 : isVpPick ? 15 : 10),
     },
   };
 }
 
-// ===== STICKY LOCK ========================================================
-function isLockStillValid(lock: PreviousSignalLock | null, currentBias: "bullish" | "bearish", currentPrice: number): boolean {
+// ===== STICKY LOCK (v19.3: zone-aware) =====================================
+// v19.3 — isLockStillValid now takes `candles` and checks zone invalidation:
+//   · long  → lock dies if ANY candle after lockedAt closed BELOW lock.zoneBottom
+//   · short → lock dies if ANY candle after lockedAt closed ABOVE lock.zoneTop
+//   · no age expiry — the zone break is the real expiry
+// This makes the lock survive "analyze now, analyze 10 min later" while still
+// releasing it the moment the zone is actually broken.
+function isLockStillValid(lock: PreviousSignalLock | null, currentBias: "bullish" | "bearish", currentPrice: number, candles?: Candle[]): boolean {
   if (!lock) return false;
   if (lock.bias !== currentBias) return false;
-  // v19.2: NO age expiry — signal stays locked until invalidated by price crossing SL.
   if (lock.direction === "long" && currentPrice <= lock.sl) return false;
   if (lock.direction === "short" && currentPrice >= lock.sl) return false;
+
+  // zone invalidation: any closed candle after lock time that broke the zone
+  if (candles && candles.length) {
+    const after = candles.filter((c) => c.time > lock.lockedAt);
+    if (after.length > 0) {
+      if (lock.direction === "long" && lock.zoneBottom != null) {
+        if (after.some((c) => c.close < lock.zoneBottom!)) return false;
+      }
+      if (lock.direction === "short" && lock.zoneTop != null) {
+        if (after.some((c) => c.close > lock.zoneTop!)) return false;
+      }
+    }
+  }
   return true;
 }
 
@@ -908,10 +992,11 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
       `TP1 = ${tp1} · TP2 = ${tp2} · TP3 = ${tp3}`,
       `R:R = ${riskReward.join(" / ")}`,
       `Lock: candidateKind=${lock.candidateKind ?? "n/a"} · candidatePrice=${lock.candidatePrice ?? "n/a"} · pickMode=${lock.pickMode ?? "n/a"}`,
+      `Zone pin: zoneBottom=${lock.zoneBottom ?? "n/a"} · zoneTop=${lock.zoneTop ?? "n/a"} · score=${lock.score ?? "n/a"}`,
     ],
     zone: null, fibonacci: fibData, setupStatus: "locked",
     institutional: {
-      engine: "pure-pa-vp-v19.2.1-poc-guaranteed-sticky",
+      engine: "pure-pa-vp-v19.3-score-first-sticky-zone",
       timeframe: input.timeframe, side, signalLabel, orderType, direction, bias,
       biasSource, pickMode: lock.pickMode ?? "previous-signal-lock", entryTier: lock.candidateKind ?? lock.tier,
       locked: true,
@@ -921,6 +1006,10 @@ function buildLockedSignal(args: { lock: PreviousSignalLock; input: Institutiona
       candidatePrice: lock.candidatePrice ?? null,
       candidateSource: lock.candidateSource ?? null,
       candidateLevel: lock.candidatePrice ?? null,
+      zoneTop: lock.zoneTop ?? null,
+      zoneBottom: lock.zoneBottom ?? null,
+      score: lock.score ?? null,
+      anchorPrice: lock.anchorPrice ?? lock.candidatePrice ?? null,
       htfAligned: (direction === "long" && bias === "bullish") || (direction === "short" && bias === "bearish"),
       htfCounterTrend: false, lowConfluence: false,
       sticky: true,
@@ -954,9 +1043,12 @@ function buildInstitutionalSignals(args: { input: InstitutionalSignalInput }): I
 
   const biasInfo = detectBiasFromPriceAction(candles, atrTf);
 
-  if (input.previousSignal && isLockStillValid(input.previousSignal, biasInfo.bias, currentPrice)) {
+  // v19.3: zone-aware lock check — passes candles so a close through the pinned
+  // zone breaks the lock. No age expiry (the lock lives until SL hit, bias flip,
+  // or zone break).
+  if (input.previousSignal && isLockStillValid(input.previousSignal, biasInfo.bias, currentPrice, candles)) {
     const locked = buildLockedSignal({ lock: input.previousSignal, input, spec, atrTf, m15Atr, tfCandles: candles, bias: biasInfo.bias, biasSource: biasInfo.source, profile });
-    return { setup: locked, reason: "previous signal still valid (locked)", notes: locked.notes };
+    return { setup: locked, reason: "previous signal still valid (locked · zone intact)", notes: locked.notes };
   }
 
   const rawCandidates = buildCandidates({ input, currentPrice, candles, bias: biasInfo.bias, atrTf, spec });
@@ -971,7 +1063,7 @@ function buildInstitutionalSignals(args: { input: InstitutionalSignalInput }): I
   if (merged.length === 0) return { setup: null, reason: "no candidates", notes: [...notes, "no PA/VP candidates found"] };
 
   const { picked, mode } = pickCandidate({ candidates: merged, currentPrice, currentAtr: atrTf, m15Atr, bias: biasInfo.bias });
-  notes.push(`Picked: ${picked.kind} · ${picked.source} @ ${roundToPair(spec, picked.price)} (mode=${mode})`);
+  notes.push(`Picked (score-first): ${picked.kind} · ${picked.source} @ ${roundToPair(spec, picked.price)} (mode=${mode})`);
 
   if (REQUIRE_SNIPER_GATE_CONFIRMATION) {
     const gateDir: "long" | "short" = biasInfo.bias === "bullish" ? "long" : "short";
@@ -988,7 +1080,7 @@ function buildInstitutionalSignals(args: { input: InstitutionalSignalInput }): I
     return { setup: null, reason: "strict mode: weak confidence or low confluence", notes: [...notes, ...signal.notes] };
   }
 
-  return { setup: signal, reason: `Signal built from ${picked.kind} (mode=${mode})`, notes: signal.notes };
+  return { setup: signal, reason: `Signal built from ${picked.kind} (score-first · mode=${mode})`, notes: signal.notes };
 }
 
 export function buildInstitutionalSignal(input: InstitutionalSignalInput): InstitutionalSignalResult {
